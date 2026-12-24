@@ -1,0 +1,1218 @@
+/// Exact B-Rep topology structures, mesh/edge builders, validation, rigid/affine transforms,
+/// geometric picking, and SolidCraft-compatible topology summaries.
+namespace bc_brep
+
+/// Error raised by B-Rep solid and surface modeling operations.
+@derive(Eq, Show)
+pub struct KernelError {
+    pub code: str
+    pub message: str
+}
+
+/// Constructs a `KernelError`.
+pub fn KernelError.new(code: str, message: str) -> KernelError {
+    KernelError { code: code.clone(), message: message.clone() }
+}
+
+/// Boolean operation kind.
+@derive(Copy, Eq, Show)
+pub enum BoolOp {
+    Union
+    Subtract
+    Intersect
+}
+
+/// Analytic / freeform classification of a B-Rep face.
+@derive(Copy, Eq, Show)
+pub enum FaceKind {
+    Planar
+    Cylindrical
+    Conical
+    Spherical
+    Toroidal
+    Freeform
+}
+
+/// Single topological face of a `Solid` with analytic surface, boundary loops, and cached metadata.
+pub struct BRepFace {
+    pub id: u32
+    pub name: str
+    pub kind: FaceKind
+    pub surface: bc_geom.Surface3D
+    pub outer: Vec<bc_math.Vec3>
+    pub holes: Vec<Vec<bc_math.Vec3>>
+    pub normal: bc_math.Vec3
+    pub area: f64
+    pub center: bc_math.Vec3
+    pub cyl_origin: Option<bc_math.Vec3>
+    pub cyl_axis: Option<bc_math.Vec3>
+    pub cyl_radius: Option<f64>
+}
+
+/// Single topological edge shared between `face_a` and `face_b`.
+pub struct BRepEdge {
+    pub id: u32
+    pub name: str
+    pub start: bc_math.Vec3
+    pub end: bc_math.Vec3
+    pub midpoint: bc_math.Vec3
+    pub length: f64
+    pub face_a: u32
+    pub face_b: u32
+    pub is_curved: bool
+    pub radius: Option<f64>
+}
+
+/// Complete B-Rep solid or sheet body with analytic faces, topological edges, and triangle mesh.
+pub struct Solid {
+    pub id: u64
+    pub name: str
+    pub faces: Vec<BRepFace>
+    pub edges: Vec<BRepEdge>
+    pub mesh: bc_geom.TriMesh
+    pub is_sheet: bool
+    pub is_valid: bool
+}
+
+/// Per-face entry inside `TopologySummary`.
+pub struct FaceTopologyInfo {
+    pub id: u32
+    pub name: str
+    pub kind: FaceKind
+    pub surface_type: str
+    pub normal: bc_math.Vec3
+    pub area: f64
+    pub center: bc_math.Vec3
+    pub cyl_origin: Option<bc_math.Vec3>
+    pub cyl_axis: Option<bc_math.Vec3>
+    pub cyl_radius: Option<f64>
+}
+
+/// Per-edge entry inside `TopologySummary`.
+pub struct EdgeTopologyInfo {
+    pub id: u32
+    pub name: str
+    pub start: bc_math.Vec3
+    pub end: bc_math.Vec3
+    pub midpoint: bc_math.Vec3
+    pub length: f64
+    pub face_a: u32
+    pub face_b: u32
+    pub is_curved: bool
+    pub radius: Option<f64>
+}
+
+/// Detailed topology summary matching SolidCraft's `body_topology` inspection payload.
+pub struct TopologySummary {
+    pub body_name: str
+    pub is_sheet: bool
+    pub is_valid: bool
+    pub is_watertight: bool
+    pub face_count: u64
+    pub edge_count: u64
+    pub planar_faces: u64
+    pub cylindrical_faces: u64
+    pub conical_faces: u64
+    pub spherical_faces: u64
+    pub toroidal_faces: u64
+    pub freeform_faces: u64
+    pub volume: f64
+    pub surface_area: f64
+    pub aabb: bc_math.Aabb3
+    pub faces: Vec<FaceTopologyInfo>
+    pub edges: Vec<EdgeTopologyInfo>
+}
+
+// ---------------------------------------------------------------------------
+// Package-Private Helpers Shared Across bc_brep
+// ---------------------------------------------------------------------------
+
+/// Spatial grid cell key for vertex welding and canonical topology lookup.
+@derive(Copy, Eq, Hash)
+priv struct VertexCellKey {
+    priv x: i64
+    priv y: i64
+    priv z: i64
+}
+
+/// Deterministic non-zero FNV-1a solid ID from name and basic counts.
+@overflow(wrap)
+priv fn compute_solid_id(name: str, face_count: u64, tri_count: u64) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    for i in 0..name.len() {
+        h = (h ^ name.byte(i).to_u64()) * 1099511628211u64
+    }
+    h = (h ^ face_count) * 1099511628211u64
+    h = (h ^ tri_count) * 1099511628211u64
+    if h == 0u64 { 1u64 } else { h }
+}
+
+/// Packs an undirected edge `(min(a, b), max(a, b))` into a `u64` key.
+priv fn pack_edge_u64(a: u32, b: u32) -> u64 {
+    if a <= b {
+        (a.to_u64() << 32) | b.to_u64()
+    } else {
+        (b.to_u64() << 32) | a.to_u64()
+    }
+}
+
+/// Packs a directed edge `(a, b)` into a `u64` key.
+priv fn pack_dir_edge_u64(a: u32, b: u32) -> u64 {
+    (a.to_u64() << 32) | b.to_u64()
+}
+
+/// Maps 3D vertices to canonical welded IDs within `tol` using 27-neighbor spatial hashing.
+priv fn weld_vertex_positions(positions: [bc_math.Vec3], tol: f64) -> (Vec<u32>, Vec<bc_math.Vec3>) {
+    let cell = std.f64.max(tol, 1.0e-9)
+    let inv_cell = 1.0 / cell
+    let tol_sq = tol * tol
+    let buckets: Map<VertexCellKey, Vec<u32>> = Map.new()
+    let remap = Vec.with_capacity<u32>(positions.len())
+    let unique: Vec<bc_math.Vec3> = []
+
+    for i in 0..positions.len() {
+        let p = positions[i]
+        let gx = std.f64.floor(p.x * inv_cell).to_i64()
+        let gy = std.f64.floor(p.y * inv_cell).to_i64()
+        let gz = std.f64.floor(p.z * inv_cell).to_i64()
+        let found: Option<u32> = .None
+
+        let dx: i64 = -1
+        while dx <= 1 && found is .None {
+            let dy: i64 = -1
+            while dy <= 1 && found is .None {
+                let dz: i64 = -1
+                while dz <= 1 && found is .None {
+                    let key = VertexCellKey { x: gx + dx, y: gy + dy, z: gz + dz }
+                    if buckets.get_view(key) is .Some(list) {
+                        for k in 0..list.len() {
+                            let cid = list[k]
+                            if p.dist_sq(unique[cid.to_u64()]) <= tol_sq {
+                                found = .Some(cid)
+                                break
+                            }
+                        }
+                    }
+                    dz += 1
+                }
+                dy += 1
+            }
+            dx += 1
+        }
+
+        match found {
+            .Some(id) => remap.push(id)
+            .None => {
+                let nid = unique.len().to_u32()
+                unique.push(p)
+                remap.push(nid)
+                let key = VertexCellKey { x: gx, y: gy, z: gz }
+                let list = buckets.get_cloned(key) ?? []
+                list.push(nid)
+                let _ = buckets.insert(key, move list)
+            }
+        }
+    }
+    (remap, unique)
+}
+
+/// Reverses a `Vec<bc_math.Vec3>` in place.
+priv fn reverse_vec3_loop(mut pts: Vec<bc_math.Vec3>) {
+    let n = pts.len()
+    let i: u64 = 0
+    while i * 2 < n {
+        let j = n - 1 - i
+        let tmp = pts[i]
+        pts[i] = pts[j]
+        pts[j] = tmp
+        i += 1
+    }
+}
+
+/// Reverses a `Vec<bc_math.Vec2>` in place.
+priv fn reverse_vec2_loop(mut pts: Vec<bc_math.Vec2>) {
+    let n = pts.len()
+    let i: u64 = 0
+    while i * 2 < n {
+        let j = n - 1 - i
+        let tmp = pts[i]
+        pts[i] = pts[j]
+        pts[j] = tmp
+        i += 1
+    }
+}
+
+/// Computes area, centroid, and Newell unit normal of a 3D polygon loop.
+priv fn polygon_3d_props(pts: [bc_math.Vec3]) -> (f64, bc_math.Vec3, bc_math.Vec3) {
+    let n = pts.len()
+    if n < 3 {
+        return (0.0, bc_math.Vec3.zero(), bc_math.Vec3.unit_z())
+    }
+    let nx: f64 = 0.0
+    let ny: f64 = 0.0
+    let nz: f64 = 0.0
+    let sum = bc_math.Vec3.zero()
+    for i in 0..n {
+        let p0 = pts[i]
+        let p1 = pts[(i + 1) % n]
+        nx += (p0.y - p1.y) * (p0.z + p1.z)
+        ny += (p0.z - p1.z) * (p0.x + p1.x)
+        nz += (p0.x - p1.x) * (p0.y + p1.y)
+        sum = sum.add(p0)
+    }
+    let n_vec = bc_math.Vec3.new(nx, ny, nz)
+    let area = 0.5 * n_vec.len()
+    let unit_n = n_vec.try_normalize() ?? bc_math.Vec3.unit_z()
+    let center = sum.scale(1.0 / n.to_f64())
+    (area, center, unit_n)
+}
+
+/// Constructs a planar `BRepFace` from an outward CCW outer loop and optional holes.
+priv fn make_planar_face(
+    id: u32,
+    name: str,
+    outer: Vec<bc_math.Vec3>,
+    holes: Vec<Vec<bc_math.Vec3>>,
+    hint_normal: Option<bc_math.Vec3>,
+) -> BRepFace {
+    let (outer_area, outer_center, computed_n) = polygon_3d_props(outer.view_of())
+    let normal = match hint_normal {
+        .Some(hn) => hn.try_normalize() ?? computed_n
+        .None => computed_n
+    }
+    let origin = if !outer.is_empty() { outer[0] } else { outer_center }
+    let pl = bc_math.Plane.from_origin_normal(origin, normal)
+
+    // Compute exact planar area minus hole areas
+    let total_area = outer_area
+    for h in 0..holes.len() {
+        let (ha, _, _) = polygon_3d_props(holes[h].view_of())
+        total_area -= ha
+    }
+    if total_area < 0.0 { total_area = 0.0 }
+
+    BRepFace {
+        id
+        name: name.clone()
+        kind: .Planar
+        surface: .Planar(pl)
+        outer: outer.clone()
+        holes: holes.clone()
+        normal
+        area: total_area
+        center: outer_center
+        cyl_origin: .None
+        cyl_axis: .None
+        cyl_radius: .None
+    }
+}
+
+/// Flips all triangle windings and normals in a `TriMesh` in place.
+priv fn flip_mesh_winding(mut m: bc_geom.TriMesh) {
+    let nt = m.tri_count()
+    for t in 0..nt {
+        let tmp = m.indices[t * 3 + 1]
+        m.indices[t * 3 + 1] = m.indices[t * 3 + 2]
+        m.indices[t * 3 + 2] = tmp
+    }
+    for n in mut m.normals {
+        n = n.neg()
+    }
+}
+
+/// Tessellates a single planar `BRepFace` (outer + holes) into `mesh`.
+priv fn tessellate_planar_face(mut mesh: bc_geom.TriMesh, face: BRepFace) {
+    if face.outer.len() < 3 { return }
+    let base_pl = match face.surface {
+        .Planar(pl) => {
+            if pl.normal.dot(face.normal) < 0.0 { pl.flip() } else { pl }
+        }
+        _ => bc_math.Plane.from_origin_normal(face.outer[0], face.normal)
+    }
+
+    let outer_2d = Vec.with_capacity<bc_math.Vec2>(face.outer.len())
+    let flat_3d = Vec.with_capacity<bc_math.Vec3>(face.outer.len())
+    for i in 0..face.outer.len() {
+        outer_2d.push(base_pl.project_to_2d(face.outer[i]))
+        flat_3d.push(face.outer[i])
+    }
+
+    let holes_2d = Vec.with_capacity<Vec<bc_math.Vec2>>(face.holes.len())
+    for h in 0..face.holes.len() {
+        let h2 = Vec.with_capacity<bc_math.Vec2>(face.holes[h].len())
+        for j in 0..face.holes[h].len() {
+            h2.push(base_pl.project_to_2d(face.holes[h][j]))
+            flat_3d.push(face.holes[h][j])
+        }
+        holes_2d.push(move h2)
+    }
+
+    let tris = bc_geom.triangulate_polygon_2d(outer_2d.view_of(), holes_2d)
+    let nv = flat_3d.len()
+    for k in 0..tris.len() {
+        let (i0, i1, i2) = tris[k]
+        let u0 = i0.to_u64()
+        let u1 = i1.to_u64()
+        let u2 = i2.to_u64()
+        if u0 < nv && u1 < nv && u2 < nv {
+            let a = flat_3d[u0]
+            let b = flat_3d[u1]
+            let c = flat_3d[u2]
+            let tri_n = b.sub(a).cross(c.sub(a))
+            if tri_n.dot(base_pl.normal) >= 0.0 {
+                mesh.push_tri(a, b, c, face.id)
+            } else {
+                mesh.push_tri(a, c, b, face.id)
+            }
+        }
+    }
+}
+
+/// Computes angular segment count for a circle of `radius` at `chord_tol`.
+priv fn circle_segments_for_tol(radius: f64, chord_tol: f64, min_segs: u64, max_segs: u64) -> u64 {
+    let r = std.f64.abs(radius)
+    let tol = std.f64.max(chord_tol, 1.0e-5)
+    if r <= tol { return min_segs }
+    let ratio = bc_math.clamp_f64(1.0 - tol / r, -1.0, 1.0)
+    let dtheta = 2.0 * std.f64.acos(ratio)
+    let n_f = if dtheta > 1.0e-5 { std.f64.ceil(std.f64.TAU / dtheta) } else { max_segs.to_f64() }
+    bc_math.clamp_f64(n_f, min_segs.to_f64(), max_segs.to_f64()).to_u64()
+}
+
+/// Tessellates a single `BRepFace` into `mesh` using `chord_tol`.
+priv fn tessellate_single_face(mut mesh: bc_geom.TriMesh, face: BRepFace, chord_tol: f64) {
+    match face.surface {
+        .Planar(_) => tessellate_planar_face(mut mesh, face)
+        .Cylinder(cyl) => {
+            let segs = circle_segments_for_tol(cyl.radius, chord_tol, 16, 128)
+            let h = cyl.height
+            let flip = cyl.radius < 0.0
+            for i in 0..segs {
+                let u0 = std.f64.TAU * (i.to_f64() / segs.to_f64())
+                let u1 = std.f64.TAU * (((i + 1) % segs).to_f64() / segs.to_f64())
+                let p00 = cyl.eval(u0, 0.0)
+                let p10 = cyl.eval(u1, 0.0)
+                let p11 = cyl.eval(u1, h)
+                let p01 = cyl.eval(u0, h)
+                if flip {
+                    mesh.push_quad(p00, p01, p11, p10, face.id)
+                } else {
+                    mesh.push_quad(p00, p10, p11, p01, face.id)
+                }
+            }
+        }
+        .Cone(cone) => {
+            let r_max = std.f64.max(std.f64.abs(cone.radius_bottom), std.f64.abs(cone.radius_top))
+            let segs = circle_segments_for_tol(r_max, chord_tol, 16, 128)
+            let h = cone.height
+            for i in 0..segs {
+                let u0 = std.f64.TAU * (i.to_f64() / segs.to_f64())
+                let u1 = std.f64.TAU * (((i + 1) % segs).to_f64() / segs.to_f64())
+                let b0 = cone.eval(u0, 0.0)
+                let b1 = cone.eval(u1, 0.0)
+                let t0 = cone.eval(u0, h)
+                let t1 = cone.eval(u1, h)
+                if cone.radius_top <= bc_math.DIST_TOL {
+                    mesh.push_tri(b0, b1, t0, face.id)
+                } else if cone.radius_bottom <= bc_math.DIST_TOL {
+                    mesh.push_tri(b0, t1, t0, face.id)
+                } else {
+                    mesh.push_quad(b0, b1, t1, t0, face.id)
+                }
+            }
+        }
+        .Sphere(sp) => {
+            let sl = circle_segments_for_tol(sp.radius, chord_tol, 16, 64)
+            let st = if sl / 2 < 8 { 8 } else { sl / 2 }
+            let sm = bc_geom.TriMesh.uv_sphere(sp.center, std.f64.abs(sp.radius), st, sl)
+            mesh.append_mesh(sm, face.id)
+        }
+        .Torus(tor) => {
+            let nu = circle_segments_for_tol(tor.major_radius + tor.minor_radius, chord_tol, 16, 64)
+            let nv = circle_segments_for_tol(tor.minor_radius, chord_tol, 12, 48)
+            for i in 0..nu {
+                let u0 = std.f64.TAU * (i.to_f64() / nu.to_f64())
+                let u1 = std.f64.TAU * (((i + 1) % nu).to_f64() / nu.to_f64())
+                for j in 0..nv {
+                    let v0 = std.f64.TAU * (j.to_f64() / nv.to_f64())
+                    let v1 = std.f64.TAU * (((j + 1) % nv).to_f64() / nv.to_f64())
+                    mesh.push_quad(
+                        tor.eval(u0, v0),
+                        tor.eval(u1, v0),
+                        tor.eval(u1, v1),
+                        tor.eval(u0, v1),
+                        face.id,
+                    )
+                }
+            }
+        }
+        .Nurbs(ns) => {
+            if face.outer.len() >= 3 && ns.nu <= 2 && ns.nv <= 2 {
+                tessellate_planar_face(mut mesh, face)
+                return
+            }
+            let (u_min, u_max) = ns.domain_u()
+            let (v_min, v_max) = ns.domain_v()
+            let gu = if ns.nu * 3 > 12 { ns.nu * 3 } else { 12 }
+            let gv = if ns.nv * 3 > 12 { ns.nv * 3 } else { 12 }
+            for i in 0..gu {
+                let u0 = u_min + (u_max - u_min) * (i.to_f64() / gu.to_f64())
+                let u1 = u_min + (u_max - u_min) * ((i + 1).to_f64() / gu.to_f64())
+                for j in 0..gv {
+                    let v0 = v_min + (v_max - v_min) * (j.to_f64() / gv.to_f64())
+                    let v1 = v_min + (v_max - v_min) * ((j + 1).to_f64() / gv.to_f64())
+                    mesh.push_quad(
+                        ns.eval(u0, v0),
+                        ns.eval(u1, v0),
+                        ns.eval(u1, v1),
+                        ns.eval(u0, v1),
+                        face.id,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/// Finds a face index by `face_id` inside `faces`.
+priv fn find_face_index(faces: [BRepFace], face_id: u32) -> Option<u64> {
+    for i in 0..faces.len() {
+        if faces[i].id == face_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Updates each `BRepFace`'s `area`, `center`, and (when missing) `normal` from `mesh`.
+priv fn update_face_metrics_from_mesh(mut faces: Vec<BRepFace>, mesh: bc_geom.TriMesh) {
+    let nf = faces.len()
+    if nf == 0 { return }
+    let areas = Vec.filled<f64>(nf, 0.0)
+    let c_acc = Vec.filled<bc_math.Vec3>(nf, bc_math.Vec3.zero())
+    let n_acc = Vec.filled<bc_math.Vec3>(nf, bc_math.Vec3.zero())
+    let id_map: Map<u32, u64> = Map.new()
+    for i in 0..nf {
+        let _ = id_map.insert(faces[i].id, i)
+    }
+
+    let nt = mesh.tri_count()
+    let nv = mesh.positions.len()
+    for t in 0..nt {
+        let i0 = mesh.indices[t * 3].to_u64()
+        let i1 = mesh.indices[t * 3 + 1].to_u64()
+        let i2 = mesh.indices[t * 3 + 2].to_u64()
+        if i0 >= nv || i1 >= nv || i2 >= nv { continue }
+        let fid = if t < mesh.face_ids.len() { mesh.face_ids[t] } else { 0u32 }
+        if id_map.get_cloned(fid) is .Some(fi) {
+            let a = mesh.positions[i0]
+            let b = mesh.positions[i1]
+            let c = mesh.positions[i2]
+            let cr = b.sub(a).cross(c.sub(a))
+            let ta = 0.5 * cr.len()
+            areas[fi] = areas[fi] + ta
+            c_acc[fi] = c_acc[fi].add(a.add(b).add(c).scale(ta / 3.0))
+            n_acc[fi] = n_acc[fi].add(cr)
+        }
+    }
+
+    for i in 0..nf {
+        if areas[i] > 1.0e-12 {
+            faces[i].area = areas[i]
+            faces[i].center = c_acc[i].scale(1.0 / areas[i])
+            if faces[i].kind == .Planar || faces[i].normal.len_sq() <= bc_math.EPS {
+                if n_acc[i].try_normalize() is .Some(un) {
+                    faces[i].normal = un
+                }
+            }
+        }
+    }
+}
+
+/// Extracts B-Rep topological edges between distinct faces (and open sheet boundaries)
+/// by chaining contiguous boundary mesh segments and splitting at sharp corners.
+priv fn extract_edges_from_mesh(mesh: bc_geom.TriMesh, faces: [BRepFace]) -> Vec<BRepEdge> {
+    let edges: Vec<BRepEdge> = []
+    let nt = mesh.tri_count()
+    let nv = mesh.positions.len()
+    if nt == 0 || nv == 0 { return edges }
+
+    let (remap, unique) = weld_vertex_positions(mesh.positions.view_of(), 1.0e-6)
+
+    // Map each undirected welded mesh edge to its incident (tri_idx, face_id) pairs
+    let edge_inc: Map<u64, Vec<(u64, u32)>> = Map.new()
+    let edge_keys: Vec<u64> = []
+    let tri_normals = Vec.with_capacity<bc_math.Vec3>(nt)
+
+    for t in 0..nt {
+        let i0 = mesh.indices[t * 3].to_u64()
+        let i1 = mesh.indices[t * 3 + 1].to_u64()
+        let i2 = mesh.indices[t * 3 + 2].to_u64()
+        if i0 >= nv || i1 >= nv || i2 >= nv {
+            tri_normals.push(bc_math.Vec3.zero())
+            continue
+        }
+        let a = remap[i0]
+        let b = remap[i1]
+        let c = remap[i2]
+        let n = unique[b.to_u64()].sub(unique[a.to_u64()])
+            .cross(unique[c.to_u64()].sub(unique[a.to_u64()]))
+            .try_normalize() ?? bc_math.Vec3.zero()
+        tri_normals.push(n)
+        if a == b || b == c || c == a { continue }
+
+        let fid = if t < mesh.face_ids.len() { mesh.face_ids[t] } else { 0u32 }
+        let es: [u64; 3] = [pack_edge_u64(a, b), pack_edge_u64(b, c), pack_edge_u64(c, a)]
+        for k in 0..3u64 {
+            let ek = es[k]
+            match edge_inc.get_cloned(ek) {
+                .Some(list) => {
+                    list.push((t, fid))
+                    let _ = edge_inc.insert(ek, move list)
+                }
+                .None => {
+                    edge_keys.push(ek)
+                    let _ = edge_inc.insert(ek, [(t, fid)])
+                }
+            }
+        }
+    }
+
+    // Group topological boundary segments by unordered face pair `(min_f, max_f)`
+    let pair_segs: Map<u64, Vec<(u32, u32)>> = Map.new()
+    let pair_keys: Vec<u64> = []
+    let cos_sharp = std.f64.cos(bc_math.deg_to_rad(35.0))
+
+    for i in 0..edge_keys.len() {
+        let ek = edge_keys[i]
+        let inc = edge_inc.get_cloned(ek) ?? []
+        if inc.is_empty() { continue }
+        let va = (ek >> 32).to_u32()
+        let vb = (ek & 0xffff_ffffu64).to_u32()
+        let (t0, f0) = inc[0]
+
+        let emit = false
+        let fa = f0
+        let fb = f0
+        if inc.len() == 1 {
+            // Open boundary edge on a sheet
+            emit = true
+        } else {
+            let (t1, f1) = inc[1]
+            if f0 != f1 {
+                emit = true
+                fa = if f0 < f1 { f0 } else { f1 }
+                fb = if f0 < f1 { f1 } else { f0 }
+            } else if faces.len() <= 1 && tri_normals[t0].dot(tri_normals[t1]) < cos_sharp {
+                // Sharp crease within a single-face solid (e.g. creased SubD)
+                emit = true
+            }
+        }
+
+        if emit {
+            let pk = pack_dir_edge_u64(fa, fb)
+            match pair_segs.get_cloned(pk) {
+                .Some(list) => {
+                    list.push((va, vb))
+                    let _ = pair_segs.insert(pk, move list)
+                }
+                .None => {
+                    pair_keys.push(pk)
+                    let _ = pair_segs.insert(pk, [(va, vb)])
+                }
+            }
+        }
+    }
+
+    // Chain contiguous segments inside each face pair into BRepEdge polylines/loops
+    let next_eid: u32 = 0
+    for pi in 0..pair_keys.len() {
+        let pk = pair_keys[pi]
+        let fa = (pk >> 32).to_u32()
+        let fb = (pk & 0xffff_ffffu64).to_u32()
+        let segs = pair_segs.get_cloned(pk) ?? []
+        if segs.is_empty() { continue }
+
+        let fa_idx = find_face_index(faces, fa)
+        let fb_idx = find_face_index(faces, fb)
+        let both_planar = match (fa_idx, fb_idx) {
+            (.Some(ia), .Some(ib)) => faces[ia].kind == .Planar && faces[ib].kind == .Planar
+            _ => false
+        }
+        let curve_radius: Option<f64> = match (fa_idx, fb_idx) {
+            (.Some(ia), .Some(ib)) => {
+                if faces[ia].cyl_radius is .Some(r) { .Some(r) }
+                else if faces[ib].cyl_radius is .Some(r) { .Some(r) }
+                else { .None }
+            }
+            (.Some(ia), .None) => faces[ia].cyl_radius
+            _ => .None
+        }
+
+        // Turning angle threshold: strict collinearity for plane-plane intersections, smooth for curved rims
+        let min_cos = if both_planar { 0.996 } else { 0.5 }
+        let used = Vec.filled<bool>(segs.len(), false)
+
+        for s_start in 0..segs.len() {
+            if used[s_start] { continue }
+            used[s_start] = true
+            let (u0, v0) = segs[s_start]
+            let chain: Vec<u32> = [u0, v0]
+
+            // Extend forward from tail
+            let fwd = true
+            while fwd {
+                fwd = false
+                let tail = chain[chain.len() - 1]
+                let prev = chain[chain.len() - 2]
+                let d_prev = unique[tail.to_u64()].sub(unique[prev.to_u64()]).normalize()
+                let best_k: Option<u64> = .None
+                let best_dot: f64 = min_cos
+                let best_next: u32 = 0
+
+                for k in 0..segs.len() {
+                    if used[k] { continue }
+                    let (a, b) = segs[k]
+                    let cand: Option<u32> = if a == tail { .Some(b) } else if b == tail { .Some(a) } else { .None }
+                    if cand is .Some(nxt) {
+                        let d_nxt = unique[nxt.to_u64()].sub(unique[tail.to_u64()]).normalize()
+                        let dt = d_prev.dot(d_nxt)
+                        if dt >= best_dot {
+                            best_dot = dt
+                            best_k = .Some(k)
+                            best_next = nxt
+                        }
+                    }
+                }
+                if best_k is .Some(bk) {
+                    used[bk] = true
+                    chain.push(best_next)
+                    if best_next == chain[0] { break }
+                    fwd = true
+                }
+            }
+
+            // Extend backward from head if not closed
+            if chain[chain.len() - 1] != chain[0] {
+                let prefix: Vec<u32> = []
+                let head = chain[0]
+                let after = chain[1]
+                let bwd = true
+                while bwd {
+                    bwd = false
+                    let d_head = unique[head.to_u64()].sub(unique[after.to_u64()]).normalize()
+                    let best_k: Option<u64> = .None
+                    let best_dot: f64 = min_cos
+                    let best_prev: u32 = 0
+                    for k in 0..segs.len() {
+                        if used[k] { continue }
+                        let (a, b) = segs[k]
+                        let cand: Option<u32> = if a == head { .Some(b) } else if b == head { .Some(a) } else { .None }
+                        if cand is .Some(prv) {
+                            let d_prv = unique[prv.to_u64()].sub(unique[head.to_u64()]).normalize()
+                            let dt = d_head.dot(d_prv)
+                            if dt >= best_dot {
+                                best_dot = dt
+                                best_k = .Some(k)
+                                best_prev = prv
+                            }
+                        }
+                    }
+                    if best_k is .Some(bk) {
+                        used[bk] = true
+                        prefix.push(best_prev)
+                        after = head
+                        head = best_prev
+                        if head == chain[chain.len() - 1] { break }
+                        bwd = true
+                    }
+                }
+                if !prefix.is_empty() {
+                    let combined = Vec.with_capacity<u32>(prefix.len() + chain.len())
+                    let idx = prefix.len()
+                    while idx > 0 {
+                        idx -= 1
+                        combined.push(prefix[idx])
+                    }
+                    for ci in 0..chain.len() {
+                        combined.push(chain[ci])
+                    }
+                    chain = combined
+                }
+            }
+
+            // Compute chain length, midpoint, curvature flag
+            let total_len: f64 = 0.0
+            for ci in 0..(chain.len() - 1) {
+                total_len += unique[chain[ci].to_u64()].dist(unique[chain[ci + 1].to_u64()])
+            }
+            if total_len <= 1.0e-8 { continue }
+
+            let p_start = unique[chain[0].to_u64()]
+            let p_end = unique[chain[chain.len() - 1].to_u64()]
+            let half_len = 0.5 * total_len
+            let acc: f64 = 0.0
+            let mid_pt = p_start.lerp(p_end, 0.5)
+            for ci in 0..(chain.len() - 1) {
+                let pa = unique[chain[ci].to_u64()]
+                let pb = unique[chain[ci + 1].to_u64()]
+                let sl = pa.dist(pb)
+                if acc + sl >= half_len && sl > bc_math.EPS {
+                    let frac = (half_len - acc) / sl
+                    mid_pt = pa.lerp(pb, frac)
+                    break
+                }
+                acc += sl
+            }
+
+            let is_curved = !both_planar && (chain.len() > 2 || curve_radius is .Some(_))
+            let rad_out: Option<f64> = if is_curved {
+                match curve_radius {
+                    .Some(r) => .Some(r)
+                    .None => {
+                        if chain[0] == chain[chain.len() - 1] {
+                            .Some(total_len / std.f64.TAU)
+                        } else {
+                            .None
+                        }
+                    }
+                }
+            } else {
+                .None
+            }
+
+            edges.push(BRepEdge {
+                id: next_eid
+                name: "edge_$next_eid"
+                start: p_start
+                end: p_end
+                midpoint: mid_pt
+                length: total_len
+                face_a: fa
+                face_b: fb
+                is_curved
+                radius: rad_out
+            })
+            next_eid += 1
+        }
+    }
+    edges
+}
+
+/// Builds a `Solid` directly from pre-built faces and an already-tessellated `TriMesh`.
+priv fn finalize_solid_with_mesh(
+    name: str,
+    move faces: Vec<BRepFace>,
+    move mesh: bc_geom.TriMesh,
+    is_sheet: bool,
+) -> Solid {
+    let f_vec = faces
+    update_face_metrics_from_mesh(mut f_vec, mesh)
+    let edges = extract_edges_from_mesh(mesh, f_vec.view_of())
+    let sid = compute_solid_id(name, f_vec.len(), mesh.tri_count())
+    let s = Solid {
+        id: sid
+        name: name.clone()
+        faces: f_vec
+        edges
+        mesh
+        is_sheet
+        is_valid: false
+    }
+    let errs = validate_solid(s)
+    s.is_valid = errs.is_empty()
+    s
+}
+
+// ---------------------------------------------------------------------------
+// Public Topology Builders, Validation, Transforms, Picking & Summaries
+// ---------------------------------------------------------------------------
+
+/// Builds a `Solid` from a list of `BRepFace`s, tessellating them and extracting edges.
+pub fn build_solid_from_faces(name: str, faces: Vec<BRepFace>, is_sheet: bool) -> Solid {
+    let s = Solid {
+        id: compute_solid_id(name, faces.len(), 0)
+        name: name.clone()
+        faces: faces.clone()
+        edges: []
+        mesh: bc_geom.TriMesh.new()
+        is_sheet
+        is_valid: false
+    }
+    rebuild_edges_and_mesh(mut s, 0.05)
+    s
+}
+
+/// Rebuilds the triangle mesh (from faces when empty or all planar/untrimmed) and topological edges.
+pub fn rebuild_edges_and_mesh(mut s: Solid, chord_tol: f64) {
+    let tol = if chord_tol > 1.0e-5 { chord_tol } else { 0.05 }
+    let all_planar_with_loops = !s.faces.is_empty() && (for i in 0..s.faces.len() {
+        if s.faces[i].kind != .Planar || s.faces[i].outer.len() < 3 {
+            break false
+        }
+    } else {
+        true
+    })
+
+    if s.mesh.tri_count() == 0 || all_planar_with_loops {
+        let m = bc_geom.TriMesh.new()
+        for i in 0..s.faces.len() {
+            tessellate_single_face(mut m, s.faces[i], tol)
+        }
+        s.mesh = m
+    }
+
+    update_face_metrics_from_mesh(mut s.faces, s.mesh)
+    s.edges = extract_edges_from_mesh(s.mesh, s.faces.view_of())
+    s.id = compute_solid_id(s.name, s.faces.len(), s.mesh.tri_count())
+    let errs = validate_solid(s)
+    s.is_valid = errs.is_empty()
+}
+
+/// Validates topological and geometric consistency of `s`, returning human-readable diagnostics.
+pub fn validate_solid(s: Solid) -> Vec<str> {
+    let issues: Vec<str> = []
+    if s.faces.is_empty() {
+        issues.push("solid has no faces")
+    }
+    if s.mesh.tri_count() == 0 {
+        issues.push("solid mesh has no triangles")
+    }
+    for i in 0..s.mesh.positions.len() {
+        if !s.mesh.positions[i].is_finite() {
+            issues.push("solid mesh contains non-finite vertex coordinates")
+            break
+        }
+    }
+    let valid_fids: Set<u32> = Set.new()
+    for i in 0..s.faces.len() {
+        let f = s.faces[i]
+        let _ = valid_fids.insert(f.id)
+        if !std.f64.is_finite(f.area) || f.area < 0.0 {
+            issues.push("face ${f.id} has invalid area")
+        }
+        if !f.normal.is_finite() || f.normal.len_sq() <= bc_math.EPS {
+            issues.push("face ${f.id} has degenerate normal")
+        }
+    }
+    for i in 0..s.edges.len() {
+        let e = s.edges[i]
+        if !valid_fids.contains(e.face_a) || !valid_fids.contains(e.face_b) {
+            issues.push("edge ${e.id} references unknown face")
+        }
+        if !std.f64.is_finite(e.length) || e.length <= 0.0 {
+            issues.push("edge ${e.id} has non-positive length")
+        }
+    }
+    if !s.is_sheet && s.mesh.tri_count() > 0 {
+        if !s.mesh.is_watertight() {
+            issues.push("solid mesh is not watertight")
+        }
+        let mp = s.mesh.mass_properties()
+        if !std.f64.is_finite(mp.volume) || mp.volume <= 1.0e-12 {
+            issues.push("solid has non-positive signed volume")
+        }
+    }
+    issues
+}
+
+/// Returns the 3D axis-aligned bounding box of `s`.
+pub fn Solid.aabb(s: Solid) -> bc_math.Aabb3 {
+    if s.mesh.vertex_count() > 0 {
+        return s.mesh.aabb()
+    }
+    let box3 = bc_math.Aabb3.empty()
+    for i in 0..s.faces.len() {
+        for j in 0..s.faces[i].outer.len() {
+            box3 = box3.include_point(s.faces[i].outer[j])
+        }
+    }
+    box3
+}
+
+/// Computes exact divergence-theorem mass properties of `s`.
+pub fn Solid.mass_properties(s: Solid) -> bc_geom.MassProps {
+    s.mesh.mass_properties()
+}
+
+/// Applies an affine 4x4 transformation `m` to `s`, preserving outward winding under reflections.
+pub fn Solid.transform(s: Solid, m: bc_math.Mat4) -> Solid {
+    let reflected = m.upper_mat3().det() < 0.0
+    let new_faces = Vec.with_capacity<BRepFace>(s.faces.len())
+
+    for i in 0..s.faces.len() {
+        let f = s.faces[i]
+        let new_outer = Vec.with_capacity<bc_math.Vec3>(f.outer.len())
+        for j in 0..f.outer.len() {
+            new_outer.push(m.transform_point(f.outer[j]))
+        }
+        if reflected {
+            reverse_vec3_loop(mut new_outer)
+        }
+
+        let new_holes = Vec.with_capacity<Vec<bc_math.Vec3>>(f.holes.len())
+        for h in 0..f.holes.len() {
+            let nh = Vec.with_capacity<bc_math.Vec3>(f.holes[h].len())
+            for j in 0..f.holes[h].len() {
+                nh.push(m.transform_point(f.holes[h][j]))
+            }
+            if reflected {
+                reverse_vec3_loop(mut nh)
+            }
+            new_holes.push(move nh)
+        }
+
+        let new_n = m.transform_normal(f.normal)
+        let new_surf_raw = f.surface.transform(m)
+        let new_surf: bc_geom.Surface3D = match new_surf_raw {
+            .Planar(pl) => {
+                if pl.normal.dot(new_n) < 0.0 { .Planar(pl.flip()) } else { .Planar(pl) }
+            }
+            other => other
+        }
+        let new_cyl_origin: Option<bc_math.Vec3> = match f.cyl_origin {
+            .Some(o) => .Some(m.transform_point(o))
+            .None => .None
+        }
+        let new_cyl_axis: Option<bc_math.Vec3> = match f.cyl_axis {
+            .Some(ax) => .Some(m.transform_vector(ax).normalize())
+            .None => .None
+        }
+        let new_cyl_radius: Option<f64> = match (f.cyl_radius, f.cyl_axis) {
+            (.Some(r), .Some(ax)) => {
+                let (u, v) = ax.orthogonal_basis()
+                let su = m.transform_vector(u).len()
+                let sv = m.transform_vector(v).len()
+                .Some(r * 0.5 * (su + sv))
+            }
+            (.Some(r), .None) => {
+                let sx = m.transform_vector(bc_math.Vec3.unit_x()).len()
+                let sy = m.transform_vector(bc_math.Vec3.unit_y()).len()
+                let sz = m.transform_vector(bc_math.Vec3.unit_z()).len()
+                .Some(r * (sx + sy + sz) / 3.0)
+            }
+            _ => .None
+        }
+
+        new_faces.push(BRepFace {
+            id: f.id
+            name: f.name.clone()
+            kind: f.kind
+            surface: new_surf
+            outer: new_outer
+            holes: new_holes
+            normal: new_n
+            area: f.area
+            center: m.transform_point(f.center)
+            cyl_origin: new_cyl_origin
+            cyl_axis: new_cyl_axis
+            cyl_radius: new_cyl_radius
+        })
+    }
+
+    let new_mesh = s.mesh.clone()
+    new_mesh.transform(m)
+
+    finalize_solid_with_mesh(s.name, move new_faces, move new_mesh, s.is_sheet)
+}
+
+/// Mirrors `s` across `plane`, returning an outward-oriented reflected solid.
+pub fn Solid.mirror(s: Solid, plane: bc_math.Plane) -> Solid {
+    let n = plane.normal.normalize()
+    let d = n.dot(plane.origin)
+    let mat = bc_math.Mat4 {
+        m: [
+            1.0 - 2.0 * n.x * n.x, -2.0 * n.x * n.y,      -2.0 * n.x * n.z,      2.0 * d * n.x,
+            -2.0 * n.y * n.x,      1.0 - 2.0 * n.y * n.y, -2.0 * n.y * n.z,      2.0 * d * n.y,
+            -2.0 * n.z * n.x,      -2.0 * n.z * n.y,      1.0 - 2.0 * n.z * n.z, 2.0 * d * n.z,
+            0.0,                   0.0,                   0.0,                   1.0,
+        ]
+    }
+    s.transform(mat)
+}
+
+/// Scales `s` by `(sx, sy, sz)` about `pivot`.
+pub fn Solid.scale(s: Solid, sx: f64, sy: f64, sz: f64, pivot: bc_math.Vec3) -> Solid {
+    let t1 = bc_math.Mat4.translation(pivot)
+    let sc = bc_math.Mat4.scale(bc_math.Vec3.new(sx, sy, sz))
+    let t0 = bc_math.Mat4.translation(pivot.neg())
+    s.transform(t1.mul(sc).mul(t0))
+}
+
+/// Picks the `BRepFace.id` closest to 3D query point `pt`.
+pub fn pick_nearest_face(s: Solid, pt: bc_math.Vec3) -> Option<u32> {
+    if s.faces.is_empty() { return .None }
+    let nt = s.mesh.tri_count()
+    let nv = s.mesh.positions.len()
+    if nt > 0 && nv > 0 {
+        let best_d = std.f64.INFINITY
+        let best_fid: u32 = s.faces[0].id
+        let found = false
+        for t in 0..nt {
+            let i0 = s.mesh.indices[t * 3].to_u64()
+            let i1 = s.mesh.indices[t * 3 + 1].to_u64()
+            let i2 = s.mesh.indices[t * 3 + 2].to_u64()
+            if i0 >= nv || i1 >= nv || i2 >= nv { continue }
+            let (d, _) = bc_math.point_triangle_dist_3d(
+                pt,
+                s.mesh.positions[i0],
+                s.mesh.positions[i1],
+                s.mesh.positions[i2],
+            )
+            if d < best_d {
+                best_d = d
+                best_fid = if t < s.mesh.face_ids.len() { s.mesh.face_ids[t] } else { s.faces[0].id }
+                found = true
+            }
+        }
+        if found { return .Some(best_fid) }
+    }
+
+    let best_d = std.f64.INFINITY
+    let best_fid = s.faces[0].id
+    for i in 0..s.faces.len() {
+        let d = pt.dist(s.faces[i].center)
+        if d < best_d {
+            best_d = d
+            best_fid = s.faces[i].id
+        }
+    }
+    .Some(best_fid)
+}
+
+/// Picks the `BRepEdge.id` closest to 3D query point `pt`.
+pub fn pick_nearest_edge(s: Solid, pt: bc_math.Vec3) -> Option<u32> {
+    if s.edges.is_empty() { return .None }
+    let best_d = std.f64.INFINITY
+    let best_eid = s.edges[0].id
+
+    for i in 0..s.edges.len() {
+        let e = s.edges[i]
+        let d = if !e.is_curved {
+            let (sd, _) = bc_math.point_segment_dist_3d(pt, e.start, e.end)
+            sd
+        } else {
+            // Check curved rim using adjacent cylinder/cone axis when available, plus sample points
+            let d_pts = std.f64.min(std.f64.min(pt.dist(e.start), pt.dist(e.end)), pt.dist(e.midpoint))
+            let cyl_d: Option<f64> = match find_face_index(s.faces.view_of(), e.face_a) {
+                .Some(ia) => {
+                    match (s.faces[ia].cyl_origin, s.faces[ia].cyl_axis, e.radius) {
+                        (.Some(co), .Some(ca), .Some(r)) => {
+                            let h = e.start.sub(co).dot(ca)
+                            let center = co.add(ca.scale(h))
+                            let pl = bc_math.Plane.from_origin_normal(center, ca)
+                            let c3 = bc_geom.Circle3.new(pl, r)
+                            let (_, _, cd) = c3.closest_point(pt)
+                            .Some(cd)
+                        }
+                        _ => .None
+                    }
+                }
+                .None => .None
+            }
+            let cyl_d2: Option<f64> = match cyl_d {
+                .Some(v) => .Some(v)
+                .None => {
+                    match find_face_index(s.faces.view_of(), e.face_b) {
+                        .Some(ib) => {
+                            match (s.faces[ib].cyl_origin, s.faces[ib].cyl_axis, e.radius) {
+                                (.Some(co), .Some(ca), .Some(r)) => {
+                                    let h = e.start.sub(co).dot(ca)
+                                    let center = co.add(ca.scale(h))
+                                    let pl = bc_math.Plane.from_origin_normal(center, ca)
+                                    let c3 = bc_geom.Circle3.new(pl, r)
+                                    let (_, _, cd) = c3.closest_point(pt)
+                                    .Some(cd)
+                                }
+                                _ => .None
+                            }
+                        }
+                        .None => .None
+                    }
+                }
+            }
+            match cyl_d2 {
+                .Some(cd) => std.f64.min(d_pts, cd)
+                .None => d_pts
+            }
+        }
+        if d < best_d {
+            best_d = d
+            best_eid = e.id
+        }
+    }
+    .Some(best_eid)
+}
+
+/// Builds a detailed topology summary for inspection (exact parity with SolidCraft `body_topology`).
+pub fn body_topology_summary(s: Solid) -> TopologySummary {
+    let mp = s.mesh.mass_properties()
+    let planar: u64 = 0
+    let cyl: u64 = 0
+    let cone: u64 = 0
+    let sph: u64 = 0
+    let tor: u64 = 0
+    let free: u64 = 0
+
+    let face_infos = Vec.with_capacity<FaceTopologyInfo>(s.faces.len())
+    for i in 0..s.faces.len() {
+        let f = s.faces[i]
+        match f.kind {
+            .Planar => planar += 1
+            .Cylindrical => cyl += 1
+            .Conical => cone += 1
+            .Spherical => sph += 1
+            .Toroidal => tor += 1
+            .Freeform => free += 1
+        }
+        face_infos.push(FaceTopologyInfo {
+            id: f.id
+            name: f.name.clone()
+            kind: f.kind
+            surface_type: f.surface.surface_type_name()
+            normal: f.normal
+            area: f.area
+            center: f.center
+            cyl_origin: f.cyl_origin
+            cyl_axis: f.cyl_axis
+            cyl_radius: f.cyl_radius
+        })
+    }
+
+    let edge_infos = Vec.with_capacity<EdgeTopologyInfo>(s.edges.len())
+    for i in 0..s.edges.len() {
+        let e = s.edges[i]
+        edge_infos.push(EdgeTopologyInfo {
+            id: e.id
+            name: e.name.clone()
+            start: e.start
+            end: e.end
+            midpoint: e.midpoint
+            length: e.length
+            face_a: e.face_a
+            face_b: e.face_b
+            is_curved: e.is_curved
+            radius: e.radius
+        })
+    }
+
+    TopologySummary {
+        body_name: s.name.clone()
+        is_sheet: s.is_sheet
+        is_valid: s.is_valid
+        is_watertight: mp.is_watertight
+        face_count: s.faces.len()
+        edge_count: s.edges.len()
+        planar_faces: planar
+        cylindrical_faces: cyl
+        conical_faces: cone
+        spherical_faces: sph
+        toroidal_faces: tor
+        freeform_faces: free
+        volume: mp.volume
+        surface_area: mp.surface_area
+        aabb: mp.aabb
+        faces: face_infos
+        edges: edge_infos
+    }
+}

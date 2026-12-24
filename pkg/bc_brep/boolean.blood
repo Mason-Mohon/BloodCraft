@@ -1,0 +1,1110 @@
+/// Exact 3D CSG / B-Rep Boolean Engine using flat-arena polygon BSP tree splitting,
+/// coplanar classification, T-junction healing, face metadata preservation, half-space
+/// body splitting, interference checking, and exact minimum clearance.
+namespace bc_brep
+
+/// Tolerance for BSP plane classification and polygon splitting.
+priv const BSP_EPS: f64 = 1.0e-7
+
+/// Interference check output between two solids.
+pub struct InterferenceResult {
+    pub overlaps: bool
+    pub overlap_volume: f64
+    pub overlap_aabb: bc_math.Aabb3
+    pub intersection_solid: Option<Solid>
+}
+
+// ---------------------------------------------------------------------------
+// Polygon BSP Engine (Flat Arena, Iterative Traversal)
+// ---------------------------------------------------------------------------
+
+/// Convex planar polygon carried through BSP splitting with source face metadata.
+priv struct CsgPoly {
+    priv verts: Vec<bc_math.Vec3>
+    priv normal: bc_math.Vec3
+    priv plane_d: f64
+    priv face_id: u32
+    priv from_b: bool
+}
+
+/// Flat-array BSP tree node.
+priv struct BspNode {
+    priv plane_n: bc_math.Vec3
+    priv plane_d: f64
+    priv polys: Vec<CsgPoly>
+    priv front: Option<u32>
+    priv back: Option<u32>
+}
+
+/// Arena-backed BSP tree representing a solid boundary.
+priv struct BspTree {
+    priv nodes: Vec<BspNode>
+    priv root: Option<u32>
+}
+
+/// Constructs a `CsgPoly` if the vertices form a valid non-degenerate polygon.
+priv fn make_csg_poly(
+    verts: Vec<bc_math.Vec3>,
+    normal: bc_math.Vec3,
+    plane_d: f64,
+    face_id: u32,
+    from_b: bool,
+) -> Option<CsgPoly> {
+    if verts.len() < 3 { return .None }
+    // Deduplicate consecutive near-coincident vertices
+    let clean = Vec.with_capacity<bc_math.Vec3>(verts.len())
+    for i in 0..verts.len() {
+        let p = verts[i]
+        if clean.is_empty() || p.dist_sq(clean[clean.len() - 1]) > 1.0e-18 {
+            clean.push(p)
+        }
+    }
+    while clean.len() > 1 && clean[clean.len() - 1].dist_sq(clean[0]) <= 1.0e-18 {
+        clean.truncate(clean.len() - 1)
+    }
+    if clean.len() < 3 { return .None }
+
+    // Reject zero-area sliver polygons
+    let area2: f64 = 0.0
+    let p0 = clean[0]
+    for i in 1..(clean.len() - 1) {
+        area2 += clean[i].sub(p0).cross(clean[i + 1].sub(p0)).len()
+    }
+    if area2 <= 1.0e-12 { return .None }
+
+    .Some(CsgPoly { verts: clean, normal, plane_d, face_id, from_b })
+}
+
+/// Flips a polygon's winding and plane orientation in place.
+priv fn invert_csg_poly(mut p: CsgPoly) {
+    reverse_vec3_loop(mut p.verts)
+    p.normal = p.normal.neg()
+    p.plane_d = -p.plane_d
+}
+
+/// Converts all non-degenerate triangles of a `Solid`'s mesh into `CsgPoly`s.
+priv fn solid_to_csg_polys(s: Solid, from_b: bool) -> Vec<CsgPoly> {
+    let nt = s.mesh.tri_count()
+    let nv = s.mesh.positions.len()
+    let out = Vec.with_capacity<CsgPoly>(nt)
+    for t in 0..nt {
+        let i0 = s.mesh.indices[t * 3].to_u64()
+        let i1 = s.mesh.indices[t * 3 + 1].to_u64()
+        let i2 = s.mesh.indices[t * 3 + 2].to_u64()
+        if i0 >= nv || i1 >= nv || i2 >= nv { continue }
+        let a = s.mesh.positions[i0]
+        let b = s.mesh.positions[i1]
+        let c = s.mesh.positions[i2]
+        let cr = b.sub(a).cross(c.sub(a))
+        let len = cr.len()
+        if len <= 1.0e-12 { continue }
+        let n = cr.scale(1.0 / len)
+        let d = n.dot(a)
+        let fid = if t < s.mesh.face_ids.len() { s.mesh.face_ids[t] } else { 0u32 }
+        out.push(CsgPoly { verts: [a, b, c], normal: n, plane_d: d, face_id: fid, from_b })
+    }
+    out
+}
+
+/// Classifies and splits `poly` against plane `(plane_n, plane_d)` for BSP tree building:
+/// coplanar polygons (either orientation) go to `coplanar`, others to `front` / `back`.
+priv fn split_poly_build(
+    plane_n: bc_math.Vec3,
+    plane_d: f64,
+    poly: CsgPoly,
+    mut coplanar: Vec<CsgPoly>,
+    mut front: Vec<CsgPoly>,
+    mut back: Vec<CsgPoly>,
+) {
+    let nv = poly.verts.len()
+    let poly_type: u8 = 0
+    let types = Vec.with_capacity<u8>(nv)
+    let dists = Vec.with_capacity<f64>(nv)
+
+    for i in 0..nv {
+        let d = plane_n.dot(poly.verts[i]) - plane_d
+        dists.push(d)
+        let t: u8 = if d < -BSP_EPS { 2u8 } else if d > BSP_EPS { 1u8 } else { 0u8 }
+        poly_type = poly_type | t
+        types.push(t)
+    }
+
+    if poly_type == 0u8 {
+        coplanar.push(poly.clone())
+    } else if poly_type == 1u8 {
+        front.push(poly.clone())
+    } else if poly_type == 2u8 {
+        back.push(poly.clone())
+    } else {
+        split_poly_spanning(poly, types.view_of(), dists.view_of(), mut front, mut back)
+    }
+}
+
+/// Classifies and splits `poly` against plane `(plane_n, plane_d)` for BSP clipping:
+/// coplanar-front goes to `front`, coplanar-back goes to `back`.
+priv fn split_poly_clip(
+    plane_n: bc_math.Vec3,
+    plane_d: f64,
+    poly: CsgPoly,
+    mut front: Vec<CsgPoly>,
+    mut back: Vec<CsgPoly>,
+) {
+    let nv = poly.verts.len()
+    let poly_type: u8 = 0
+    let types = Vec.with_capacity<u8>(nv)
+    let dists = Vec.with_capacity<f64>(nv)
+
+    for i in 0..nv {
+        let d = plane_n.dot(poly.verts[i]) - plane_d
+        dists.push(d)
+        let t: u8 = if d < -BSP_EPS { 2u8 } else if d > BSP_EPS { 1u8 } else { 0u8 }
+        poly_type = poly_type | t
+        types.push(t)
+    }
+
+    if poly_type == 0u8 {
+        if plane_n.dot(poly.normal) > 0.0 {
+            front.push(poly.clone())
+        } else {
+            back.push(poly.clone())
+        }
+    } else if poly_type == 1u8 {
+        front.push(poly.clone())
+    } else if poly_type == 2u8 {
+        back.push(poly.clone())
+    } else {
+        split_poly_spanning(poly, types.view_of(), dists.view_of(), mut front, mut back)
+    }
+}
+
+/// Sutherland-Hodgman split of a spanning polygon into `front` and `back` halves.
+priv fn split_poly_spanning(
+    poly: CsgPoly,
+    types: [u8],
+    dists: [f64],
+    mut front: Vec<CsgPoly>,
+    mut back: Vec<CsgPoly>,
+) {
+    let nv = poly.verts.len()
+    let f_verts = Vec.with_capacity<bc_math.Vec3>(nv + 1)
+    let b_verts = Vec.with_capacity<bc_math.Vec3>(nv + 1)
+    for i in 0..nv {
+        let j = (i + 1) % nv
+        let ti = types[i]
+        let tj = types[j]
+        let vi = poly.verts[i]
+        let vj = poly.verts[j]
+        if ti != 2u8 { f_verts.push(vi) }
+        if ti != 1u8 { b_verts.push(vi) }
+        if (ti | tj) == 3u8 {
+            let denom = dists[i] - dists[j]
+            let alpha = if std.f64.abs(denom) > 1.0e-15 {
+                bc_math.clamp_f64(dists[i] / denom, 0.0, 1.0)
+            } else {
+                0.5
+            }
+            let mid = vi.lerp(vj, alpha)
+            f_verts.push(mid)
+            b_verts.push(mid)
+        }
+    }
+    if make_csg_poly(f_verts, poly.normal, poly.plane_d, poly.face_id, poly.from_b) is .Some(fp) {
+        front.push(move fp)
+    }
+    if make_csg_poly(b_verts, poly.normal, poly.plane_d, poly.face_id, poly.from_b) is .Some(bp) {
+        back.push(move bp)
+    }
+}
+
+/// Evaluates splitting balance score of plane `(pn, pd)` over `polys` (lower is better).
+priv fn score_split_plane(pn: bc_math.Vec3, pd: f64, polys: [CsgPoly]) -> u64 {
+    let f_cnt: u64 = 0
+    let b_cnt: u64 = 0
+    let splits: u64 = 0
+    let step = if polys.len() > 64 { polys.len() / 64 } else { 1 }
+    let idx: u64 = 0
+    while idx < polys.len() {
+        let p = polys[idx]
+        let pt: u8 = 0
+        for k in 0..p.verts.len() {
+            let d = pn.dot(p.verts[k]) - pd
+            if d < -BSP_EPS { pt = pt | 2u8 }
+            else if d > BSP_EPS { pt = pt | 1u8 }
+        }
+        if pt == 1u8 { f_cnt += 1 }
+        else if pt == 2u8 { b_cnt += 1 }
+        else if pt == 3u8 { splits += 1 }
+        idx += step
+    }
+    let diff = if f_cnt >= b_cnt { f_cnt - b_cnt } else { b_cnt - f_cnt }
+    splits * 3 + diff
+}
+
+/// Selects a well-balanced splitting plane index from `polys`.
+priv fn pick_best_splitter(polys: [CsgPoly]) -> u64 {
+    let n = polys.len()
+    if n <= 4 { return 0 }
+    let samples = if n < 12 { n } else { 12 }
+    let best_idx: u64 = 0
+    let best_score = 0xffff_ffff_ffff_ffffu64
+    for s in 0..samples {
+        let cand = (s * n) / samples
+        let sc = score_split_plane(polys[cand].normal, polys[cand].plane_d, polys)
+        if sc < best_score {
+            best_score = sc
+            best_idx = cand
+            if sc == 0 { break }
+        }
+    }
+    best_idx
+}
+
+/// Appends polygons into `tree` iteratively, creating child nodes as needed.
+priv fn bsp_build(mut tree: BspTree, move init_polys: Vec<CsgPoly>) {
+    if init_polys.is_empty() { return }
+    let root_idx = match tree.root {
+        .Some(r) => r
+        .None => {
+            let idx = pick_best_splitter(init_polys.view_of())
+            let pn = init_polys[idx].normal
+            let pd = init_polys[idx].plane_d
+            let nid = tree.nodes.len().to_u32()
+            tree.nodes.push(BspNode { plane_n: pn, plane_d: pd, polys: [], front: .None, back: .None })
+            tree.root = .Some(nid)
+            nid
+        }
+    }
+
+    let stack: Vec<(u32, Vec<CsgPoly>)> = [(root_idx, init_polys)]
+    while !stack.is_empty() {
+        let last = stack.len() - 1
+        let (nid, batch) = stack[last].clone()
+        stack.truncate(last)
+        if batch.is_empty() { continue }
+
+        let pn = tree.nodes[nid.to_u64()].plane_n
+        let pd = tree.nodes[nid.to_u64()].plane_d
+        let f_list: Vec<CsgPoly> = []
+        let b_list: Vec<CsgPoly> = []
+        let coplanar: Vec<CsgPoly> = []
+
+        for i in 0..batch.len() {
+            split_poly_build(pn, pd, batch[i], mut coplanar, mut f_list, mut b_list)
+        }
+        for i in 0..coplanar.len() {
+            tree.nodes[nid.to_u64()].polys.push(coplanar[i].clone())
+        }
+
+        if !f_list.is_empty() {
+            let f_id = match tree.nodes[nid.to_u64()].front {
+                .Some(id) => id
+                .None => {
+                    let sidx = pick_best_splitter(f_list.view_of())
+                    let cid = tree.nodes.len().to_u32()
+                    tree.nodes.push(BspNode {
+                        plane_n: f_list[sidx].normal
+                        plane_d: f_list[sidx].plane_d
+                        polys: []
+                        front: .None
+                        back: .None
+                    })
+                    tree.nodes[nid.to_u64()].front = .Some(cid)
+                    cid
+                }
+            }
+            stack.push((f_id, move f_list))
+        }
+
+        if !b_list.is_empty() {
+            let b_id = match tree.nodes[nid.to_u64()].back {
+                .Some(id) => id
+                .None => {
+                    let sidx = pick_best_splitter(b_list.view_of())
+                    let cid = tree.nodes.len().to_u32()
+                    tree.nodes.push(BspNode {
+                        plane_n: b_list[sidx].normal
+                        plane_d: b_list[sidx].plane_d
+                        polys: []
+                        front: .None
+                        back: .None
+                    })
+                    tree.nodes[nid.to_u64()].back = .Some(cid)
+                    cid
+                }
+            }
+            stack.push((b_id, move b_list))
+        }
+    }
+}
+
+/// Inverts solid/empty space inside `tree` in place (flat loop, zero recursion).
+priv fn bsp_invert(mut tree: BspTree) {
+    for node in mut tree.nodes {
+        node.plane_n = node.plane_n.neg()
+        node.plane_d = -node.plane_d
+        let tmp = node.front
+        node.front = node.back
+        node.back = tmp
+        for p in mut node.polys {
+            invert_csg_poly(mut p)
+        }
+    }
+}
+
+/// Removes all portions of `input_polys` lying inside (behind) `clipper`.
+priv fn bsp_clip_polygons(clipper: BspTree, input_polys: Vec<CsgPoly>) -> Vec<CsgPoly> {
+    let root_id = match clipper.root {
+        .Some(r) => r
+        .None => return input_polys.clone()
+    }
+    let out: Vec<CsgPoly> = []
+    let stack: Vec<(u32, Vec<CsgPoly>)> = [(root_id, input_polys.clone())]
+
+    while !stack.is_empty() {
+        let last = stack.len() - 1
+        let (nid, batch) = stack[last].clone()
+        stack.truncate(last)
+        if batch.is_empty() { continue }
+
+        let node = clipper.nodes[nid.to_u64()]
+        let f_list: Vec<CsgPoly> = []
+        let b_list: Vec<CsgPoly> = []
+        for i in 0..batch.len() {
+            // coplanar_front -> front (kept at leaf), coplanar_back -> back (discarded at leaf)
+            split_poly_clip(node.plane_n, node.plane_d, batch[i], mut f_list, mut b_list)
+        }
+
+        if !f_list.is_empty() {
+            match node.front {
+                .Some(fid) => stack.push((fid, move f_list))
+                .None => {
+                    for i in 0..f_list.len() { out.push(f_list[i].clone()) }
+                }
+            }
+        }
+        if !b_list.is_empty() {
+            if node.back is .Some(bid) {
+                stack.push((bid, move b_list))
+            }
+        }
+    }
+    out
+}
+
+/// Clips all polygons stored in `target` against `clipper`, preserving `target`'s splitting planes!
+priv fn bsp_clip_to(mut target: BspTree, clipper: BspTree) {
+    for node in mut target.nodes {
+        if !node.polys.is_empty() {
+            node.polys = bsp_clip_polygons(clipper, node.polys)
+        }
+    }
+}
+
+/// Collects all polygons stored across every node of `tree`.
+priv fn bsp_all_polygons(tree: BspTree) -> Vec<CsgPoly> {
+    let out: Vec<CsgPoly> = []
+    for i in 0..tree.nodes.len() {
+        let ps = tree.nodes[i].polys.view_of()
+        for j in 0..ps.len() {
+            out.push(ps[j].clone())
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// T-Junction Healing & B-Rep Face Group Reconstruction
+// ---------------------------------------------------------------------------
+
+/// Splits triangles along unmatched boundary edges whenever a welded boundary vertex lies
+/// strictly inside an unmatched half-edge (eliminating T-junctions from BSP splits).
+priv fn heal_t_junctions(mesh: bc_geom.TriMesh, weld_tol: f64) -> bc_geom.TriMesh {
+    let welded = mesh.weld_vertices(weld_tol)
+    if welded.tri_count() == 0 { return welded }
+
+    let verts = welded.positions.clone()
+    let tris: Vec<(u32, u32, u32, u32)> = []
+    let nt = welded.tri_count()
+    for t in 0..nt {
+        let i0 = welded.indices[t * 3]
+        let i1 = welded.indices[t * 3 + 1]
+        let i2 = welded.indices[t * 3 + 2]
+        if i0 == i1 || i1 == i2 || i2 == i0 { continue }
+        let pa = verts[i0.to_u64()]
+        let pb = verts[i1.to_u64()]
+        let pc = verts[i2.to_u64()]
+        if pb.sub(pa).cross(pc.sub(pa)).len() <= 1.0e-12 { continue }
+        let fid = if t < welded.face_ids.len() { welded.face_ids[t] } else { 0u32 }
+        tris.push((i0, i1, i2, fid))
+    }
+
+    // Up to 8 passes of T-junction edge splitting (exits immediately once closed)
+    for _ in 0..8u64 {
+        let he_cnt: Map<u64, u32> = Map.new()
+        for ti in 0..tris.len() {
+            let (a, b, c, _) = tris[ti]
+            let es: [u64; 3] = [pack_dir_edge_u64(a, b), pack_dir_edge_u64(b, c), pack_dir_edge_u64(c, a)]
+            for k in 0..3u64 {
+                let cnt = he_cnt.get_cloned(es[k]) ?? 0u32
+                let _ = he_cnt.insert(es[k], cnt + 1u32)
+            }
+        }
+
+        // Collect vertices touching any unmatched half-edge
+        let bvert_set: Set<u32> = Set.new()
+        let bverts: Vec<u32> = []
+        let unmatched_edges: Set<u64> = Set.new()
+        for ti in 0..tris.len() {
+            let (a, b, c, _) = tris[ti]
+            let pairs: [(u32, u32); 3] = [(a, b), (b, c), (c, a)]
+            for k in 0..3u64 {
+                let (u, v) = pairs[k]
+                let opp = pack_dir_edge_u64(v, u)
+                if (he_cnt.get_cloned(opp) ?? 0u32) == 0u32 {
+                    let _ = unmatched_edges.insert(pack_dir_edge_u64(u, v))
+                    if !bvert_set.contains(u) {
+                        let _ = bvert_set.insert(u)
+                        bverts.push(u)
+                    }
+                    if !bvert_set.contains(v) {
+                        let _ = bvert_set.insert(v)
+                        bverts.push(v)
+                    }
+                }
+            }
+        }
+        if bverts.is_empty() { break }
+
+        let next_tris = Vec.with_capacity<(u32, u32, u32, u32)>(tris.len())
+        let did_split = false
+        for ti in 0..tris.len() {
+            let (a, b, c, fid) = tris[ti]
+            let split_done = false
+            let edges3: [(u32, u32, u32); 3] = [(a, b, c), (b, c, a), (c, a, b)]
+            for ei in 0..3u64 {
+                let (u, v, opp_v) = edges3[ei]
+                if !unmatched_edges.contains(pack_dir_edge_u64(u, v)) { continue }
+                let pu = verts[u.to_u64()]
+                let pv = verts[v.to_u64()]
+                let uv = pv.sub(pu)
+                let l2 = uv.len_sq()
+                if l2 <= 1.0e-14 { continue }
+
+                // Find all boundary vertices lying strictly on segment (u, v)
+                let hits_v: Vec<u32> = []
+                let hits_t: Vec<f64> = []
+                for bi in 0..bverts.len() {
+                    let cand = bverts[bi]
+                    if cand == u || cand == v || cand == opp_v { continue }
+                    let pc = verts[cand.to_u64()]
+                    let t = pc.sub(pu).dot(uv) / l2
+                    if t <= 1.0e-5 || t >= 1.0 - 1.0e-5 { continue }
+                    let proj = pu.add(uv.scale(t))
+                    if pc.dist(proj) <= 1.0e-4 {
+                        hits_v.push(cand)
+                        hits_t.push(t)
+                    }
+                }
+                if !hits_v.is_empty() {
+                    // Sort split vertices along edge (u -> v) by parameter t
+                    for i in 1..hits_v.len() {
+                        let kv = hits_v[i]
+                        let kt = hits_t[i]
+                        let j = i
+                        while j > 0 && hits_t[j - 1] > kt {
+                            hits_v[j] = hits_v[j - 1]
+                            hits_t[j] = hits_t[j - 1]
+                            j -= 1
+                        }
+                        hits_v[j] = kv
+                        hits_t[j] = kt
+                    }
+                    let prev = u
+                    for hi in 0..hits_v.len() {
+                        let cur = hits_v[hi]
+                        next_tris.push((prev, cur, opp_v, fid))
+                        prev = cur
+                    }
+                    next_tris.push((prev, v, opp_v, fid))
+                    split_done = true
+                    did_split = true
+                    break
+                }
+            }
+            if !split_done {
+                next_tris.push((a, b, c, fid))
+            }
+        }
+        tris = next_tris
+        if !did_split { break }
+    }
+
+    let out = bc_geom.TriMesh.new()
+    for i in 0..verts.len() {
+        out.positions.push(verts[i])
+        out.normals.push(bc_math.Vec3.unit_z())
+        out.uvs.push(bc_math.Vec2.zero())
+    }
+    for ti in 0..tris.len() {
+        let (a, b, c, fid) = tris[ti]
+        let pa = verts[a.to_u64()]
+        let pb = verts[b.to_u64()]
+        let pc = verts[c.to_u64()]
+        if pb.sub(pa).cross(pc.sub(pa)).len() <= 1.0e-12 { continue }
+        out.indices.push(a)
+        out.indices.push(b)
+        out.indices.push(c)
+        out.face_ids.push(fid)
+    }
+    out.compute_smooth_normals()
+    out
+}
+
+/// Reconstructs a B-Rep `Solid` with preserved face metadata from surviving BSP polygons.
+priv fn build_solid_from_csg_polys(
+    name: str,
+    polys: [CsgPoly],
+    src_a: Solid,
+    src_b: Solid,
+    invert_b_faces: bool,
+) -> Solid fails { KernelError } {
+    if polys.is_empty() {
+        fail KernelError { code: "empty_boolean", message: "boolean operation produced an empty solid" }
+    }
+
+    // Map each `(from_b, orig_face_id)` key to a compact sequential output face ID
+    let key_to_fid: Map<u64, u32> = Map.new()
+    let faces: Vec<BRepFace> = []
+    let raw_mesh = bc_geom.TriMesh.new()
+
+    for i in 0..polys.len() {
+        let p = polys[i]
+        let tag: u64 = if p.from_b { 1u64 << 32 } else { 0u64 }
+        let fkey = tag | p.face_id.to_u64()
+        let out_fid = match key_to_fid.get_cloned(fkey) {
+            .Some(id) => id
+            .None => {
+                let nid = faces.len().to_u32()
+                let _ = key_to_fid.insert(fkey, nid)
+                let src_solid = if p.from_b { src_b } else { src_a }
+                let flip_n = p.from_b && invert_b_faces
+                let face = match find_face_index(src_solid.faces.view_of(), p.face_id) {
+                    .Some(idx) => {
+                        let sf = src_solid.faces[idx]
+                        let fnrm = if flip_n { sf.normal.neg() } else { sf.normal }
+                        let fsurf: bc_geom.Surface3D = match sf.surface {
+                            .Planar(pl) => if flip_n { .Planar(pl.flip()) } else { .Planar(pl) }
+                            .Cylinder(c) => {
+                                if flip_n {
+                                    .Cylinder(bc_geom.CylinderSurf.new(c.plane, -c.radius, c.height))
+                                } else {
+                                    .Cylinder(c)
+                                }
+                            }
+                            other => other.clone()
+                        }
+                        BRepFace {
+                            id: nid
+                            name: sf.name.clone()
+                            kind: sf.kind
+                            surface: fsurf
+                            outer: []
+                            holes: []
+                            normal: fnrm
+                            area: 0.0
+                            center: p.verts[0]
+                            cyl_origin: sf.cyl_origin
+                            cyl_axis: sf.cyl_axis
+                            cyl_radius: sf.cyl_radius
+                        }
+                    }
+                    .None => {
+                        BRepFace {
+                            id: nid
+                            name: "face_$nid"
+                            kind: .Planar
+                            surface: .Planar(bc_math.Plane.from_origin_normal(p.verts[0], p.normal))
+                            outer: []
+                            holes: []
+                            normal: p.normal
+                            area: 0.0
+                            center: p.verts[0]
+                            cyl_origin: .None
+                            cyl_axis: .None
+                            cyl_radius: .None
+                        }
+                    }
+                }
+                faces.push(move face)
+                nid
+            }
+        }
+
+        // Fan-triangulate convex polygon
+        let v0 = p.verts[0]
+        for k in 1..(p.verts.len() - 1) {
+            let v1 = p.verts[k]
+            let v2 = p.verts[k + 1]
+            if v1.sub(v0).cross(v2.sub(v0)).len() > 1.0e-12 {
+                raw_mesh.push_tri(v0, v1, v2, out_fid)
+            }
+        }
+    }
+
+    if raw_mesh.tri_count() == 0 {
+        fail KernelError { code: "empty_boolean", message: "boolean operation produced zero valid triangles" }
+    }
+
+    let healed = heal_t_junctions(raw_mesh, 1.0e-5)
+    let mp = healed.mass_properties()
+    if mp.volume <= 1.0e-9 {
+        fail KernelError { code: "empty_boolean", message: "boolean result has zero volume" }
+    }
+
+    finalize_solid_with_mesh(name, move faces, move healed, false)
+}
+
+/// Performs an exact 3D CSG / B-Rep boolean operation (`Union`, `Subtract`, `Intersect`) on `a` and `b`.
+pub fn boolean_op(name: str, a: Solid, b: Solid, op: BoolOp) -> Solid fails { KernelError } {
+    if a.mesh.tri_count() == 0 || b.mesh.tri_count() == 0 {
+        fail KernelError { code: "empty_operand", message: "boolean_op requires non-empty solids" }
+    }
+
+    let box_a = a.aabb().expand(1.0e-5)
+    let box_b = b.aabb().expand(1.0e-5)
+    if !box_a.intersects(box_b) {
+        match op {
+            .Subtract => {
+                let out = a.clone()
+                out.name = name.clone()
+                out.id = compute_solid_id(name, out.faces.len(), out.mesh.tri_count())
+                return out
+            }
+            .Intersect => {
+                fail KernelError { code: "empty_boolean", message: "disjoint solids have empty intersection" }
+            }
+            .Union => {
+                let polys = solid_to_csg_polys(a, false)
+                let pb = solid_to_csg_polys(b, true)
+                for i in 0..pb.len() { polys.push(pb[i].clone()) }
+                return build_solid_from_csg_polys(name, polys.view_of(), a, b, false)?
+            }
+        }
+    }
+
+    let polys_a = solid_to_csg_polys(a, false)
+    let polys_b = solid_to_csg_polys(b, true)
+
+    let tree_a = BspTree { nodes: [], root: .None }
+    let tree_b = BspTree { nodes: [], root: .None }
+    bsp_build(mut tree_a, move polys_a)
+    bsp_build(mut tree_b, move polys_b)
+
+    match op {
+        .Union => {
+            bsp_clip_to(mut tree_a, tree_b)
+            bsp_clip_to(mut tree_b, tree_a)
+            bsp_invert(mut tree_b)
+            bsp_clip_to(mut tree_b, tree_a)
+            bsp_invert(mut tree_b)
+            let combined = bsp_all_polygons(tree_a)
+            let pb = bsp_all_polygons(tree_b)
+            for i in 0..pb.len() { combined.push(pb[i].clone()) }
+            build_solid_from_csg_polys(name, combined.view_of(), a, b, false)?
+        }
+        .Subtract => {
+            bsp_invert(mut tree_a)
+            bsp_clip_to(mut tree_a, tree_b)
+            bsp_clip_to(mut tree_b, tree_a)
+            bsp_invert(mut tree_b)
+            bsp_clip_to(mut tree_b, tree_a)
+            bsp_invert(mut tree_b)
+            let combined = bsp_all_polygons(tree_a)
+            let pb = bsp_all_polygons(tree_b)
+            for i in 0..pb.len() { combined.push(pb[i].clone()) }
+            for p in mut combined {
+                invert_csg_poly(mut p)
+            }
+            build_solid_from_csg_polys(name, combined.view_of(), a, b, true)?
+        }
+        .Intersect => {
+            bsp_invert(mut tree_a)
+            bsp_clip_to(mut tree_b, tree_a)
+            bsp_invert(mut tree_b)
+            bsp_clip_to(mut tree_a, tree_b)
+            bsp_clip_to(mut tree_b, tree_a)
+            let combined = bsp_all_polygons(tree_a)
+            let pb = bsp_all_polygons(tree_b)
+            for i in 0..pb.len() { combined.push(pb[i].clone()) }
+            for p in mut combined {
+                invert_csg_poly(mut p)
+            }
+            build_solid_from_csg_polys(name, combined.view_of(), a, b, false)?
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Direct Exact Half-Space Clipping (Used by split_body, chamfer_edges, fillet_edges)
+// ---------------------------------------------------------------------------
+
+/// Chains directed segments `(a -> b)` into closed loops of vertex indices.
+priv fn chain_directed_loops(segs: [(u32, u32)]) -> Vec<Vec<u32>> {
+    let loops: Vec<Vec<u32>> = []
+    if segs.is_empty() { return loops }
+    let used = Vec.filled<bool>(segs.len(), false)
+    for start in 0..segs.len() {
+        if used[start] { continue }
+        used[start] = true
+        let (u0, v0) = segs[start]
+        let ring: Vec<u32> = [u0]
+        let cur = v0
+        let guard: u64 = 0
+        while cur != u0 && guard <= segs.len() {
+            guard += 1
+            ring.push(cur)
+            let found = for k in 0..segs.len() {
+                if !used[k] && segs[k].0 == cur {
+                    used[k] = true
+                    cur = segs[k].1
+                    break true
+                }
+            } else {
+                false
+            }
+            if !found { break }
+        }
+        if ring.len() >= 3 && cur == u0 {
+            loops.push(move ring)
+        }
+    }
+    loops
+}
+
+/// Clips `s` to the negative half-space `plane.signed_distance(p) <= 0` and caps the cut cleanly
+/// with a new planar `BRepFace` named `cap_name` (outward normal `+plane.normal`).
+priv fn clip_solid_halfspace(
+    name: str,
+    s: Solid,
+    plane: bc_math.Plane,
+    cap_name: str,
+) -> Option<Solid> {
+    if s.mesh.tri_count() == 0 { return .None }
+    let pn = plane.normal.normalize()
+    let pd = pn.dot(plane.origin)
+
+    // Fast AABB / vertex side check
+    let has_pos = false
+    let has_neg = false
+    for i in 0..s.mesh.positions.len() {
+        let d = pn.dot(s.mesh.positions[i]) - pd
+        if d > 1.0e-7 { has_pos = true }
+        if d < -1.0e-7 { has_neg = true }
+    }
+    if !has_neg { return .None }
+    if !has_pos {
+        let copy = s.clone()
+        copy.name = name.clone()
+        return .Some(copy)
+    }
+
+    // Split all triangles of `s` against `plane`, keeping back and coplanar-front polygons
+    let polys = solid_to_csg_polys(s, false)
+    let kept: Vec<CsgPoly> = []
+    let discarded_front: Vec<CsgPoly> = []
+    let coplanar: Vec<CsgPoly> = []
+    for i in 0..polys.len() {
+        split_poly_build(pn, pd, polys[i], mut coplanar, mut discarded_front, mut kept)
+    }
+    for i in 0..coplanar.len() {
+        if pn.dot(coplanar[i].normal) > 0.0 {
+            kept.push(coplanar[i].clone())
+        }
+    }
+    if kept.is_empty() { return .None }
+
+    // Triangulate kept polygons and preserve face mapping
+    let key_to_fid: Map<u32, u32> = Map.new()
+    let faces: Vec<BRepFace> = []
+    let raw = bc_geom.TriMesh.new()
+    for i in 0..kept.len() {
+        let p = kept[i]
+        let out_fid = match key_to_fid.get_cloned(p.face_id) {
+            .Some(id) => id
+            .None => {
+                let nid = faces.len().to_u32()
+                let _ = key_to_fid.insert(p.face_id, nid)
+                let f = match find_face_index(s.faces.view_of(), p.face_id) {
+                    .Some(idx) => {
+                        let sf = s.faces[idx]
+                        BRepFace {
+                            id: nid
+                            name: sf.name.clone()
+                            kind: sf.kind
+                            surface: sf.surface.clone()
+                            outer: []
+                            holes: []
+                            normal: sf.normal
+                            area: 0.0
+                            center: p.verts[0]
+                            cyl_origin: sf.cyl_origin
+                            cyl_axis: sf.cyl_axis
+                            cyl_radius: sf.cyl_radius
+                        }
+                    }
+                    .None => make_planar_face(nid, "face_$nid", p.verts, [], .Some(p.normal))
+                }
+                faces.push(move f)
+                nid
+            }
+        }
+        let v0 = p.verts[0]
+        for k in 1..(p.verts.len() - 1) {
+            let v1 = p.verts[k]
+            let v2 = p.verts[k + 1]
+            if v1.sub(v0).cross(v2.sub(v0)).len() > 1.0e-12 {
+                raw.push_tri(v0, v1, v2, out_fid)
+            }
+        }
+    }
+
+    let welded = raw.weld_vertices(1.0e-6)
+    let nt = welded.tri_count()
+    if nt == 0 { return .None }
+
+    // Find all unmatched directed half-edges lying on `plane`; their reverse bounds the exact cap!
+    let he_cnt: Map<u64, u32> = Map.new()
+    let all_he: Vec<(u32, u32)> = []
+    for t in 0..nt {
+        let a = welded.indices[t * 3]
+        let b = welded.indices[t * 3 + 1]
+        let c = welded.indices[t * 3 + 2]
+        let es: [(u32, u32); 3] = [(a, b), (b, c), (c, a)]
+        for k in 0..3u64 {
+            let (u, v) = es[k]
+            let ek = pack_dir_edge_u64(u, v)
+            let cnt = he_cnt.get_cloned(ek) ?? 0u32
+            if cnt == 0u32 { all_he.push((u, v)) }
+            let _ = he_cnt.insert(ek, cnt + 1u32)
+        }
+    }
+
+    let cap_segs: Vec<(u32, u32)> = []
+    for i in 0..all_he.len() {
+        let (u, v) = all_he[i]
+        if (he_cnt.get_cloned(pack_dir_edge_u64(v, u)) ?? 0u32) == 0u32 {
+            let du = std.f64.abs(pn.dot(welded.positions[u.to_u64()]) - pd)
+            let dv = std.f64.abs(pn.dot(welded.positions[v.to_u64()]) - pd)
+            if du <= 1.0e-4 && dv <= 1.0e-4 {
+                // Reverse half-edge so cap matches unmatched boundary edges with opposite orientation
+                cap_segs.push((v, u))
+            }
+        }
+    }
+
+    if !cap_segs.is_empty() {
+        let loops = chain_directed_loops(cap_segs.view_of())
+        let outer_loops_2d: Vec<Vec<bc_math.Vec2>> = []
+        let outer_loops_3d: Vec<Vec<bc_math.Vec3>> = []
+        let hole_loops_2d: Vec<Vec<bc_math.Vec2>> = []
+        let hole_loops_3d: Vec<Vec<bc_math.Vec3>> = []
+
+        let cap_pl = bc_math.Plane.from_origin_normal(plane.origin, pn)
+        for li in 0..loops.len() {
+            let lp = loops[li].view_of()
+            let p2 = Vec.with_capacity<bc_math.Vec2>(lp.len())
+            let p3 = Vec.with_capacity<bc_math.Vec3>(lp.len())
+            for j in 0..lp.len() {
+                let v3 = welded.positions[lp[j].to_u64()]
+                p3.push(v3)
+                p2.push(cap_pl.project_to_2d(v3))
+            }
+            let area = bc_geom.polygon_signed_area(p2.view_of())
+            if area > 1.0e-10 {
+                outer_loops_2d.push(move p2)
+                outer_loops_3d.push(move p3)
+            } else if area < -1.0e-10 {
+                hole_loops_2d.push(move p2)
+                hole_loops_3d.push(move p3)
+            }
+        }
+
+        // Assign each hole to its smallest enclosing outer loop and triangulate cap faces
+        for oi in 0..outer_loops_2d.len() {
+            let cap_fid = faces.len().to_u32()
+            let my_holes_2d: Vec<Vec<bc_math.Vec2>> = []
+            let my_holes_3d: Vec<Vec<bc_math.Vec3>> = []
+            for hi in 0..hole_loops_2d.len() {
+                if !hole_loops_2d[hi].is_empty()
+                    && bc_geom.point_in_polygon(hole_loops_2d[hi][0], outer_loops_2d[oi].view_of())
+                {
+                    my_holes_2d.push(hole_loops_2d[hi].clone())
+                    my_holes_3d.push(hole_loops_3d[hi].clone())
+                }
+            }
+            let flat3: Vec<bc_math.Vec3> = []
+            for j in 0..outer_loops_3d[oi].len() { flat3.push(outer_loops_3d[oi][j]) }
+            for hi in 0..my_holes_3d.len() {
+                for j in 0..my_holes_3d[hi].len() { flat3.push(my_holes_3d[hi][j]) }
+            }
+            let tris = bc_geom.triangulate_polygon_2d(outer_loops_2d[oi].view_of(), my_holes_2d)
+            for ti in 0..tris.len() {
+                let (i0, i1, i2) = tris[ti]
+                let a = flat3[i0.to_u64()]
+                let b = flat3[i1.to_u64()]
+                let c = flat3[i2.to_u64()]
+                let cr = b.sub(a).cross(c.sub(a))
+                if cr.len() <= 1.0e-12 { continue }
+                if cr.dot(pn) >= 0.0 {
+                    welded.push_tri(a, b, c, cap_fid)
+                } else {
+                    welded.push_tri(a, c, b, cap_fid)
+                }
+            }
+            let cname = if oi == 0 { "$cap_name" } else { "${cap_name}_$oi" }
+            faces.push(make_planar_face(cap_fid, cname, outer_loops_3d[oi], my_holes_3d, .Some(pn)))
+        }
+    }
+
+    let final_mesh = heal_t_junctions(welded, 1.0e-5)
+    let mp = final_mesh.mass_properties()
+    if mp.volume <= 1.0e-9 { return .None }
+    .Some(finalize_solid_with_mesh(name, move faces, move final_mesh, false))
+}
+
+/// Splits `a` by `plane` into `(positive_side, negative_side)` watertight solids.
+pub fn split_body(a: Solid, plane: bc_math.Plane) -> (Option<Solid>, Option<Solid>) fails { KernelError } {
+    if a.mesh.tri_count() == 0 {
+        fail KernelError { code: "empty_solid", message: "cannot split an empty solid" }
+    }
+    let neg_name = "${a.name}_neg"
+    let pos_name = "${a.name}_pos"
+    let neg_side = clip_solid_halfspace(neg_name, a, plane, "split_cap")
+    let pos_side = clip_solid_halfspace(pos_name, a, plane.flip(), "split_cap")
+    (pos_side, neg_side)
+}
+
+// ---------------------------------------------------------------------------
+// Interference Detection & Exact Minimum Clearance
+// ---------------------------------------------------------------------------
+
+/// Checks exact geometric interference between solids `a` and `b`.
+pub fn check_interference(a: Solid, b: Solid) -> InterferenceResult {
+    let empty = InterferenceResult {
+        overlaps: false
+        overlap_volume: 0.0
+        overlap_aabb: bc_math.Aabb3.empty()
+        intersection_solid: .None
+    }
+    if a.mesh.tri_count() == 0 || b.mesh.tri_count() == 0 { return empty }
+    if !a.aabb().intersects(b.aabb()) { return empty }
+
+    let res = try boolean_op("interference", a, b, .Intersect)
+    match res {
+        .Ok(inter) => {
+            let mp = inter.mass_properties()
+            if mp.volume > 1.0e-7 {
+                InterferenceResult {
+                    overlaps: true
+                    overlap_volume: mp.volume
+                    overlap_aabb: mp.aabb
+                    intersection_solid: .Some(inter)
+                }
+            } else {
+                empty
+            }
+        }
+        .Err(_) => empty
+    }
+}
+
+/// Exact closest distance between two 3D line segments `(p1, q1)` and `(p2, q2)` (Ericson 5.1.9).
+priv fn segment_segment_dist_3d(
+    p1: bc_math.Vec3,
+    q1: bc_math.Vec3,
+    p2: bc_math.Vec3,
+    q2: bc_math.Vec3,
+) -> f64 {
+    let d1 = q1.sub(p1)
+    let d2 = q2.sub(p2)
+    let r = p1.sub(p2)
+    let a = d1.dot(d1)
+    let e = d2.dot(d2)
+    let f = d2.dot(r)
+
+    let s: f64 = 0.0
+    let t: f64 = 0.0
+    if a <= bc_math.EPS && e <= bc_math.EPS {
+        return p1.dist(p2)
+    }
+    if a <= bc_math.EPS {
+        t = bc_math.clamp_f64(f / e, 0.0, 1.0)
+    } else {
+        let c = d1.dot(r)
+        if e <= bc_math.EPS {
+            s = bc_math.clamp_f64(-c / a, 0.0, 1.0)
+        } else {
+            let b = d1.dot(d2)
+            let denom = a * e - b * b
+            if denom != 0.0 {
+                s = bc_math.clamp_f64((b * f - c * e) / denom, 0.0, 1.0)
+            }
+            let tnom = b * s + f
+            if tnom < 0.0 {
+                t = 0.0
+                s = bc_math.clamp_f64(-c / a, 0.0, 1.0)
+            } else if tnom > e {
+                t = 1.0
+                s = bc_math.clamp_f64((b - c) / a, 0.0, 1.0)
+            } else {
+                t = tnom / e
+            }
+        }
+    }
+    let c1 = p1.add(d1.scale(s))
+    let c2 = p2.add(d2.scale(t))
+    c1.dist(c2)
+}
+
+/// Computes exact minimum Euclidean clearance between solids `a` and `b` (`0.0` if touching or overlapping).
+pub fn min_clearance(a: Solid, b: Solid) -> f64 {
+    if a.mesh.tri_count() == 0 || b.mesh.tri_count() == 0 {
+        return std.f64.INFINITY
+    }
+    let bvh_a = bc_geom.Bvh3.build(a.mesh)
+    let bvh_b = bc_geom.Bvh3.build(b.mesh)
+
+    if bc_geom.Bvh3.intersects_mesh(bvh_a, a.mesh, bvh_b, b.mesh) {
+        return 0.0
+    }
+    if !a.mesh.positions.is_empty() && bc_geom.Bvh3.point_inside_mesh(bvh_b, b.mesh, a.mesh.positions[0]) {
+        return 0.0
+    }
+    if !b.mesh.positions.is_empty() && bc_geom.Bvh3.point_inside_mesh(bvh_a, a.mesh, b.mesh.positions[0]) {
+        return 0.0
+    }
+
+    let best = std.f64.INFINITY
+    // Vertex-to-triangle distance in both directions via SAH BVH
+    for i in 0..a.mesh.positions.len() {
+        if bc_geom.Bvh3.closest_point(bvh_b, b.mesh, a.mesh.positions[i]) is .Some((d, _, _)) {
+            if d < best { best = d }
+        }
+    }
+    for i in 0..b.mesh.positions.len() {
+        if bc_geom.Bvh3.closest_point(bvh_a, a.mesh, b.mesh.positions[i]) is .Some((d, _, _)) {
+            if d < best { best = d }
+        }
+    }
+
+    // Skew edge-to-edge distance check across topological B-Rep edges
+    for i in 0..a.edges.len() {
+        let ea = a.edges[i]
+        for j in 0..b.edges.len() {
+            let eb = b.edges[j]
+            let d = segment_segment_dist_3d(ea.start, ea.end, eb.start, eb.end)
+            if d < best { best = d }
+        }
+    }
+    if best <= 1.0e-9 { 0.0 } else { best }
+}

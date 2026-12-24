@@ -1,0 +1,1314 @@
+/// Profile-based solid features (extrude, revolve, sweep, loft) and surface/sheet modeling
+/// operations (extrude/revolve/loft/patch/ruled/offset/thicken/stitch surfaces).
+namespace bc_brep
+
+/// 2D closed profile consisting of an outer boundary polygon and optional inner hole loops.
+pub struct Profile2D {
+    pub outer: Vec<bc_math.Vec2>
+    pub holes: Vec<Vec<bc_math.Vec2>>
+}
+
+/// Constructs a `Profile2D` from an outer loop and hole loops.
+pub fn Profile2D.new(outer: Vec<bc_math.Vec2>, holes: Vec<Vec<bc_math.Vec2>>) -> Profile2D {
+    Profile2D { outer: outer.clone(), holes: holes.clone() }
+}
+
+/// Convenience rectangular profile centered at `(cx, cy)` with size `w x h`.
+pub fn Profile2D.rect(cx: f64, cy: f64, w: f64, h: f64) -> Profile2D {
+    let hw = 0.5 * w
+    let hh = 0.5 * h
+    Profile2D {
+        outer: [
+            bc_math.Vec2.new(cx - hw, cy - hh),
+            bc_math.Vec2.new(cx + hw, cy - hh),
+            bc_math.Vec2.new(cx + hw, cy + hh),
+            bc_math.Vec2.new(cx - hw, cy + hh),
+        ]
+        holes: []
+    }
+}
+
+/// Convenience circular profile centered at `(cx, cy)` with `radius` and `segments`.
+pub fn Profile2D.circle(cx: f64, cy: f64, radius: f64, segments: u64) -> Profile2D {
+    let segs = if segments < 3 { 32 } else { segments }
+    let pts = Vec.with_capacity<bc_math.Vec2>(segs)
+    for i in 0..segs {
+        let a = std.f64.TAU * (i.to_f64() / segs.to_f64())
+        let (sa, ca) = std.f64.sin_cos(a)
+        pts.push(bc_math.Vec2.new(cx + radius * ca, cy + radius * sa))
+    }
+    Profile2D { outer: pts, holes: [] }
+}
+
+// ---------------------------------------------------------------------------
+// Internal Profile & Loop Helpers
+// ---------------------------------------------------------------------------
+
+/// Normalizes a `Profile2D` so outer is strictly CCW and every hole is strictly CW.
+priv fn normalize_profile(profile: Profile2D) -> (Vec<bc_math.Vec2>, Vec<Vec<bc_math.Vec2>>) fails { KernelError } {
+    if profile.outer.len() < 3 {
+        fail KernelError { code: "invalid_profile", message: "profile outer loop requires at least 3 points" }
+    }
+    let outer = profile.outer.clone()
+    let area = bc_geom.polygon_signed_area(outer.view_of())
+    if std.f64.abs(area) <= 1.0e-10 {
+        fail KernelError { code: "degenerate_profile", message: "profile outer loop has zero area" }
+    }
+    if area < 0.0 {
+        reverse_vec2_loop(mut outer)
+    }
+
+    let holes = Vec.with_capacity<Vec<bc_math.Vec2>>(profile.holes.len())
+    for h in 0..profile.holes.len() {
+        if profile.holes[h].len() < 3 { continue }
+        let hp = profile.holes[h].clone()
+        let ha = bc_geom.polygon_signed_area(hp.view_of())
+        if std.f64.abs(ha) <= 1.0e-10 { continue }
+        if ha > 0.0 {
+            reverse_vec2_loop(mut hp)
+        }
+        holes.push(move hp)
+    }
+    (outer, holes)
+}
+
+/// Applies outward/inward offset `delta` to an oriented profile (CCW outer expands by `+delta`,
+/// CW holes shrink by `-delta` so solid walls move consistently outward by `+delta`).
+priv fn offset_profile_2d(
+    outer: [bc_math.Vec2],
+    holes: Vec<Vec<bc_math.Vec2>>,
+    delta: f64,
+) -> (Vec<bc_math.Vec2>, Vec<Vec<bc_math.Vec2>>) fails { KernelError } {
+    if std.f64.abs(delta) <= 1.0e-12 {
+        let out_copy = Vec.with_capacity<bc_math.Vec2>(outer.len())
+        for i in 0..outer.len() { out_copy.push(outer[i]) }
+        return (out_copy, holes.clone())
+    }
+    let new_outer = bc_geom.offset_polygon_2d(outer, delta)
+    if bc_geom.polygon_signed_area(new_outer.view_of()) <= 1.0e-10 {
+        fail KernelError { code: "degenerate_taper", message: "taper collapses profile outer boundary" }
+    }
+    let new_holes = Vec.with_capacity<Vec<bc_math.Vec2>>(holes.len())
+    for h in 0..holes.len() {
+        // Holes are CW; `offset_polygon_2d(cw, -delta)` shrinks hole when solid expands (`delta > 0`)
+        let nh = bc_geom.offset_polygon_2d(holes[h].view_of(), -delta)
+        if bc_geom.polygon_signed_area(nh.view_of()) < -1.0e-10 {
+            new_holes.push(move nh)
+        }
+    }
+    (new_outer, new_holes)
+}
+
+/// Unprojects a 2D loop onto a 3D `Plane`.
+priv fn unproject_loop(pl: bc_math.Plane, pts: [bc_math.Vec2]) -> Vec<bc_math.Vec3> {
+    let out = Vec.with_capacity<bc_math.Vec3>(pts.len())
+    for i in 0..pts.len() {
+        out.push(pl.unproject_2d(pts[i]))
+    }
+    out
+}
+
+/// Flips solid mesh & face normals when a newly constructed closed solid has negative signed volume.
+priv fn ensure_positive_solid_orientation(
+    mut faces: Vec<BRepFace>,
+    mut mesh: bc_geom.TriMesh,
+) {
+    let mp = mesh.mass_properties()
+    if mp.volume < 0.0 {
+        flip_mesh_winding(mut mesh)
+        for f in mut faces {
+            f.normal = f.normal.neg()
+            reverse_vec3_loop(mut f.outer)
+            for h in mut f.holes {
+                reverse_vec3_loop(mut h)
+            }
+            if f.surface is .Planar(pl) {
+                f.surface = .Planar(pl.flip())
+            }
+        }
+    }
+}
+
+/// Resamples a closed 2D polygon loop uniformly by arc length to exactly `target_n` vertices.
+priv fn resample_closed_loop_2d(pts: [bc_math.Vec2], target_n: u64) -> Vec<bc_math.Vec2> {
+    let n = pts.len()
+    let out = Vec.with_capacity<bc_math.Vec2>(target_n)
+    if n == 0 || target_n == 0 { return out }
+    if n == target_n {
+        for i in 0..n { out.push(pts[i]) }
+        return out
+    }
+    let cum = Vec.with_capacity<f64>(n + 1)
+    cum.push(0.0)
+    let total: f64 = 0.0
+    for i in 0..n {
+        total += pts[i].dist(pts[(i + 1) % n])
+        cum.push(total)
+    }
+    if total <= bc_math.EPS {
+        for _ in 0..target_n { out.push(pts[0]) }
+        return out
+    }
+    for k in 0..target_n {
+        let s = total * (k.to_f64() / target_n.to_f64())
+        let seg: u64 = 0
+        while seg + 1 < n && cum[seg + 1] < s {
+            seg += 1
+        }
+        let seg_len = cum[seg + 1] - cum[seg]
+        let t = if seg_len > bc_math.EPS { bc_math.clamp_f64((s - cum[seg]) / seg_len, 0.0, 1.0) } else { 0.0 }
+        out.push(pts[seg].lerp(pts[(seg + 1) % n], t))
+    }
+    out
+}
+
+/// Cyclically shifts `ring` to minimize squared point-to-point distance to `prev_ring`.
+priv fn align_ring_shift(prev_ring: [bc_math.Vec3], ring: [bc_math.Vec3]) -> Vec<bc_math.Vec3> {
+    let n = ring.len()
+    if n == 0 || prev_ring.len() != n {
+        let out = Vec.with_capacity<bc_math.Vec3>(n)
+        for i in 0..n { out.push(ring[i]) }
+        return out
+    }
+    let best_shift: u64 = 0
+    let best_cost = std.f64.INFINITY
+    for sh in 0..n {
+        let cost: f64 = 0.0
+        for i in 0..n {
+            cost += prev_ring[i].dist_sq(ring[(i + sh) % n])
+        }
+        if cost < best_cost {
+            best_cost = cost
+            best_shift = sh
+        }
+    }
+    let out = Vec.with_capacity<bc_math.Vec3>(n)
+    for i in 0..n {
+        out.push(ring[(i + best_shift) % n])
+    }
+    out
+}
+
+/// Samples a `Curve3D` uniformly into `count` 3D points on its parameter domain.
+priv fn sample_curve3d(curve: bc_geom.Curve3D, count: u64) -> Vec<bc_math.Vec3> {
+    let n = if count < 2 { 2 } else { count }
+    let (t0, t1) = curve.domain()
+    let pts = Vec.with_capacity<bc_math.Vec3>(n)
+    let denom = (n - 1).to_f64()
+    for i in 0..n {
+        let t = t0 + (t1 - t0) * (i.to_f64() / denom)
+        pts.push(curve.eval(t))
+    }
+    pts
+}
+
+// ---------------------------------------------------------------------------
+// Profile-Based Solid Operations
+// ---------------------------------------------------------------------------
+
+/// Extrudes a 2D profile on `plane` along `+plane.normal` by `dist_pos` and `-plane.normal` by `dist_neg`.
+/// Supports one-side, two-side, symmetric, taper/draft angle (`taper_rad`), thin-wall (`thin_wall`),
+/// and arbitrary profile holes.
+pub fn extrude_profile(
+    name: str,
+    plane: bc_math.Plane,
+    profile: Profile2D,
+    dist_pos: f64,
+    dist_neg: f64,
+    taper_rad: f64,
+    thin_wall: Option<f64>,
+) -> Solid fails { KernelError } {
+    if !std.f64.is_finite(dist_pos) || !std.f64.is_finite(dist_neg) || !std.f64.is_finite(taper_rad) {
+        fail KernelError { code: "invalid_extrude", message: "extrude parameters must be finite" }
+    }
+    if std.f64.abs(taper_rad) >= std.f64.HALF_PI - 0.01 {
+        fail KernelError { code: "invalid_taper", message: "taper_rad magnitude must be less than pi/2" }
+    }
+
+    let z0 = if dist_pos < 0.0 && std.f64.abs(dist_neg) <= bc_math.EPS { dist_pos } else { -dist_neg }
+    let z1 = if dist_pos < 0.0 && std.f64.abs(dist_neg) <= bc_math.EPS { 0.0 } else { dist_pos }
+    if z1 - z0 <= bc_math.DIST_TOL {
+        fail KernelError { code: "invalid_extrude", message: "extrude height must be strictly positive" }
+    }
+
+    let (base_outer, base_holes) = normalize_profile(profile)?
+
+    // Optional thin-wall mode creates an inner cavity inset from outer by `t`
+    if thin_wall is .Some(tw) {
+        if !std.f64.is_finite(tw) || tw <= bc_math.DIST_TOL {
+            fail KernelError { code: "invalid_thin_wall", message: "thin_wall thickness must be positive" }
+        }
+        let inner = bc_geom.offset_polygon_2d(base_outer.view_of(), -tw)
+        if bc_geom.polygon_signed_area(inner.view_of()) <= 1.0e-10 {
+            fail KernelError { code: "invalid_thin_wall", message: "thin_wall thickness collapses profile" }
+        }
+        reverse_vec2_loop(mut inner)
+        base_holes = [move inner]
+    }
+
+    let tan_t = std.f64.tan(taper_rad)
+    let (bot_outer2, bot_holes2) = offset_profile_2d(base_outer.view_of(), base_holes, z0 * tan_t)?
+    let (top_outer2, top_holes2) = offset_profile_2d(base_outer.view_of(), base_holes, z1 * tan_t)?
+
+    let bot_pl = plane.offset(z0)
+    let top_pl = plane.offset(z1)
+
+    let bot_outer3 = unproject_loop(bot_pl, bot_outer2.view_of())
+    let top_outer3 = unproject_loop(top_pl, top_outer2.view_of())
+
+    let bot_holes3 = Vec.with_capacity<Vec<bc_math.Vec3>>(bot_holes2.len())
+    let top_holes3 = Vec.with_capacity<Vec<bc_math.Vec3>>(top_holes2.len())
+    for h in 0..bot_holes2.len() {
+        bot_holes3.push(unproject_loop(bot_pl, bot_holes2[h].view_of()))
+    }
+    for h in 0..top_holes2.len() {
+        top_holes3.push(unproject_loop(top_pl, top_holes2[h].view_of()))
+    }
+
+    let mesh = bc_geom.TriMesh.new()
+    let faces: Vec<BRepFace> = []
+
+    // Bottom cap (face 0, normal -plane.normal)
+    let bot_tris = bc_geom.triangulate_polygon_2d(bot_outer2.view_of(), bot_holes2)
+    let bot_flat: Vec<bc_math.Vec3> = []
+    for i in 0..bot_outer3.len() { bot_flat.push(bot_outer3[i]) }
+    for h in 0..bot_holes3.len() {
+        for j in 0..bot_holes3[h].len() { bot_flat.push(bot_holes3[h][j]) }
+    }
+    for k in 0..bot_tris.len() {
+        let (i0, i1, i2) = bot_tris[k]
+        mesh.push_tri(bot_flat[i0.to_u64()], bot_flat[i2.to_u64()], bot_flat[i1.to_u64()], 0u32)
+    }
+    let bot_outer_rev = bot_outer3.clone()
+    reverse_vec3_loop(mut bot_outer_rev)
+    let bot_holes_rev = Vec.with_capacity<Vec<bc_math.Vec3>>(bot_holes3.len())
+    for h in 0..bot_holes3.len() {
+        let hr = bot_holes3[h].clone()
+        reverse_vec3_loop(mut hr)
+        bot_holes_rev.push(move hr)
+    }
+    faces.push(make_planar_face(0u32, "bottom", bot_outer_rev, bot_holes_rev, .Some(plane.normal.neg())))
+
+    // Top cap (face 1, normal +plane.normal)
+    let top_tris = bc_geom.triangulate_polygon_2d(top_outer2.view_of(), top_holes2)
+    let top_flat: Vec<bc_math.Vec3> = []
+    for i in 0..top_outer3.len() { top_flat.push(top_outer3[i]) }
+    for h in 0..top_holes3.len() {
+        for j in 0..top_holes3[h].len() { top_flat.push(top_holes3[h][j]) }
+    }
+    for k in 0..top_tris.len() {
+        let (i0, i1, i2) = top_tris[k]
+        mesh.push_tri(top_flat[i0.to_u64()], top_flat[i1.to_u64()], top_flat[i2.to_u64()], 1u32)
+    }
+    faces.push(make_planar_face(1u32, "top", top_outer3, top_holes3, .Some(plane.normal)))
+
+    // Outer side walls
+    let next_fid: u32 = 2
+    let n_out = bot_outer3.len()
+    for i in 0..n_out {
+        let j = (i + 1) % n_out
+        let b0 = bot_outer3[i]
+        let b1 = bot_outer3[j]
+        let t1 = top_outer3[j]
+        let t0 = top_outer3[i]
+        let fid = next_fid
+        next_fid += 1
+        mesh.push_quad(b0, b1, t1, t0, fid)
+        let n = b1.sub(b0).cross(t0.sub(b0)).normalize()
+        faces.push(make_planar_face(fid, "side_$i", [b0, b1, t1, t0], [], .Some(n)))
+    }
+
+    // Hole inner side walls
+    let nh_min = if bot_holes3.len() < top_holes3.len() { bot_holes3.len() } else { top_holes3.len() }
+    for h in 0..nh_min {
+        let bh = bot_holes3[h].view_of()
+        let th = top_holes3[h].view_of()
+        if bh.len() != th.len() { continue }
+        let hn = bh.len()
+        for i in 0..hn {
+            let j = (i + 1) % hn
+            let b0 = bh[i]
+            let b1 = bh[j]
+            let t1 = th[j]
+            let t0 = th[i]
+            let fid = next_fid
+            next_fid += 1
+            mesh.push_quad(b0, b1, t1, t0, fid)
+            let n = b1.sub(b0).cross(t0.sub(b0)).normalize()
+            faces.push(make_planar_face(fid, "hole_${h}_wall_$i", [b0, b1, t1, t0], [], .Some(n)))
+        }
+    }
+
+    finalize_solid_with_mesh(name, move faces, move mesh, false)
+}
+
+/// Revolves a 2D profile on `plane` around `(axis_origin, axis_dir)` by `angle_rad`.
+pub fn revolve_profile(
+    name: str,
+    plane: bc_math.Plane,
+    profile: Profile2D,
+    axis_origin: bc_math.Vec3,
+    axis_dir: bc_math.Vec3,
+    angle_rad: f64,
+    segments: u64,
+) -> Solid fails { KernelError } {
+    if !std.f64.is_finite(angle_rad) || std.f64.abs(angle_rad) <= 1.0e-6 {
+        fail KernelError { code: "invalid_angle", message: "revolve angle must be non-zero and finite" }
+    }
+    let abs_ang = std.f64.abs(angle_rad)
+    if abs_ang > std.f64.TAU + 1.0e-5 {
+        fail KernelError { code: "invalid_angle", message: "revolve angle cannot exceed 2*pi" }
+    }
+    let ax_raw = check_axis(axis_dir)?
+    let ax = if angle_rad < 0.0 { ax_raw.neg() } else { ax_raw }
+    let full = abs_ang >= std.f64.TAU - 1.0e-5
+    let ang = if full { std.f64.TAU } else { abs_ang }
+    let segs = resolve_segments(segments, 48, 3)?
+
+    let (outer2, holes2) = normalize_profile(profile)?
+
+    // Collect all loops (outer + holes) as 3D start rings
+    let loops3: Vec<Vec<bc_math.Vec3>> = [unproject_loop(plane, outer2.view_of())]
+    for h in 0..holes2.len() {
+        loops3.push(unproject_loop(plane, holes2[h].view_of()))
+    }
+
+    // Rotate a 3D point around `(axis_origin, ax)` by `theta`
+    let step_count = if full { segs } else { segs + 1 }
+    let rot_mats = Vec.with_capacity<bc_math.Mat3>(step_count)
+    for k in 0..step_count {
+        let theta = ang * (k.to_f64() / segs.to_f64())
+        rot_mats.push(bc_math.Mat3.rotation_axis_angle(ax, theta))
+    }
+
+    let mesh = bc_geom.TriMesh.new()
+    let faces: Vec<BRepFace> = []
+    let next_fid: u32 = 0
+
+    // Revolved lateral faces for each segment of each loop
+    for li in 0..loops3.len() {
+        let lp = loops3[li].view_of()
+        let m = lp.len()
+        for i in 0..m {
+            let j = (i + 1) % m
+            let p0 = lp[i]
+            let p1 = lp[j]
+            let r0 = p0.sub(axis_origin).reject_from(ax).len()
+            let r1 = p1.sub(axis_origin).reject_from(ax).len()
+            if r0 <= 1.0e-8 && r1 <= 1.0e-8 { continue }
+
+            let fid = next_fid
+            next_fid += 1
+
+            let seg_dir = p1.sub(p0)
+            let axial_diff = seg_dir.dot(ax)
+            let radial_diff = r1 - r0
+
+            for k in 0..segs {
+                let kn = if full { (k + 1) % segs } else { k + 1 }
+                let a0 = axis_origin.add(rot_mats[k].mul_vec(p0.sub(axis_origin)))
+                let b0 = axis_origin.add(rot_mats[k].mul_vec(p1.sub(axis_origin)))
+                let a1 = axis_origin.add(rot_mats[kn].mul_vec(p0.sub(axis_origin)))
+                let b1 = axis_origin.add(rot_mats[kn].mul_vec(p1.sub(axis_origin)))
+
+                if r0 <= 1.0e-8 {
+                    mesh.push_tri(a0, b0, b1, fid)
+                } else if r1 <= 1.0e-8 {
+                    mesh.push_tri(a0, b0, a1, fid)
+                } else {
+                    mesh.push_quad(a0, b0, b1, a1, fid)
+                }
+            }
+
+            // Classify analytic surface kind of revolved segment
+            let h0 = p0.sub(axis_origin).dot(ax)
+            let h1 = p1.sub(axis_origin).dot(ax)
+            let lo_h = std.f64.min(h0, h1)
+            let hi_h = std.f64.max(h0, h1)
+            let base_pt = axis_origin.add(ax.scale(lo_h))
+            let cyl_pl = bc_math.Plane.from_origin_normal(base_pt, ax)
+            if std.f64.abs(axial_diff) <= 1.0e-6 {
+                let cap_n = if radial_diff >= 0.0 { ax } else { ax.neg() }
+                faces.push(BRepFace {
+                    id: fid
+                    name: "rev_planar_$fid"
+                    kind: .Planar
+                    surface: .Planar(bc_math.Plane.from_origin_normal(p0, cap_n))
+                    outer: []
+                    holes: []
+                    normal: cap_n
+                    area: 0.0
+                    center: p0.lerp(p1, 0.5)
+                    cyl_origin: .None
+                    cyl_axis: .None
+                    cyl_radius: .None
+                })
+            } else if std.f64.abs(radial_diff) <= 1.0e-6 {
+                let r_avg = 0.5 * (r0 + r1)
+                let csurf = bc_geom.CylinderSurf.new(cyl_pl, r_avg, hi_h - lo_h)
+                faces.push(BRepFace {
+                    id: fid
+                    name: "rev_cyl_$fid"
+                    kind: .Cylindrical
+                    surface: .Cylinder(csurf)
+                    outer: []
+                    holes: []
+                    normal: p0.sub(axis_origin).reject_from(ax).normalize()
+                    area: 0.0
+                    center: axis_origin.add(ax.scale(0.5 * (lo_h + hi_h)))
+                    cyl_origin: .Some(base_pt)
+                    cyl_axis: .Some(ax)
+                    cyl_radius: .Some(r_avg)
+                })
+            } else {
+                let rb = if h0 <= h1 { r0 } else { r1 }
+                let rt = if h0 <= h1 { r1 } else { r0 }
+                let cone_s = bc_geom.ConeSurf.new(cyl_pl, rb, rt, hi_h - lo_h)
+                let cn = cone_s.normal(0.0, 0.5 * (hi_h - lo_h))
+                faces.push(BRepFace {
+                    id: fid
+                    name: "rev_cone_$fid"
+                    kind: .Conical
+                    surface: .Cone(cone_s)
+                    outer: []
+                    holes: []
+                    normal: cn
+                    area: 0.0
+                    center: axis_origin.add(ax.scale(0.5 * (lo_h + hi_h)))
+                    cyl_origin: .Some(base_pt)
+                    cyl_axis: .Some(ax)
+                    cyl_radius: .Some(std.f64.max(r0, r1))
+                })
+            }
+        }
+    }
+
+    // Partial revolve caps at theta = 0 and theta = ang
+    if !full {
+        let cap_tris = bc_geom.triangulate_polygon_2d(outer2.view_of(), holes2)
+        let start_flat: Vec<bc_math.Vec3> = []
+        let end_flat: Vec<bc_math.Vec3> = []
+        let rot_end = rot_mats[segs]
+        for li in 0..loops3.len() {
+            for j in 0..loops3[li].len() {
+                let p = loops3[li][j]
+                start_flat.push(p)
+                end_flat.push(axis_origin.add(rot_end.mul_vec(p.sub(axis_origin))))
+            }
+        }
+
+        // Match side-wall half-edge orientation unconditionally so mesh is always watertight;
+        // `ensure_positive_solid_orientation` flips the entire solid together if volume < 0.
+        let start_fid = next_fid
+        next_fid += 1
+        let end_fid = next_fid
+        for k in 0..cap_tris.len() {
+            let (i0, i1, i2) = cap_tris[k]
+            let u0 = i0.to_u64()
+            let u1 = i1.to_u64()
+            let u2 = i2.to_u64()
+            mesh.push_tri(start_flat[u0], start_flat[u2], start_flat[u1], start_fid)
+            mesh.push_tri(end_flat[u0], end_flat[u1], end_flat[u2], end_fid)
+        }
+        let s_n = plane.normal.neg()
+        let e_n = rot_end.mul_vec(plane.normal).normalize()
+        let end_outer = Vec.with_capacity<bc_math.Vec3>(loops3[0].len())
+        for j in 0..loops3[0].len() {
+            end_outer.push(axis_origin.add(rot_end.mul_vec(loops3[0][j].sub(axis_origin))))
+        }
+        let start_outer_rev = loops3[0].clone()
+        reverse_vec3_loop(mut start_outer_rev)
+        faces.push(make_planar_face(start_fid, "start_cap", start_outer_rev, [], .Some(s_n)))
+        faces.push(make_planar_face(end_fid, "end_cap", end_outer, [], .Some(e_n)))
+    }
+
+    ensure_positive_solid_orientation(mut faces, mut mesh)
+    finalize_solid_with_mesh(name, move faces, move mesh, false)
+}
+
+/// Sweeps a 2D profile along a 3D `path` using rotation-minimizing Bishop frames,
+/// with optional linear twist (`twist_rad`) and end scaling (`scale_end`).
+pub fn sweep_profile(
+    name: str,
+    profile: Profile2D,
+    path: bc_geom.Curve3D,
+    twist_rad: f64,
+    scale_end: f64,
+    samples: u64,
+) -> Solid fails { KernelError } {
+    if !std.f64.is_finite(twist_rad) || !std.f64.is_finite(scale_end) || scale_end <= bc_math.DIST_TOL {
+        fail KernelError { code: "invalid_sweep", message: "sweep twist must be finite and scale_end positive" }
+    }
+    if path.length() <= bc_math.DIST_TOL {
+        fail KernelError { code: "invalid_path", message: "sweep path has zero length" }
+    }
+    let n_samp = resolve_segments(samples, 32, 2)?
+    let (outer2, holes2) = normalize_profile(profile)?
+
+    let frames = bc_geom.compute_frames(path, n_samp)
+    let f_first = frames[0]
+    let f_last = frames[frames.len() - 1]
+    let is_closed_path = f_first.origin.dist(f_last.origin) <= 1.0e-4
+        && f_first.normal.dot(f_last.normal) > 0.99
+        && std.f64.abs(scale_end - 1.0) <= 1.0e-5
+        && std.f64.abs(twist_rad) <= 1.0e-5
+
+    // If closed path, distribute any parallel-transport holonomy angle smoothly across frames
+    let holonomy_twist: f64 = 0.0
+    if is_closed_path {
+        let cx = f_first.x_axis.dot(f_last.x_axis)
+        let cy = f_first.y_axis.dot(f_last.x_axis)
+        holonomy_twist = -std.f64.atan2(cy, cx)
+    }
+
+    let loops2: Vec<Vec<bc_math.Vec2>> = [outer2.clone()]
+    for h in 0..holes2.len() { loops2.push(holes2[h].clone()) }
+
+    let ring_count = if is_closed_path { n_samp - 1 } else { n_samp }
+    let denom = (n_samp - 1).to_f64()
+
+    // rings[loop_idx][frame_idx][pt_idx]
+    let all_rings = Vec.with_capacity<Vec<Vec<bc_math.Vec3>>>(loops2.len())
+    for li in 0..loops2.len() {
+        let lp = loops2[li].view_of()
+        let l_rings = Vec.with_capacity<Vec<bc_math.Vec3>>(ring_count)
+        for k in 0..ring_count {
+            let u = k.to_f64() / denom
+            let sc = 1.0 + (scale_end - 1.0) * u
+            let tw = (twist_rad + holonomy_twist) * u
+            let fr = frames[k]
+            let r3 = Vec.with_capacity<bc_math.Vec3>(lp.len())
+            for j in 0..lp.len() {
+                let p2 = lp[j].rotate(tw).scale(sc)
+                r3.push(fr.unproject_2d(p2))
+            }
+            l_rings.push(move r3)
+        }
+        all_rings.push(move l_rings)
+    }
+
+    let mesh = bc_geom.TriMesh.new()
+    let faces: Vec<BRepFace> = []
+    let next_fid: u32 = 0
+
+    // Sweep walls for each edge of each loop
+    let span_count = if is_closed_path { ring_count } else { ring_count - 1 }
+    for li in 0..all_rings.len() {
+        let m = loops2[li].len()
+        for j in 0..m {
+            let jn = (j + 1) % m
+            let fid = next_fid
+            next_fid += 1
+            for k in 0..span_count {
+                let kn = if is_closed_path { (k + 1) % ring_count } else { k + 1 }
+                let a = all_rings[li][k][j]
+                let b = all_rings[li][k][jn]
+                let c = all_rings[li][kn][jn]
+                let d = all_rings[li][kn][j]
+                mesh.push_quad(a, b, c, d, fid)
+            }
+            let mid_k = span_count / 2
+            let a = all_rings[li][mid_k][j]
+            let b = all_rings[li][mid_k][jn]
+            let c = all_rings[li][(mid_k + 1) % ring_count][j]
+            let n = b.sub(a).cross(c.sub(a)).try_normalize() ?? frames[mid_k].x_axis
+            faces.push(BRepFace {
+                id: fid
+                name: "sweep_wall_$fid"
+                kind: .Freeform
+                surface: .Planar(bc_math.Plane.from_origin_normal(a, n))
+                outer: []
+                holes: []
+                normal: n
+                area: 0.0
+                center: a.lerp(b, 0.5)
+                cyl_origin: .None
+                cyl_axis: .None
+                cyl_radius: .None
+            })
+        }
+    }
+
+    // Start & end caps for open sweep paths
+    if !is_closed_path {
+        let cap_tris = bc_geom.triangulate_polygon_2d(outer2.view_of(), holes2)
+        let start_flat: Vec<bc_math.Vec3> = []
+        let end_flat: Vec<bc_math.Vec3> = []
+        let last_k = ring_count - 1
+        for li in 0..all_rings.len() {
+            for j in 0..all_rings[li][0].len() {
+                start_flat.push(all_rings[li][0][j])
+                end_flat.push(all_rings[li][last_k][j])
+            }
+        }
+        let s_fid = next_fid
+        next_fid += 1
+        let e_fid = next_fid
+        for k in 0..cap_tris.len() {
+            let (i0, i1, i2) = cap_tris[k]
+            mesh.push_tri(start_flat[i0.to_u64()], start_flat[i2.to_u64()], start_flat[i1.to_u64()], s_fid)
+            mesh.push_tri(end_flat[i0.to_u64()], end_flat[i1.to_u64()], end_flat[i2.to_u64()], e_fid)
+        }
+        let s_loop = all_rings[0][0].clone()
+        reverse_vec3_loop(mut s_loop)
+        faces.push(make_planar_face(s_fid, "start_cap", s_loop, [], .Some(f_first.normal.neg())))
+        faces.push(make_planar_face(e_fid, "end_cap", all_rings[0][last_k], [], .Some(f_last.normal)))
+    }
+
+    ensure_positive_solid_orientation(mut faces, mut mesh)
+    finalize_solid_with_mesh(name, move faces, move mesh, false)
+}
+
+/// Lofts smoothly across 2 or more planar 2D sections, resampling and aligning loops automatically.
+pub fn loft_profiles(
+    name: str,
+    sections: Vec<(bc_math.Plane, Vec<bc_math.Vec2>)>,
+    closed_cap: bool,
+    samples_between: u64,
+) -> Solid fails { KernelError } {
+    let ns = sections.len()
+    if ns < 2 {
+        fail KernelError { code: "invalid_loft", message: "loft_profiles requires at least 2 sections" }
+    }
+
+    let target_n: u64 = 0
+    for s in 0..ns {
+        let (_, pts) = sections[s]
+        if pts.len() < 3 {
+            fail KernelError { code: "invalid_loft", message: "each loft section requires at least 3 points" }
+        }
+        if pts.len() > target_n { target_n = pts.len() }
+    }
+
+    // Normalize orientation, resample to common vertex count, unproject to 3D, and align twist
+    let sec_rings = Vec.with_capacity<Vec<bc_math.Vec3>>(ns)
+    let sec_2d = Vec.with_capacity<Vec<bc_math.Vec2>>(ns)
+    for s in 0..ns {
+        let (pl, raw_pts) = sections[s]
+        let pts = raw_pts.clone()
+        if bc_geom.polygon_signed_area(pts.view_of()) < 0.0 {
+            reverse_vec2_loop(mut pts)
+        }
+        let resampled = resample_closed_loop_2d(pts.view_of(), target_n)
+        let ring3 = unproject_loop(pl, resampled.view_of())
+        let aligned = if s == 0 {
+            ring3
+        } else {
+            // Check if flipping ring orientation aligns better along progression axis
+            let c_prev = polygon_3d_props(sec_rings[s - 1].view_of()).1
+            let c_cur = polygon_3d_props(ring3.view_of()).1
+            let (_, _, n_cur) = polygon_3d_props(ring3.view_of())
+            if c_cur.sub(c_prev).dot(n_cur) < 0.0 {
+                reverse_vec3_loop(mut ring3)
+                reverse_vec2_loop(mut resampled)
+            }
+            align_ring_shift(sec_rings[s - 1].view_of(), ring3.view_of())
+        }
+        sec_2d.push(move resampled)
+        sec_rings.push(move aligned)
+    }
+
+    // Interpolate intermediate rings (smooth B-spline rails when >= 3 sections and samples_between > 1)
+    let sub = if samples_between == 0 { 1 } else { samples_between }
+    let rings: Vec<Vec<bc_math.Vec3>> = []
+    if ns >= 3 && sub > 1 {
+        let total_steps = (ns - 1) * sub
+        let rails = Vec.with_capacity<bc_geom.NurbsCurve3>(target_n)
+        let deg = if ns >= 4 { 3u64 } else { 2u64 }
+        for j in 0..target_n {
+            let rail_pts = Vec.with_capacity<bc_math.Vec3>(ns)
+            for s in 0..ns { rail_pts.push(sec_rings[s][j]) }
+            let fitted = try { bc_geom.NurbsCurve3.from_points_fit(rail_pts.view_of(), deg)? } catch {
+                bc_geom.GeomError { .. } => {
+                    bc_geom.NurbsCurve3 {
+                        degree: 1
+                        knots: bc_geom.NurbsCurve3.clamped_uniform_knots(ns, 1)
+                        ctrl: rail_pts
+                        weights: Vec.filled<f64>(ns, 1.0)
+                    }
+                }
+            }
+            rails.push(move fitted)
+        }
+        for step in 0..=total_steps {
+            let u = step.to_f64() / total_steps.to_f64()
+            let r = Vec.with_capacity<bc_math.Vec3>(target_n)
+            for j in 0..target_n {
+                r.push(rails[j].eval(u))
+            }
+            rings.push(move r)
+        }
+    } else {
+        for s in 0..(ns - 1) {
+            for k in 0..sub {
+                let t = k.to_f64() / sub.to_f64()
+                let r = Vec.with_capacity<bc_math.Vec3>(target_n)
+                for j in 0..target_n {
+                    r.push(sec_rings[s][j].lerp(sec_rings[s + 1][j], t))
+                }
+                rings.push(move r)
+            }
+        }
+        rings.push(sec_rings[ns - 1].clone())
+    }
+
+    let mesh = bc_geom.TriMesh.new()
+    let faces: Vec<BRepFace> = []
+    let next_fid: u32 = 0
+    let nr = rings.len()
+
+    // Loft wall faces
+    for j in 0..target_n {
+        let jn = (j + 1) % target_n
+        let fid = next_fid
+        next_fid += 1
+        for k in 0..(nr - 1) {
+            mesh.push_quad(rings[k][j], rings[k][jn], rings[k + 1][jn], rings[k + 1][j], fid)
+        }
+        let a = rings[0][j]
+        let b = rings[0][jn]
+        let c = rings[1][j]
+        let n = b.sub(a).cross(c.sub(a)).try_normalize() ?? bc_math.Vec3.unit_x()
+        let is_planar_wall = ns == 2 && sub == 1
+        faces.push(BRepFace {
+            id: fid
+            name: "loft_wall_$j"
+            kind: if is_planar_wall { .Planar } else { .Freeform }
+            surface: .Planar(bc_math.Plane.from_origin_normal(a, n))
+            outer: if is_planar_wall { [rings[0][j], rings[0][jn], rings[1][jn], rings[1][j]] } else { [] }
+            holes: []
+            normal: n
+            area: 0.0
+            center: a.lerp(rings[nr - 1][jn], 0.5)
+            cyl_origin: .None
+            cyl_axis: .None
+            cyl_radius: .None
+        })
+    }
+
+    if closed_cap {
+        let (pl0, _) = sections[0]
+        let (pl1, _) = sections[ns - 1]
+        let r_start = rings[0].view_of()
+        let r_end = rings[nr - 1].view_of()
+
+        // Project aligned rings onto their section planes for clean cap triangulation
+        let p2_start = Vec.with_capacity<bc_math.Vec2>(target_n)
+        let p2_end = Vec.with_capacity<bc_math.Vec2>(target_n)
+        for j in 0..target_n {
+            p2_start.push(pl0.project_to_2d(r_start[j]))
+            p2_end.push(pl1.project_to_2d(r_end[j]))
+        }
+        let s_tris = bc_geom.triangulate_polygon_2d(p2_start.view_of(), [])
+        let e_tris = bc_geom.triangulate_polygon_2d(p2_end.view_of(), [])
+
+        // Orient caps to match wall progression direction
+        let prog = polygon_3d_props(r_end).1.sub(polygon_3d_props(r_start).1)
+        let s_out_n = if pl0.normal.dot(prog) >= 0.0 { pl0.normal.neg() } else { pl0.normal }
+        let e_out_n = if pl1.normal.dot(prog) >= 0.0 { pl1.normal } else { pl1.normal.neg() }
+
+        let s_fid = next_fid
+        next_fid += 1
+        let e_fid = next_fid
+        for k in 0..s_tris.len() {
+            let (i0, i1, i2) = s_tris[k]
+            let a = r_start[i0.to_u64()]
+            let b = r_start[i1.to_u64()]
+            let c = r_start[i2.to_u64()]
+            if b.sub(a).cross(c.sub(a)).dot(s_out_n) >= 0.0 {
+                mesh.push_tri(a, b, c, s_fid)
+            } else {
+                mesh.push_tri(a, c, b, s_fid)
+            }
+        }
+        for k in 0..e_tris.len() {
+            let (i0, i1, i2) = e_tris[k]
+            let a = r_end[i0.to_u64()]
+            let b = r_end[i1.to_u64()]
+            let c = r_end[i2.to_u64()]
+            if b.sub(a).cross(c.sub(a)).dot(e_out_n) >= 0.0 {
+                mesh.push_tri(a, b, c, e_fid)
+            } else {
+                mesh.push_tri(a, c, b, e_fid)
+            }
+        }
+        faces.push(make_planar_face(s_fid, "start_cap", rings[0], [], .Some(s_out_n)))
+        faces.push(make_planar_face(e_fid, "end_cap", rings[nr - 1], [], .Some(e_out_n)))
+        ensure_positive_solid_orientation(mut faces, mut mesh)
+    }
+
+    finalize_solid_with_mesh(name, move faces, move mesh, !closed_cap)
+}
+
+// ---------------------------------------------------------------------------
+// Surface & Sheet Modeling Operations
+// ---------------------------------------------------------------------------
+
+/// Sweeps a 3D curve linearly along `dir` by `distance`, producing an open sheet `Solid`.
+pub fn extrude_surface(
+    name: str,
+    curve: bc_geom.Curve3D,
+    dir: bc_math.Vec3,
+    distance: f64,
+    samples: u64,
+) -> Solid fails { KernelError } {
+    let d_ax = check_axis(dir)?
+    let dist = check_pos(std.f64.abs(distance), "distance")?
+    let shift = d_ax.scale(if distance >= 0.0 { dist } else { -dist })
+    let n = resolve_segments(samples, 24, 2)?
+    let pts = sample_curve3d(curve, n)
+
+    let mesh = bc_geom.TriMesh.new()
+    for i in 0..(pts.len() - 1) {
+        let a = pts[i]
+        let b = pts[i + 1]
+        mesh.push_quad(a, b, b.add(shift), a.add(shift), 0u32)
+    }
+    let n0 = pts[1].sub(pts[0]).cross(shift).try_normalize() ?? bc_math.Vec3.unit_z()
+    let faces: Vec<BRepFace> = [
+        BRepFace {
+            id: 0u32
+            name: "extruded_surface"
+            kind: .Freeform
+            surface: .Planar(bc_math.Plane.from_origin_normal(pts[0], n0))
+            outer: []
+            holes: []
+            normal: n0
+            area: 0.0
+            center: pts[pts.len() / 2].add(shift.scale(0.5))
+            cyl_origin: .None
+            cyl_axis: .None
+            cyl_radius: .None
+        },
+    ]
+    finalize_solid_with_mesh(name, move faces, move mesh, true)
+}
+
+/// Revolves a 3D curve around `(axis_origin, axis_dir)` by `angle_rad`, producing a sheet `Solid`.
+pub fn revolve_surface(
+    name: str,
+    curve: bc_geom.Curve3D,
+    axis_origin: bc_math.Vec3,
+    axis_dir: bc_math.Vec3,
+    angle_rad: f64,
+    u_samples: u64,
+    v_samples: u64,
+) -> Solid fails { KernelError } {
+    if !std.f64.is_finite(angle_rad) || std.f64.abs(angle_rad) <= 1.0e-6 {
+        fail KernelError { code: "invalid_angle", message: "revolve_surface angle must be non-zero" }
+    }
+    let ax = check_axis(axis_dir)?
+    let nu = resolve_segments(u_samples, 24, 2)?
+    let nv = resolve_segments(v_samples, 32, 3)?
+    let prof = sample_curve3d(curve, nu)
+    let full = std.f64.abs(angle_rad) >= std.f64.TAU - 1.0e-5
+    let ang = if full { std.f64.TAU } else { angle_rad }
+
+    let mesh = bc_geom.TriMesh.new()
+    for j in 0..nv {
+        let t0 = ang * (j.to_f64() / nv.to_f64())
+        let t1 = if full && j + 1 == nv { 0.0 } else { ang * ((j + 1).to_f64() / nv.to_f64()) }
+        let r0 = bc_math.Mat3.rotation_axis_angle(ax, t0)
+        let r1 = bc_math.Mat3.rotation_axis_angle(ax, t1)
+        for i in 0..(prof.len() - 1) {
+            let a = axis_origin.add(r0.mul_vec(prof[i].sub(axis_origin)))
+            let b = axis_origin.add(r0.mul_vec(prof[i + 1].sub(axis_origin)))
+            let c = axis_origin.add(r1.mul_vec(prof[i + 1].sub(axis_origin)))
+            let d = axis_origin.add(r1.mul_vec(prof[i].sub(axis_origin)))
+            mesh.push_quad(a, b, c, d, 0u32)
+        }
+    }
+    let faces: Vec<BRepFace> = [
+        BRepFace {
+            id: 0u32
+            name: "revolved_surface"
+            kind: .Freeform
+            surface: .Planar(bc_math.Plane.from_origin_normal(axis_origin, ax))
+            outer: []
+            holes: []
+            normal: ax
+            area: 0.0
+            center: prof[prof.len() / 2]
+            cyl_origin: .Some(axis_origin)
+            cyl_axis: .Some(ax)
+            cyl_radius: .None
+        },
+    ]
+    finalize_solid_with_mesh(name, move faces, move mesh, true)
+}
+
+/// Lofts an open sheet `Solid` through 2 or more 3D curves.
+pub fn loft_surface(
+    name: str,
+    curves: Vec<bc_geom.Curve3D>,
+    u_samples: u64,
+    v_samples: u64,
+) -> Solid fails { KernelError } {
+    let nc = curves.len()
+    if nc < 2 {
+        fail KernelError { code: "invalid_loft", message: "loft_surface requires at least 2 curves" }
+    }
+    let nu = resolve_segments(u_samples, 24, 2)?
+    let nv = resolve_segments(v_samples, 16, 2)?
+
+    let sec_pts = Vec.with_capacity<Vec<bc_math.Vec3>>(nc)
+    for c in 0..nc {
+        sec_pts.push(sample_curve3d(curves[c], nu))
+    }
+
+    // Build lofted NURBS surface via point-fit rails when >= 3 curves
+    let grid = Vec.with_capacity<Vec<bc_math.Vec3>>(nv)
+    if nc >= 3 {
+        let deg = if nc >= 4 { 3u64 } else { 2u64 }
+        let rails = Vec.with_capacity<bc_geom.NurbsCurve3>(nu)
+        for i in 0..nu {
+            let col = Vec.with_capacity<bc_math.Vec3>(nc)
+            for c in 0..nc { col.push(sec_pts[c][i]) }
+            let fitted = try { bc_geom.NurbsCurve3.from_points_fit(col.view_of(), deg)? } catch {
+                bc_geom.GeomError { .. } => {
+                    bc_geom.NurbsCurve3 {
+                        degree: 1
+                        knots: bc_geom.NurbsCurve3.clamped_uniform_knots(nc, 1)
+                        ctrl: col
+                        weights: Vec.filled<f64>(nc, 1.0)
+                    }
+                }
+            }
+            rails.push(move fitted)
+        }
+        for j in 0..nv {
+            let v = j.to_f64() / (nv - 1).to_f64()
+            let row = Vec.with_capacity<bc_math.Vec3>(nu)
+            for i in 0..nu { row.push(rails[i].eval(v)) }
+            grid.push(move row)
+        }
+    } else {
+        for j in 0..nv {
+            let v = j.to_f64() / (nv - 1).to_f64()
+            let row = Vec.with_capacity<bc_math.Vec3>(nu)
+            for i in 0..nu { row.push(sec_pts[0][i].lerp(sec_pts[1][i], v)) }
+            grid.push(move row)
+        }
+    }
+
+    let mesh = bc_geom.TriMesh.new()
+    for j in 0..(nv - 1) {
+        for i in 0..(nu - 1) {
+            mesh.push_quad(grid[j][i], grid[j][i + 1], grid[j + 1][i + 1], grid[j + 1][i], 0u32)
+        }
+    }
+    let n0 = grid[0][1].sub(grid[0][0]).cross(grid[1][0].sub(grid[0][0])).try_normalize() ?? bc_math.Vec3.unit_z()
+    let faces: Vec<BRepFace> = [
+        BRepFace {
+            id: 0u32
+            name: "lofted_surface"
+            kind: .Freeform
+            surface: .Planar(bc_math.Plane.from_origin_normal(grid[0][0], n0))
+            outer: []
+            holes: []
+            normal: n0
+            area: 0.0
+            center: grid[nv / 2][nu / 2]
+            cyl_origin: .None
+            cyl_axis: .None
+            cyl_radius: .None
+        },
+    ]
+    finalize_solid_with_mesh(name, move faces, move mesh, true)
+}
+
+/// Fills a closed 3D boundary loop with a planar or smooth centroid-fan sheet `Solid`.
+pub fn patch_surface(name: str, boundary: Vec<bc_math.Vec3>) -> Solid fails { KernelError } {
+    let n = boundary.len()
+    if n < 3 {
+        fail KernelError { code: "invalid_patch", message: "patch_surface requires at least 3 boundary points" }
+    }
+    let (_, center, normal) = polygon_3d_props(boundary.view_of())
+    let pl = bc_math.Plane.from_origin_normal(center, normal)
+
+    // Check coplanarity
+    let max_dev: f64 = 0.0
+    for i in 0..n {
+        let d = std.f64.abs(pl.signed_distance(boundary[i]))
+        if d > max_dev { max_dev = d }
+    }
+
+    let mesh = bc_geom.TriMesh.new()
+    if max_dev <= 1.0e-4 {
+        let face = make_planar_face(0u32, "patch", boundary, [], .Some(normal))
+        tessellate_planar_face(mut mesh, face)
+        return finalize_solid_with_mesh(name, move [face], move mesh, true)
+    }
+
+    // Non-planar boundary: smooth fan to centroid
+    for i in 0..n {
+        let j = (i + 1) % n
+        mesh.push_tri(center, boundary[i], boundary[j], 0u32)
+    }
+    let faces: Vec<BRepFace> = [
+        BRepFace {
+            id: 0u32
+            name: "patch"
+            kind: .Freeform
+            surface: .Planar(pl)
+            outer: boundary.clone()
+            holes: []
+            normal
+            area: 0.0
+            center
+            cyl_origin: .None
+            cyl_axis: .None
+            cyl_radius: .None
+        },
+    ]
+    finalize_solid_with_mesh(name, move faces, move mesh, true)
+}
+
+/// Builds a linearly ruled sheet `Solid` connecting `c0(t)` to `c1(t)` for `t in [0, 1]`.
+pub fn ruled_surface(
+    name: str,
+    c0: bc_geom.Curve3D,
+    c1: bc_geom.Curve3D,
+    samples: u64,
+) -> Solid fails { KernelError } {
+    let n = resolve_segments(samples, 24, 2)?
+    let p0 = sample_curve3d(c0, n)
+    let p1 = sample_curve3d(c1, n)
+
+    let mesh = bc_geom.TriMesh.new()
+    for i in 0..(n - 1) {
+        mesh.push_quad(p0[i], p0[i + 1], p1[i + 1], p1[i], 0u32)
+    }
+    let n0 = p0[1].sub(p0[0]).cross(p1[0].sub(p0[0])).try_normalize() ?? bc_math.Vec3.unit_z()
+    let faces: Vec<BRepFace> = [
+        BRepFace {
+            id: 0u32
+            name: "ruled_surface"
+            kind: .Freeform
+            surface: .Planar(bc_math.Plane.from_origin_normal(p0[0], n0))
+            outer: []
+            holes: []
+            normal: n0
+            area: 0.0
+            center: p0[n / 2].lerp(p1[n / 2], 0.5)
+            cyl_origin: .None
+            cyl_axis: .None
+            cyl_radius: .None
+        },
+    ]
+    finalize_solid_with_mesh(name, move faces, move mesh, true)
+}
+
+/// Offsets a surface/sheet body along its smooth vertex normals by `distance`.
+pub fn offset_surface(s: Solid, distance: f64) -> Solid fails { KernelError } {
+    if !std.f64.is_finite(distance) {
+        fail KernelError { code: "invalid_offset", message: "offset distance must be finite" }
+    }
+    if s.mesh.tri_count() == 0 {
+        fail KernelError { code: "empty_surface", message: "cannot offset an empty surface" }
+    }
+    let welded = s.mesh.weld_vertices(1.0e-6)
+    welded.compute_smooth_normals()
+    for i in 0..welded.positions.len() {
+        welded.positions[i] = welded.positions[i].add(welded.normals[i].scale(distance))
+    }
+
+    let new_faces = Vec.with_capacity<BRepFace>(s.faces.len())
+    for i in 0..s.faces.len() {
+        let f = s.faces[i]
+        let shift = f.normal.scale(distance)
+        let new_outer = Vec.with_capacity<bc_math.Vec3>(f.outer.len())
+        for j in 0..f.outer.len() { new_outer.push(f.outer[j].add(shift)) }
+        let new_surf: bc_geom.Surface3D = match f.surface {
+            .Planar(pl) => .Planar(pl.offset(distance))
+            .Cylinder(c) => .Cylinder(bc_geom.CylinderSurf.new(c.plane, c.radius + distance, c.height))
+            .Sphere(sp) => .Sphere(bc_geom.SphereSurf.new(sp.center, sp.radius + distance))
+            other => other.clone()
+        }
+        new_faces.push(BRepFace {
+            id: f.id
+            name: f.name.clone()
+            kind: f.kind
+            surface: new_surf
+            outer: new_outer
+            holes: []
+            normal: f.normal
+            area: f.area
+            center: f.center.add(shift)
+            cyl_origin: f.cyl_origin
+            cyl_axis: f.cyl_axis
+            cyl_radius: match f.cyl_radius { .Some(r) => .Some(r + distance), .None => .None }
+        })
+    }
+    finalize_solid_with_mesh(s.name, move new_faces, move welded, s.is_sheet)
+}
+
+/// Thickens an open sheet `Solid` into a watertight closed `Solid` of thickness `thickness`.
+pub fn thicken_surface(s: Solid, thickness: f64, symmetric: bool) -> Solid fails { KernelError } {
+    let th = check_pos(thickness, "thickness")?
+    if s.mesh.tri_count() == 0 {
+        fail KernelError { code: "empty_surface", message: "cannot thicken an empty surface" }
+    }
+
+    let welded = s.mesh.weld_vertices(1.0e-6)
+    welded.compute_smooth_normals()
+    let nv = welded.positions.len()
+    let nt = welded.tri_count()
+    if nv < 3 || nt == 0 {
+        fail KernelError { code: "empty_surface", message: "sheet has insufficient geometry to thicken" }
+    }
+
+    let top_off = if symmetric { 0.5 * th } else { th }
+    let bot_off = if symmetric { -0.5 * th } else { 0.0 }
+
+    let top_pts = Vec.with_capacity<bc_math.Vec3>(nv)
+    let bot_pts = Vec.with_capacity<bc_math.Vec3>(nv)
+    for i in 0..nv {
+        let p = welded.positions[i]
+        let n = welded.normals[i]
+        top_pts.push(p.add(n.scale(top_off)))
+        bot_pts.push(p.add(n.scale(bot_off)))
+    }
+
+    let mesh = bc_geom.TriMesh.new()
+    // Collect directed half-edges to find all open boundary edges of the sheet
+    let half_edges: Map<u64, u32> = Map.new()
+    let he_list: Vec<(u32, u32)> = []
+
+    for t in 0..nt {
+        let i0 = welded.indices[t * 3]
+        let i1 = welded.indices[t * 3 + 1]
+        let i2 = welded.indices[t * 3 + 2]
+        let u0 = i0.to_u64()
+        let u1 = i1.to_u64()
+        let u2 = i2.to_u64()
+        // Top sheet (face 0, original winding)
+        mesh.push_tri(top_pts[u0], top_pts[u1], top_pts[u2], 0u32)
+        // Bottom sheet (face 1, reversed winding)
+        mesh.push_tri(bot_pts[u0], bot_pts[u2], bot_pts[u1], 1u32)
+
+        let pairs: [(u32, u32); 3] = [(i0, i1), (i1, i2), (i2, i0)]
+        for k in 0..3u64 {
+            let (a, b) = pairs[k]
+            let ek = pack_dir_edge_u64(a, b)
+            let cnt = half_edges.get_cloned(ek) ?? 0u32
+            if cnt == 0u32 { he_list.push((a, b)) }
+            let _ = half_edges.insert(ek, cnt + 1u32)
+        }
+    }
+
+    // Stitch every open boundary half-edge (a -> b) with a side wall quad (bot[a], bot[b], top[b], top[a])
+    for i in 0..he_list.len() {
+        let (a, b) = he_list[i]
+        let opp = pack_dir_edge_u64(b, a)
+        if (half_edges.get_cloned(opp) ?? 0u32) == 0u32 {
+            let ua = a.to_u64()
+            let ub = b.to_u64()
+            mesh.push_quad(bot_pts[ua], bot_pts[ub], top_pts[ub], top_pts[ua], 2u32)
+        }
+    }
+
+    let n_ref = welded.normals[0]
+    let faces: Vec<BRepFace> = [
+        BRepFace {
+            id: 0u32
+            name: "top_surface"
+            kind: if s.faces.len() == 1 { s.faces[0].kind } else { .Freeform }
+            surface: .Planar(bc_math.Plane.from_origin_normal(top_pts[0], n_ref))
+            outer: []
+            holes: []
+            normal: n_ref
+            area: 0.0
+            center: top_pts[0]
+            cyl_origin: .None
+            cyl_axis: .None
+            cyl_radius: .None
+        },
+        BRepFace {
+            id: 1u32
+            name: "bottom_surface"
+            kind: if s.faces.len() == 1 { s.faces[0].kind } else { .Freeform }
+            surface: .Planar(bc_math.Plane.from_origin_normal(bot_pts[0], n_ref.neg()))
+            outer: []
+            holes: []
+            normal: n_ref.neg()
+            area: 0.0
+            center: bot_pts[0]
+            cyl_origin: .None
+            cyl_axis: .None
+            cyl_radius: .None
+        },
+        BRepFace {
+            id: 2u32
+            name: "rim_walls"
+            kind: .Freeform
+            surface: .Planar(bc_math.Plane.from_origin_normal(top_pts[0], n_ref))
+            outer: []
+            holes: []
+            normal: n_ref.orthogonal_basis().0
+            area: 0.0
+            center: top_pts[0].lerp(bot_pts[0], 0.5)
+            cyl_origin: .None
+            cyl_axis: .None
+            cyl_radius: .None
+        },
+    ]
+
+    ensure_positive_solid_orientation(mut faces, mut mesh)
+    finalize_solid_with_mesh(s.name, move faces, move mesh, false)
+}
+
+/// Stitches multiple sheet bodies together, welding coincident boundary vertices and
+/// promoting the result to a closed solid (`is_sheet = false`) if it becomes watertight.
+pub fn stitch_surfaces(sheets: Vec<Solid>) -> Solid fails { KernelError } {
+    if sheets.is_empty() {
+        fail KernelError { code: "empty_stitch", message: "stitch_surfaces requires at least one sheet" }
+    }
+    let merged = bc_geom.TriMesh.new()
+    let faces: Vec<BRepFace> = []
+    let next_fid: u32 = 0
+
+    for si in 0..sheets.len() {
+        let sh = sheets[si]
+        let remap: Map<u32, u32> = Map.new()
+        for fi in 0..sh.faces.len() {
+            let f = sh.faces[fi]
+            let new_id = next_fid
+            next_fid += 1
+            let _ = remap.insert(f.id, new_id)
+            faces.push(BRepFace {
+                id: new_id
+                name: f.name.clone()
+                kind: f.kind
+                surface: f.surface.clone()
+                outer: f.outer.clone()
+                holes: f.holes.clone()
+                normal: f.normal
+                area: f.area
+                center: f.center
+                cyl_origin: f.cyl_origin
+                cyl_axis: f.cyl_axis
+                cyl_radius: f.cyl_radius
+            })
+        }
+        let nt = sh.mesh.tri_count()
+        let nv = sh.mesh.positions.len()
+        for t in 0..nt {
+            let i0 = sh.mesh.indices[t * 3].to_u64()
+            let i1 = sh.mesh.indices[t * 3 + 1].to_u64()
+            let i2 = sh.mesh.indices[t * 3 + 2].to_u64()
+            if i0 >= nv || i1 >= nv || i2 >= nv { continue }
+            let orig_fid = if t < sh.mesh.face_ids.len() { sh.mesh.face_ids[t] } else { 0u32 }
+            let mapped = remap.get_cloned(orig_fid) ?? 0u32
+            merged.push_tri(sh.mesh.positions[i0], sh.mesh.positions[i1], sh.mesh.positions[i2], mapped)
+        }
+    }
+
+    let welded = merged.weld_vertices(1.0e-5)
+    let watertight = welded.is_watertight()
+    if watertight {
+        ensure_positive_solid_orientation(mut faces, mut welded)
+    }
+    let out_name = sheets[0].name.clone()
+    finalize_solid_with_mesh(out_name, move faces, move welded, !watertight)
+}

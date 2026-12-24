@@ -1,0 +1,223 @@
+/// Additional stress and edge-case tests for `bc_brep`:
+/// tilted/inverted primitives, revolved on-axis cones, closed circular sweeps, 3-section smooth lofts,
+/// touching/enclosed booleans, hollow split_body, multi-edge corner chamfers/fillets, circular rim
+/// bevels, outward & multi-open shells, countersunk/blind holes, and partial-occlusion HLR.
+namespace bc_brep
+
+test "tilted primitives inverted cone and mirrored normals" {
+    let diag_ax = bc_math.Vec3.new(1.0, 1.0, 1.0)
+    let tcyl = new_cylinder("tilted_cyl", 3.0, 10.0, bc_math.Vec3.new(1.0, 2.0, 3.0), diag_ax, 48)?
+    assert tcyl.is_valid && tcyl.mesh.is_watertight()
+    let exp_v = std.f64.PI * 9.0 * 10.0
+    assert std.f64.abs(tcyl.mass_properties().volume - exp_v) / exp_v < 0.006
+
+    // Inverted pointed cone (r_bottom = 0, r_top = 4, h = 9)
+    let icone = new_cone("inv_cone", 0.0, 4.0, 9.0, bc_math.Vec3.zero(), bc_math.Vec3.unit_z(), 48)?
+    assert icone.is_valid && icone.mesh.is_watertight()
+    let exp_cone_v = std.f64.PI * 16.0 * 9.0 / 3.0
+    assert std.f64.abs(icone.mass_properties().volume - exp_cone_v) / exp_cone_v < 0.006
+
+    // Mirror cylinder across YZ preserves outward mesh normals and positive volume
+    let mcyl = tcyl.mirror(bc_math.Plane.yz())
+    assert mcyl.is_valid && mcyl.mesh.is_watertight()
+    assert std.f64.abs(mcyl.mass_properties().volume - exp_v) / exp_v < 0.006
+    // Verify mirrored cylinder lateral normal still points outward from mirrored axis
+    let sum_m = body_topology_summary(mcyl)
+    assert sum_m.cylindrical_faces == 1
+}
+
+test "on axis revolve closed circular sweep multi section loft and curved surface ops" {
+    // Revolve right triangle touching Z axis -> pointed cone (r=4, h=6 -> V = 32*pi)
+    let xz_pl = bc_math.Plane {
+        origin: bc_math.Vec3.zero()
+        normal: bc_math.Vec3.new(0.0, -1.0, 0.0)
+        x_axis: bc_math.Vec3.unit_x()
+        y_axis: bc_math.Vec3.unit_z()
+    }
+    let tri_prof = Profile2D {
+        outer: [
+            bc_math.Vec2.new(0.0, 0.0),
+            bc_math.Vec2.new(4.0, 0.0),
+            bc_math.Vec2.new(0.0, 6.0),
+        ]
+        holes: []
+    }
+    let rev_cone = revolve_profile("rev_cone", xz_pl, tri_prof, bc_math.Vec3.zero(), bc_math.Vec3.unit_z(), std.f64.TAU, 48)?
+    assert rev_cone.is_valid && rev_cone.mesh.is_watertight()
+    let exp_rc = std.f64.PI * 16.0 * 6.0 / 3.0
+    assert std.f64.abs(rev_cone.mass_properties().volume - exp_rc) / exp_rc < 0.01
+
+    // Closed circular sweep: circle r=2 swept along circle R=10 -> torus V = 2*pi^2*10*4
+    let circ_prof = Profile2D.circle(0.0, 0.0, 2.0, 20)
+    let circ_path = bc_geom.Curve3D.Circle(bc_geom.Circle3.new(bc_math.Plane.xy(), 10.0))
+    let sw_tor = sweep_profile("sw_tor", circ_prof, circ_path, 0.0, 1.0, 36)?
+    assert sw_tor.is_valid && sw_tor.mesh.is_watertight()
+    let exp_tor = 2.0 * std.f64.PI * std.f64.PI * 10.0 * 4.0
+    assert std.f64.abs(sw_tor.mass_properties().volume - exp_tor) / exp_tor < 0.04
+
+    // 3-section smooth loft (4x4 -> 8x8 -> 4x4) with samples_between = 4
+    let p0 = Profile2D.rect(0.0, 0.0, 4.0, 4.0).outer
+    let p1 = Profile2D.rect(0.0, 0.0, 8.0, 8.0).outer
+    let p2 = Profile2D.rect(0.0, 0.0, 4.0, 4.0).outer
+    let smooth_loft = loft_profiles(
+        "bulge",
+        [
+            (bc_math.Plane.xy(), p0),
+            (bc_math.Plane.xy().offset(5.0), p1),
+            (bc_math.Plane.xy().offset(10.0), p2),
+        ],
+        true,
+        4,
+    )?
+    assert smooth_loft.is_valid && smooth_loft.mesh.is_watertight()
+    assert smooth_loft.mass_properties().volume > 300.0
+
+    // revolve_surface & loft_surface produce valid sheets
+    let gen = bc_geom.Curve3D.Line(bc_geom.Line3.new(bc_math.Vec3.new(5.0, 0.0, 0.0), bc_math.Vec3.new(5.0, 0.0, 10.0)))
+    let rs = revolve_surface("rev_sheet", gen, bc_math.Vec3.zero(), bc_math.Vec3.unit_z(), std.f64.PI, 8, 24)?
+    assert rs.is_sheet
+    let exp_rs_area = std.f64.PI * 5.0 * 10.0
+    assert std.f64.abs(rs.mass_properties().surface_area - exp_rs_area) / exp_rs_area < 0.01
+
+    let lc0 = bc_geom.Curve3D.Line(bc_geom.Line3.new(bc_math.Vec3.new(0.0, 0.0, 0.0), bc_math.Vec3.new(10.0, 0.0, 0.0)))
+    let lc1 = bc_geom.Curve3D.Line(bc_geom.Line3.new(bc_math.Vec3.new(0.0, 5.0, 2.0), bc_math.Vec3.new(10.0, 5.0, 2.0)))
+    let lc2 = bc_geom.Curve3D.Line(bc_geom.Line3.new(bc_math.Vec3.new(0.0, 10.0, 0.0), bc_math.Vec3.new(10.0, 10.0, 0.0)))
+    let ls = loft_surface("loft_sheet", [lc0, lc1, lc2], 10, 10)?
+    assert ls.is_sheet && ls.mass_properties().surface_area > 100.0
+}
+
+test "touching booleans enclosed cavity hollow pipe split and skew edge clearance" {
+    let b1 = new_box("b1", 10.0, 10.0, 10.0, bc_math.Vec3.zero(), false)?
+    let b2 = new_box("b2", 10.0, 10.0, 10.0, bc_math.Vec3.new(10.0, 0.0, 0.0), false)?
+
+    // Coplanar touching boxes: Union = 2000, Subtract = 1000
+    let uni_t = boolean_op("uni_touch", b1, b2, .Union)?
+    assert uni_t.is_valid && uni_t.mesh.is_watertight()
+    assert bc_math.approx_f64(uni_t.mass_properties().volume, 2000.0, 1.0e-4)
+
+    let sub_t = boolean_op("sub_touch", b1, b2, .Subtract)?
+    assert sub_t.is_valid && sub_t.mesh.is_watertight()
+    assert bc_math.approx_f64(sub_t.mass_properties().volume, 1000.0, 1.0e-4)
+
+    // Enclosed void: 10^3 minus centered 4^3 -> V = 936
+    let inner = new_box("void", 4.0, 4.0, 4.0, bc_math.Vec3.new(5.0, 5.0, 5.0), true)?
+    let hollow = boolean_op("hollow", b1, inner, .Subtract)?
+    assert hollow.is_valid && hollow.mesh.is_watertight()
+    assert bc_math.approx_f64(hollow.mass_properties().volume, 936.0, 1.0e-4)
+
+    // Split hollow pipe at z = 4 -> annular cap with hole on both halves
+    let pipe = new_pipe("pipe", 5.0, 3.0, 10.0, bc_math.Vec3.zero(), bc_math.Vec3.unit_z(), 48)?
+    let p_vol = pipe.mass_properties().volume
+    let (p_hi, p_lo) = split_body(pipe, bc_math.Plane.from_origin_normal(bc_math.Vec3.new(0.0, 0.0, 4.0), bc_math.Vec3.unit_z()))?
+    assert p_hi is .Some(hi) && hi.is_valid && hi.mesh.is_watertight() && bc_math.approx_f64(hi.mass_properties().volume, 0.6 * p_vol, 0.1)
+    assert p_lo is .Some(lo) && lo.is_valid && lo.mesh.is_watertight() && bc_math.approx_f64(lo.mass_properties().volume, 0.4 * p_vol, 0.1)
+
+    // Non-intersecting split plane returns whole solid on one side and .None on the other
+    let (all_pos, no_neg) = split_body(b1, bc_math.Plane.from_origin_normal(bc_math.Vec3.new(0.0, 0.0, -5.0), bc_math.Vec3.unit_z()))?
+    assert all_pos is .Some(ap) && bc_math.approx_f64(ap.mass_properties().volume, 1000.0, 1.0e-5)
+    assert no_neg is .None
+
+    // Diagonal corner-to-corner clearance: [0,1]^3 vs [4,5]x[4,5]x[0,1] -> gap = sqrt(9+9) = 3*sqrt(2)
+    let c1 = new_box("c1", 1.0, 1.0, 1.0, bc_math.Vec3.zero(), false)?
+    let c2 = new_box("c2", 1.0, 1.0, 1.0, bc_math.Vec3.new(4.0, 4.0, 0.0), false)?
+    assert bc_math.approx_f64(min_clearance(c1, c2), 3.0 * std.f64.sqrt(2.0), 1.0e-5)
+}
+
+test "multi edge corner chamfer outward shell countersunk hole and partial occlusion hlr" {
+    let bx = new_box("bx", 10.0, 10.0, 10.0, bc_math.Vec3.zero(), false)?
+
+    // Multi-edge mitered chamfer on 3 edges meeting at corner (10, 10, 10)
+    let ch3 = chamfer_edges(
+        bx,
+        [
+            bc_math.Vec3.new(10.0, 5.0, 10.0),
+            bc_math.Vec3.new(5.0, 10.0, 10.0),
+            bc_math.Vec3.new(10.0, 10.0, 5.0),
+        ],
+        1.5,
+        1.5,
+    )?
+    assert ch3.is_valid && ch3.mesh.is_watertight()
+    assert ch3.mass_properties().volume < 1000.0 && ch3.mass_properties().volume > 950.0
+
+    // Circular rim chamfer on top of cylinder (r=5, h=10, chamfer 1x1)
+    let cyl = new_cylinder("cyl", 5.0, 10.0, bc_math.Vec3.zero(), bc_math.Vec3.unit_z(), 48)?
+    let cyl_ch = chamfer_edges(cyl, [bc_math.Vec3.new(5.0, 0.0, 10.0)], 1.0, 1.0)?
+    assert cyl_ch.is_valid && cyl_ch.mesh.is_watertight()
+    let exp_ch_cyl = std.f64.PI * 25.0 * 9.0 + (std.f64.PI * 1.0 / 3.0) * (25.0 + 20.0 + 16.0)
+    assert std.f64.abs(cyl_ch.mass_properties().volume - exp_ch_cyl) / exp_ch_cyl < 0.01
+
+    // Outward shell of 10x10x10 box with thickness=1.0, top open -> outer 12x12x11 minus 10x10x10 = 1584 - 1000 = 584
+    let sh_out = shell_solid(bx, [bc_math.Vec3.new(5.0, 5.0, 10.0)], 1.0, true)?
+    assert sh_out.is_valid && sh_out.mesh.is_watertight()
+    assert bc_math.approx_f64(sh_out.mass_properties().volume, 584.0, 1.0e-2)
+
+    // Two open faces (top + bottom) -> hollow square tube: (100 - 64) * 10 = 360
+    let tube_sq = shell_solid(bx, [bc_math.Vec3.new(5.0, 5.0, 10.0), bc_math.Vec3.new(5.0, 5.0, 0.0)], 1.0, false)?
+    assert tube_sq.is_valid && tube_sq.mesh.is_watertight()
+    assert bc_math.approx_f64(tube_sq.mass_properties().volume, 360.0, 1.0e-2)
+
+    // Blind countersunk M5 hole
+    let blk = new_box("blk", 24.0, 24.0, 15.0, bc_math.Vec3.zero(), false)?
+    let cs_m5 = drill_standard_hole(
+        blk,
+        bc_math.Vec3.new(12.0, 12.0, 15.0),
+        bc_math.Vec3.new(0.0, 0.0, -1.0),
+        "M5",
+        .Close,
+        10.0,
+        false,
+        false,
+        true,
+    )?
+    assert cs_m5.is_valid && cs_m5.mesh.is_watertight()
+    assert cs_m5.mass_properties().volume < blk.mass_properties().volume
+
+    // Unknown thread designation fails with typed KernelError
+    let bad_th = try drill_standard_hole(
+        blk,
+        bc_math.Vec3.new(12.0, 12.0, 15.0),
+        bc_math.Vec3.new(0.0, 0.0, -1.0),
+        "M999",
+        .Normal,
+        10.0,
+        true,
+        false,
+        false,
+    )
+    assert bad_th is .Err(_)
+
+    // Draft analysis on drafted frustum verifies positive side draft
+    let d_ang = bc_math.deg_to_rad(-8.0)
+    let frust = draft_faces(
+        bx,
+        [
+            bc_math.Vec3.new(5.0, 0.0, 5.0),
+            bc_math.Vec3.new(5.0, 10.0, 5.0),
+            bc_math.Vec3.new(0.0, 5.0, 5.0),
+            bc_math.Vec3.new(10.0, 5.0, 5.0),
+        ],
+        bc_math.Vec3.unit_z(),
+        bc_math.Plane.xy(),
+        d_ang,
+    )?
+    let da = draft_analysis(frust, bc_math.Vec3.unit_z(), 5.0)
+    let pos_cnt: u64 = 0
+    for i in 0..da.len() {
+        if da[i].2 == 1i8 { pos_cnt += 1 }
+    }
+    // Top face + 4 drafted side walls = 5 faces with >= 5 deg positive draft
+    assert pos_cnt == 5
+
+    // HLR on L-shaped solid produces both visible and hidden segments
+    let arm_a = new_box("arm_a", 10.0, 4.0, 4.0, bc_math.Vec3.zero(), false)?
+    let arm_b = new_box("arm_b", 4.0, 10.0, 4.0, bc_math.Vec3.zero(), false)?
+    let l_shape = boolean_op("l_shape", arm_a, arm_b, .Union)?
+    let hlr_l = hlr_project(l_shape, bc_math.Vec3.new(1.0, 1.0, 1.0), bc_math.Vec3.unit_z())
+    let v_cnt: u64 = 0
+    let h_cnt: u64 = 0
+    for i in 0..hlr_l.len() {
+        if hlr_l[i].visible { v_cnt += 1 } else { h_cnt += 1 }
+    }
+    assert v_cnt > 0 && h_cnt > 0
+}

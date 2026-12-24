@@ -1,0 +1,9 @@
+Package {
+    name: "bc_brep"
+    caps: []
+    deps: [
+        Dep { name: "bc_math", source: .Path { path: "../bc_math" } }
+        Dep { name: "bc_geom", source: .Path { path: "../bc_geom" } }
+        Dep { name: "bc_standards", source: .Path { path: "../bc_standards" } }
+    ]
+}

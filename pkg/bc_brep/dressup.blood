@@ -1,0 +1,791 @@
+/// Local and dress-up B-Rep modeling operations:
+/// chamfer, fillet, shell, draft, face offset, general & standard fastener hole drilling,
+/// and rectangular, circular, and path-aligned solid patterns.
+namespace bc_brep
+
+// ---------------------------------------------------------------------------
+// Internal Multi-Plane Vertex Displacement Solver (Shell, Draft, Face Offset)
+// ---------------------------------------------------------------------------
+
+/// Solves for the minimum-norm 3D displacement `delta` satisfying `n_i . delta = d_i`
+/// across a set of incident face plane constraints via Moore-Penrose pseudoinverse (`eigen_sym_3x3`).
+priv fn solve_vertex_plane_displacement(constraints: [(bc_math.Vec3, f64)]) -> bc_math.Vec3 {
+    if constraints.is_empty() { return bc_math.Vec3.zero() }
+
+    // Deduplicate near-parallel normals (averaging shift for identical plane normals)
+    let uniq_n: Vec<bc_math.Vec3> = []
+    let uniq_d: Vec<f64> = []
+    let uniq_c: Vec<u64> = []
+    let max_abs_d: f64 = 0.0
+
+    for i in 0..constraints.len() {
+        let (n_raw, d) = constraints[i]
+        let ad = std.f64.abs(d)
+        if ad > max_abs_d { max_abs_d = ad }
+        let n = match n_raw.try_normalize() {
+            .Some(u) => u
+            .None => continue
+        }
+        let merged = for j in 0..uniq_n.len() {
+            if uniq_n[j].dot(n) > 0.9999 {
+                uniq_d[j] = uniq_d[j] + d
+                uniq_c[j] = uniq_c[j] + 1
+                break true
+            }
+        } else {
+            false
+        }
+        if !merged {
+            uniq_n.push(n)
+            uniq_d.push(d)
+            uniq_c.push(1)
+        }
+    }
+
+    let k = uniq_n.len()
+    if k == 0 || max_abs_d <= 1.0e-12 { return bc_math.Vec3.zero() }
+    for j in 0..k {
+        uniq_d[j] = uniq_d[j] / uniq_c[j].to_f64()
+    }
+    if k == 1 {
+        return uniq_n[0].scale(uniq_d[0])
+    }
+    if k == 2 {
+        let n0 = uniq_n[0]
+        let n1 = uniq_n[1]
+        let d0 = uniq_d[0]
+        let d1 = uniq_d[1]
+        let c = n0.dot(n1)
+        let det = 1.0 - c * c
+        if det > 1.0e-8 {
+            let a = (d0 - c * d1) / det
+            let b = (d1 - c * d0) / det
+            let res = n0.scale(a).add(n1.scale(b))
+            let lim = 4.0 * max_abs_d
+            let l = res.len()
+            return if l > lim { res.scale(lim / l) } else { res }
+        }
+        return n0.scale(0.5 * (d0 + d1))
+    }
+
+    // Build normal equations A = sum(n_i n_i^T), b = sum(d_i n_i)
+    let a00: f64 = 0.0
+    let a01: f64 = 0.0
+    let a02: f64 = 0.0
+    let a11: f64 = 0.0
+    let a12: f64 = 0.0
+    let a22: f64 = 0.0
+    let rhs = bc_math.Vec3.zero()
+    for j in 0..k {
+        let n = uniq_n[j]
+        let d = uniq_d[j]
+        a00 += n.x * n.x
+        a01 += n.x * n.y
+        a02 += n.x * n.z
+        a11 += n.y * n.y
+        a12 += n.y * n.z
+        a22 += n.z * n.z
+        rhs = rhs.add(n.scale(d))
+    }
+    let mat = bc_math.Mat3 {
+        m00: a00, m01: a01, m02: a02
+        m10: a01, m11: a11, m12: a12
+        m20: a02, m21: a12, m22: a22
+    }
+    let (evals, evecs) = bc_math.eigen_sym_3x3(mat)
+    let l0 = evals.x
+    let l1 = evals.y
+    let l2 = evals.z
+    let max_l = std.f64.max(std.f64.max(std.f64.abs(l0), std.f64.abs(l1)), std.f64.abs(l2))
+    if max_l <= 1.0e-12 { return bc_math.Vec3.zero() }
+    let thresh = 1.0e-5 * max_l
+
+    let q0 = bc_math.Vec3.new(evecs.m00, evecs.m10, evecs.m20)
+    let q1 = bc_math.Vec3.new(evecs.m01, evecs.m11, evecs.m21)
+    let q2 = bc_math.Vec3.new(evecs.m02, evecs.m12, evecs.m22)
+
+    let delta = bc_math.Vec3.zero()
+    if l0 > thresh { delta = delta.add(q0.scale(q0.dot(rhs) / l0)) }
+    if l1 > thresh { delta = delta.add(q1.scale(q1.dot(rhs) / l1)) }
+    if l2 > thresh { delta = delta.add(q2.scale(q2.dot(rhs) / l2)) }
+
+    let lim = 4.0 * max_abs_d
+    let l = delta.len()
+    if l > lim { delta.scale(lim / l) } else { delta }
+}
+
+/// Displaces every welded vertex of `s` according to per-face signed normal shifts `face_shifts`,
+/// returning a new watertight `Solid`.
+priv fn apply_face_shifts(
+    name: str,
+    s: Solid,
+    face_shifts: Map<u32, f64>,
+) -> Solid fails { KernelError } {
+    let welded = s.mesh.weld_vertices(1.0e-6)
+    let nv = welded.positions.len()
+    let nt = welded.tri_count()
+    if nv == 0 || nt == 0 {
+        fail KernelError { code: "empty_solid", message: "cannot offset faces of an empty solid" }
+    }
+
+    // Gather per-vertex incident triangle (normal, shift) constraints
+    let v_constraints = Vec.with_capacity<Vec<(bc_math.Vec3, f64)>>(nv)
+    for _ in 0..nv { v_constraints.push([]) }
+
+    for t in 0..nt {
+        let i0 = welded.indices[t * 3].to_u64()
+        let i1 = welded.indices[t * 3 + 1].to_u64()
+        let i2 = welded.indices[t * 3 + 2].to_u64()
+        if i0 >= nv || i1 >= nv || i2 >= nv { continue }
+        let a = welded.positions[i0]
+        let b = welded.positions[i1]
+        let c = welded.positions[i2]
+        let tn = b.sub(a).cross(c.sub(a)).try_normalize()
+        let n = match tn {
+            .Some(u) => u
+            .None => continue
+        }
+        let fid = if t < welded.face_ids.len() { welded.face_ids[t] } else { 0u32 }
+        let shift = face_shifts.get_cloned(fid) ?? 0.0
+        v_constraints[i0].push((n, shift))
+        v_constraints[i1].push((n, shift))
+        v_constraints[i2].push((n, shift))
+    }
+
+    for i in 0..nv {
+        let delta = solve_vertex_plane_displacement(v_constraints[i].view_of())
+        welded.positions[i] = welded.positions[i].add(delta)
+    }
+    welded.compute_smooth_normals()
+
+    let mp = welded.mass_properties()
+    if mp.volume <= 1.0e-9 {
+        fail KernelError { code: "collapsed_solid", message: "face offset collapsed solid volume" }
+    }
+
+    // Update face metadata to match shifted geometry
+    let new_faces = Vec.with_capacity<BRepFace>(s.faces.len())
+    for i in 0..s.faces.len() {
+        let f = s.faces[i]
+        let sh = face_shifts.get_cloned(f.id) ?? 0.0
+        let new_surf: bc_geom.Surface3D = match f.surface {
+            .Planar(pl) => .Planar(pl.offset(sh))
+            .Cylinder(c) => .Cylinder(bc_geom.CylinderSurf.new(c.plane, c.radius + sh, c.height))
+            .Sphere(sp) => .Sphere(bc_geom.SphereSurf.new(sp.center, sp.radius + sh))
+            other => other.clone()
+        }
+        let new_r: Option<f64> = match f.cyl_radius {
+            .Some(r) => .Some(std.f64.max(r + sh, bc_math.DIST_TOL))
+            .None => .None
+        }
+        new_faces.push(BRepFace {
+            id: f.id
+            name: f.name.clone()
+            kind: f.kind
+            surface: new_surf
+            outer: []
+            holes: []
+            normal: f.normal
+            area: f.area
+            center: f.center.add(f.normal.scale(sh))
+            cyl_origin: f.cyl_origin
+            cyl_axis: f.cyl_axis
+            cyl_radius: new_r
+        })
+    }
+
+    finalize_solid_with_mesh(name, move new_faces, move welded, s.is_sheet)
+}
+
+/// Captured geometry of a selected B-Rep edge before applying dress-up cuts.
+priv struct PickedEdgeInfo {
+    priv midpoint: bc_math.Vec3
+    priv tangent: bc_math.Vec3
+    priv normal_a: bc_math.Vec3
+    priv normal_b: bc_math.Vec3
+    priv is_curved: bool
+    priv cyl_origin: Option<bc_math.Vec3>
+    priv cyl_axis: Option<bc_math.Vec3>
+    priv cyl_radius: Option<f64>
+}
+
+/// Resolves picked edge locations against `s` before any cuts mutate topology.
+priv fn resolve_picked_edges(
+    s: Solid,
+    edge_picks: [bc_math.Vec3],
+) -> Vec<PickedEdgeInfo> fails { KernelError } {
+    if edge_picks.is_empty() {
+        fail KernelError { code: "no_edges", message: "at least one edge pick is required" }
+    }
+    let out: Vec<PickedEdgeInfo> = []
+    let seen: Set<u32> = Set.new()
+
+    for pi in 0..edge_picks.len() {
+        let eid = match pick_nearest_edge(s, edge_picks[pi]) {
+            .Some(id) => id
+            .None => fail KernelError { code: "edge_not_found", message: "no B-Rep edge found on solid" }
+        }
+        if seen.contains(eid) { continue }
+        let _ = seen.insert(eid)
+
+        let edge_opt: Option<BRepEdge> = for i in 0..s.edges.len() {
+            if s.edges[i].id == eid { break .Some(s.edges[i].clone()) }
+        } else {
+            .None
+        }
+        let e = match edge_opt {
+            .Some(ev) => ev
+            .None => fail KernelError { code: "edge_not_found", message: "edge id missing" }
+        }
+        let fa_idx = match find_face_index(s.faces.view_of(), e.face_a) {
+            .Some(idx) => idx
+            .None => fail KernelError { code: "face_not_found", message: "edge face_a missing" }
+        }
+        let fb_idx = match find_face_index(s.faces.view_of(), e.face_b) {
+            .Some(idx) => idx
+            .None => fail KernelError { code: "face_not_found", message: "edge face_b missing" }
+        }
+        let fa = s.faces[fa_idx]
+        let fb = s.faces[fb_idx]
+
+        let tang = e.end.sub(e.start).try_normalize() ?? fa.normal.cross(fb.normal).normalize()
+        let cyl_origin: Option<bc_math.Vec3> = if fa.cyl_origin is .Some(o) { .Some(o) } else { fb.cyl_origin }
+        let cyl_axis: Option<bc_math.Vec3> = if fa.cyl_axis is .Some(a) { .Some(a) } else { fb.cyl_axis }
+        let cyl_radius: Option<f64> = if e.radius is .Some(r) { .Some(r) } else if fa.cyl_radius is .Some(r) { .Some(r) } else { fb.cyl_radius }
+
+        out.push(PickedEdgeInfo {
+            midpoint: e.midpoint
+            tangent: tang
+            normal_a: fa.normal.normalize()
+            normal_b: fb.normal.normalize()
+            is_curved: e.is_curved
+            cyl_origin
+            cyl_axis
+            cyl_radius
+        })
+    }
+    out
+}
+
+/// Builds a circular bevel ring tool (outer cylinder minus conical frustum) to chamfer a cylinder cap rim.
+priv fn subtract_circular_bevel(
+    cur: Solid,
+    info: PickedEdgeInfo,
+    d1: f64,
+    d2: f64,
+) -> Solid fails { KernelError } {
+    let co = match info.cyl_origin {
+        .Some(o) => o
+        .None => return cur.clone()
+    }
+    let ax = match info.cyl_axis {
+        .Some(a) => a.normalize()
+        .None => return cur.clone()
+    }
+    let r = match info.cyl_radius {
+        .Some(rv) => rv
+        .None => return cur.clone()
+    }
+    if d1 >= r - bc_math.DIST_TOL {
+        fail KernelError { code: "invalid_chamfer", message: "chamfer distance exceeds cylinder radius" }
+    }
+    // Determine which axial end of the cylinder the rim lies on
+    let h_edge = info.midpoint.sub(co).dot(ax)
+    let cap_n = if std.f64.abs(info.normal_a.dot(ax)) > 0.9 { info.normal_a } else { info.normal_b }
+    let inward_dir = cap_n.neg().normalize()
+    let rim_center = co.add(ax.scale(h_edge))
+    let eps = 0.2
+    let cutter_outer = new_cylinder(
+        "ch_outer",
+        r + d1 + 1.0,
+        d2 + eps,
+        rim_center.sub(inward_dir.scale(eps)),
+        inward_dir,
+        48,
+    )?
+    let r_top_ext = (r - d1) - eps * (d1 / d2)
+    let r_top_clamped = std.f64.max(r_top_ext, 1.0e-4)
+    let keep_cone = new_cone(
+        "ch_keep",
+        r_top_clamped,
+        r,
+        d2 + eps,
+        rim_center.sub(inward_dir.scale(eps)),
+        inward_dir,
+        48,
+    )?
+    let ring_cutter = boolean_op("ch_ring", cutter_outer, keep_cone, .Subtract)?
+    boolean_op(cur.name, cur, ring_cutter, .Subtract)?
+}
+
+// ---------------------------------------------------------------------------
+// Public Dress-Up Modeling Operations
+// ---------------------------------------------------------------------------
+
+/// Chamfers (bevels) selected edges of `s` with setbacks `d1` and `d2` along the two adjacent faces.
+pub fn chamfer_edges(
+    s: Solid,
+    edge_picks: Vec<bc_math.Vec3>,
+    d1: f64,
+    d2: f64,
+) -> Solid fails { KernelError } {
+    let dist1 = check_pos(d1, "d1")?
+    let dist2 = check_pos(d2, "d2")?
+    let picked = resolve_picked_edges(s, edge_picks.view_of())?
+
+    let cur = s.clone()
+    for i in 0..picked.len() {
+        let info = picked[i]
+        if info.is_curved {
+            cur = subtract_circular_bevel(cur, info, dist1, dist2)?
+            continue
+        }
+        let na = info.normal_a
+        let nb = info.normal_b
+        let c = bc_math.clamp_f64(na.dot(nb), -0.9999, 0.9999)
+        if std.f64.abs(1.0 - c * c) <= 1.0e-8 { continue }
+
+        // In-face unit vectors pointing away from edge into face A and face B
+        let u_a = na.scale(c).sub(nb).normalize()
+        let u_b = nb.scale(c).sub(na).normalize()
+        let q_a = info.midpoint.add(u_a.scale(dist1))
+        let q_b = info.midpoint.add(u_b.scale(dist2))
+
+        let edge_axis = na.cross(nb).normalize()
+        let raw_n = q_b.sub(q_a).cross(edge_axis)
+        let n_ch = match raw_n.try_normalize() {
+            .Some(u) => if u.dot(na.add(nb)) < 0.0 { u.neg() } else { u }
+            .None => na.add(nb).normalize()
+        }
+        let cut_pl = bc_math.Plane.from_origin_normal(q_a, n_ch)
+        match clip_solid_halfspace(cur.name, cur, cut_pl, "chamfer_$i") {
+            .Some(next) => cur = next
+            .None => fail KernelError { code: "chamfer_failed", message: "chamfer cut removed entire solid" }
+        }
+    }
+    cur
+}
+
+/// Fillets (rounds) selected edges of `s` with rolling-ball radius `radius` and `segments` arc facets.
+pub fn fillet_edges(
+    s: Solid,
+    edge_picks: Vec<bc_math.Vec3>,
+    radius: f64,
+    segments: u64,
+) -> Solid fails { KernelError } {
+    let r = check_pos(radius, "radius")?
+    let segs = resolve_segments(segments, 8, 2)?
+    let picked = resolve_picked_edges(s, edge_picks.view_of())?
+
+    let cur = s.clone()
+    for i in 0..picked.len() {
+        let info = picked[i]
+        if info.is_curved {
+            // Circular rim multi-step bevel approximating quarter-round fillet
+            for k in 0..segs {
+                let th0 = std.f64.HALF_PI * (k.to_f64() / segs.to_f64())
+                let th1 = std.f64.HALF_PI * ((k + 1).to_f64() / segs.to_f64())
+                let th_m = 0.5 * (th0 + th1)
+                let (sm, cm) = std.f64.sin_cos(th_m)
+                if sm <= 1.0e-5 || cm <= 1.0e-5 { continue }
+                let d_rad = r * (1.0 - cm + sm * (1.0 - sm) / cm)
+                let d_ax = r * (1.0 - sm + cm * (1.0 - cm) / sm)
+                if d_rad > bc_math.DIST_TOL && d_ax > bc_math.DIST_TOL {
+                    cur = subtract_circular_bevel(cur, info, d_rad, d_ax)?
+                }
+            }
+            continue
+        }
+
+        let na = info.normal_a
+        let nb = info.normal_b
+        let c = bc_math.clamp_f64(na.dot(nb), -0.9999, 0.9999)
+        if std.f64.abs(1.0 - c * c) <= 1.0e-8 { continue }
+
+        let alpha = std.f64.acos(c)
+        let d_tan = r * std.f64.tan(0.5 * alpha)
+        let u_a = na.scale(c).sub(nb).normalize()
+        let q_a = info.midpoint.add(u_a.scale(d_tan))
+        let arc_center = q_a.sub(na.scale(r))
+
+        let e1 = na
+        let e2 = nb.sub(na.scale(c)).normalize()
+        // Mid-chord/tangent effective radius matches exact `(4 - pi)/4 * r^2 * L` removed volume tightly
+        let half_step = 0.5 * (alpha / segs.to_f64())
+        let r_eff = r * 0.5 * (1.0 + std.f64.cos(half_step))
+
+        for k in 0..segs {
+            let theta = alpha * ((k.to_f64() + 0.5) / segs.to_f64())
+            let (st, ct) = std.f64.sin_cos(theta)
+            let nk = e1.scale(ct).add(e2.scale(st)).normalize()
+            let pk = arc_center.add(nk.scale(r_eff))
+            let cut_pl = bc_math.Plane.from_origin_normal(pk, nk)
+            match clip_solid_halfspace(cur.name, cur, cut_pl, "fillet_${i}_$k") {
+                .Some(next) => cur = next
+                .None => fail KernelError { code: "fillet_failed", message: "fillet radius too large for solid" }
+            }
+        }
+    }
+    cur
+}
+
+/// Hollows `s` into a thin-walled shell of exact wall thickness `thickness`, opening any faces
+/// selected by `open_face_picks` (inward when `!outward`, outward thickening when `outward`).
+pub fn shell_solid(
+    s: Solid,
+    open_face_picks: Vec<bc_math.Vec3>,
+    thickness: f64,
+    outward: bool,
+) -> Solid fails { KernelError } {
+    let th = check_pos(thickness, "thickness")?
+    if s.is_sheet || s.mesh.tri_count() < 4 {
+        fail KernelError { code: "invalid_shell", message: "shell_solid requires a closed solid" }
+    }
+
+    let open_set: Set<u32> = Set.new()
+    for i in 0..open_face_picks.len() {
+        if pick_nearest_face(s, open_face_picks[i]) is .Some(fid) {
+            let _ = open_set.insert(fid)
+        }
+    }
+
+    if !outward {
+        // Inner cavity: closed faces offset INWARD by `-th`, open faces pushed OUTWARD by `+th` to punch through
+        let shifts: Map<u32, f64> = Map.new()
+        for i in 0..s.faces.len() {
+            let fid = s.faces[i].id
+            let sh = if open_set.contains(fid) { th } else { -th }
+            let _ = shifts.insert(fid, sh)
+        }
+        let cavity = apply_face_shifts("${s.name}_cavity", s, shifts)?
+        return boolean_op(s.name, s, cavity, .Subtract)?
+    }
+
+    // Outward shell: closed faces offset OUTWARD by `+th`, open faces stay at `0`, subtract punched original
+    let outer_shifts: Map<u32, f64> = Map.new()
+    let punch_shifts: Map<u32, f64> = Map.new()
+    for i in 0..s.faces.len() {
+        let fid = s.faces[i].id
+        if open_set.contains(fid) {
+            let _ = outer_shifts.insert(fid, 0.0)
+            let _ = punch_shifts.insert(fid, th)
+        } else {
+            let _ = outer_shifts.insert(fid, th)
+            let _ = punch_shifts.insert(fid, 0.0)
+        }
+    }
+    let outer_body = apply_face_shifts("${s.name}_outer", s, outer_shifts)?
+    let punch = if open_set.is_empty() {
+        s.clone()
+    } else {
+        apply_face_shifts("${s.name}_punch", s, punch_shifts)?
+    }
+    boolean_op(s.name, outer_body, punch, .Subtract)?
+}
+
+/// Applies a mold/casting draft angle `angle_rad` to selected faces relative to `pull_dir` and `neutral_plane`.
+pub fn draft_faces(
+    s: Solid,
+    face_picks: Vec<bc_math.Vec3>,
+    pull_dir: bc_math.Vec3,
+    neutral_plane: bc_math.Plane,
+    angle_rad: f64,
+) -> Solid fails { KernelError } {
+    if !std.f64.is_finite(angle_rad) || std.f64.abs(angle_rad) >= std.f64.HALF_PI - 0.01 {
+        fail KernelError { code: "invalid_draft", message: "draft angle magnitude must be less than pi/2" }
+    }
+    let pull = check_axis(pull_dir)?
+    if face_picks.is_empty() {
+        fail KernelError { code: "no_faces", message: "draft_faces requires at least one face pick" }
+    }
+    if std.f64.abs(angle_rad) <= 1.0e-12 {
+        return s.clone()
+    }
+
+    let sel_faces: Set<u32> = Set.new()
+    for i in 0..face_picks.len() {
+        if pick_nearest_face(s, face_picks[i]) is .Some(fid) {
+            let _ = sel_faces.insert(fid)
+        }
+    }
+
+    let welded = s.mesh.weld_vertices(1.0e-6)
+    let nv = welded.positions.len()
+    let nt = welded.tri_count()
+    let tan_a = std.f64.tan(angle_rad)
+
+    let v_constraints = Vec.with_capacity<Vec<(bc_math.Vec3, f64)>>(nv)
+    for _ in 0..nv { v_constraints.push([]) }
+
+    for t in 0..nt {
+        let i0 = welded.indices[t * 3].to_u64()
+        let i1 = welded.indices[t * 3 + 1].to_u64()
+        let i2 = welded.indices[t * 3 + 2].to_u64()
+        if i0 >= nv || i1 >= nv || i2 >= nv { continue }
+        let a = welded.positions[i0]
+        let b = welded.positions[i1]
+        let c = welded.positions[i2]
+        let n = match b.sub(a).cross(c.sub(a)).try_normalize() {
+            .Some(u) => u
+            .None => continue
+        }
+        let fid = if t < welded.face_ids.len() { welded.face_ids[t] } else { 0u32 }
+        let is_drafted = sel_faces.contains(fid)
+        let idxs: [u64; 3] = [i0, i1, i2]
+        for k in 0..3u64 {
+            let vi = idxs[k]
+            if is_drafted {
+                let h = welded.positions[vi].sub(neutral_plane.origin).dot(pull)
+                let n_perp = n.reject_from(pull)
+                if n_perp.try_normalize() is .Some(np) {
+                    v_constraints[vi].push((np, h * tan_a))
+                } else {
+                    v_constraints[vi].push((n, 0.0))
+                }
+            } else {
+                v_constraints[vi].push((n, 0.0))
+            }
+        }
+    }
+
+    for i in 0..nv {
+        let delta = solve_vertex_plane_displacement(v_constraints[i].view_of())
+        welded.positions[i] = welded.positions[i].add(delta)
+    }
+    welded.compute_smooth_normals()
+
+    let mp = welded.mass_properties()
+    if mp.volume <= 1.0e-9 {
+        fail KernelError { code: "collapsed_draft", message: "draft collapsed solid volume" }
+    }
+
+    let new_faces = Vec.with_capacity<BRepFace>(s.faces.len())
+    for i in 0..s.faces.len() {
+        let f = s.faces[i]
+        new_faces.push(BRepFace {
+            id: f.id
+            name: f.name.clone()
+            kind: f.kind
+            surface: f.surface.clone()
+            outer: []
+            holes: []
+            normal: f.normal
+            area: f.area
+            center: f.center
+            cyl_origin: f.cyl_origin
+            cyl_axis: f.cyl_axis
+            cyl_radius: f.cyl_radius
+        })
+    }
+    let out = finalize_solid_with_mesh(s.name, move new_faces, move welded, s.is_sheet)
+    // Refresh planar surfaces to match drafted face normals & centers
+    for f in mut out.faces {
+        if f.kind == .Planar {
+            f.surface = .Planar(bc_math.Plane.from_origin_normal(f.center, f.normal))
+        }
+    }
+    out
+}
+
+/// Offsets selected faces of `s` along their outward normals by `distance`.
+pub fn offset_faces(
+    s: Solid,
+    face_picks: Vec<bc_math.Vec3>,
+    distance: f64,
+) -> Solid fails { KernelError } {
+    if !std.f64.is_finite(distance) {
+        fail KernelError { code: "invalid_offset", message: "offset distance must be finite" }
+    }
+    if face_picks.is_empty() {
+        fail KernelError { code: "no_faces", message: "offset_faces requires at least one face pick" }
+    }
+    if std.f64.abs(distance) <= 1.0e-12 {
+        return s.clone()
+    }
+    let shifts: Map<u32, f64> = Map.new()
+    for i in 0..face_picks.len() {
+        if pick_nearest_face(s, face_picks[i]) is .Some(fid) {
+            let _ = shifts.insert(fid, distance)
+        }
+    }
+    apply_face_shifts(s.name, s, shifts)?
+}
+
+/// Drills a simple, counterbored, or countersunk hole starting at `origin` along `axis` (into solid).
+pub fn drill_hole(
+    s: Solid,
+    origin: bc_math.Vec3,
+    axis: bc_math.Vec3,
+    dia: f64,
+    depth: f64,
+    through_all: bool,
+    cbore_dia: Option<f64>,
+    cbore_depth: Option<f64>,
+    csink_dia: Option<f64>,
+    csink_angle_deg: Option<f64>,
+) -> Solid fails { KernelError } {
+    let d = check_pos(dia, "dia")?
+    let dir = check_axis(axis)?
+    if !through_all && (!std.f64.is_finite(depth) || depth <= bc_math.DIST_TOL) {
+        fail KernelError { code: "invalid_depth", message: "blind hole depth must be positive" }
+    }
+
+    let box3 = s.aabb()
+    let diag = box3.size().len()
+    let overshoot = 0.25
+    let eff_depth = if through_all { diag + 2.0 } else { depth }
+    let start_pt = origin.sub(dir.scale(overshoot))
+
+    // Main cylindrical bore
+    let bore = new_cylinder("hole_bore", 0.5 * d, eff_depth + overshoot, start_pt, dir, 48)?
+    let cur = boolean_op(s.name, s, bore, .Subtract)?
+
+    // Optional counterbore pocket
+    if cbore_dia is .Some(cd) && cbore_depth is .Some(ch) {
+        if cd > d + bc_math.DIST_TOL && ch > bc_math.DIST_TOL {
+            let cb = new_cylinder("hole_cbore", 0.5 * cd, ch + overshoot, start_pt, dir, 48)?
+            cur = boolean_op(cur.name, cur, cb, .Subtract)?
+        }
+    }
+
+    // Optional countersink conical recess
+    if csink_dia is .Some(csd) {
+        if csd > d + bc_math.DIST_TOL {
+            let ang_deg = csink_angle_deg ?? 90.0
+            let half_rad = bc_math.deg_to_rad(bc_math.clamp_f64(ang_deg, 10.0, 170.0) * 0.5)
+            let tan_h = std.f64.tan(half_rad)
+            let h_cs = 0.5 * (csd - d) / tan_h
+            let r_top = 0.5 * csd + overshoot * tan_h
+            let r_bot = 0.5 * d
+            let cs = new_cone("hole_csink", r_top, r_bot, h_cs + overshoot, start_pt, dir, 48)?
+            cur = boolean_op(cur.name, cur, cs, .Subtract)?
+        }
+    }
+
+    cur
+}
+
+/// Drills a standard fastener clearance hole from `bc_standards` (ISO metric, UNC/UNF, etc.),
+/// with optional standard socket-cap counterbore or flat-head countersink.
+pub fn drill_standard_hole(
+    s: Solid,
+    origin: bc_math.Vec3,
+    axis: bc_math.Vec3,
+    designation: str,
+    fit: bc_standards.ClearanceFit,
+    depth: f64,
+    through_all: bool,
+    counterbored: bool,
+    countersunk: bool,
+) -> Solid fails { KernelError } {
+    let spec = match bc_standards.lookup_thread(designation) {
+        .Some(sp) => sp
+        .None => fail KernelError { code: "unknown_thread", message: "unknown thread designation: $designation" }
+    }
+    let dia = bc_standards.clearance_hole_mm(designation, fit) ?? spec.tap_drill_mm
+    let cb_dia: Option<f64> = if counterbored && spec.cbore_dia_mm > 0.0 { .Some(spec.cbore_dia_mm) } else { .None }
+    let cb_dep: Option<f64> = if counterbored && spec.cbore_depth_mm > 0.0 { .Some(spec.cbore_depth_mm) } else { .None }
+    let cs_dia: Option<f64> = if countersunk && spec.csink_dia_mm > 0.0 { .Some(spec.csink_dia_mm) } else { .None }
+    let cs_ang: Option<f64> = if countersunk && spec.csink_angle_deg > 0.0 { .Some(spec.csink_angle_deg) } else { .None }
+
+    drill_hole(s, origin, axis, dia, depth, through_all, cb_dia, cb_dep, cs_dia, cs_ang)?
+}
+
+// ---------------------------------------------------------------------------
+// Solid Patterns (Rectangular, Circular, Path)
+// ---------------------------------------------------------------------------
+
+/// Creates a 2D rectangular grid of translated copies of `s`.
+pub fn pattern_rectangular(
+    s: Solid,
+    dir1: bc_math.Vec3,
+    count1: u64,
+    spacing1: f64,
+    dir2: bc_math.Vec3,
+    count2: u64,
+    spacing2: f64,
+) -> Vec<Solid> {
+    let out: Vec<Solid> = []
+    if count1 == 0 || count2 == 0 { return out }
+    let d1 = dir1.try_normalize() ?? bc_math.Vec3.unit_x()
+    let d2 = dir2.try_normalize() ?? bc_math.Vec3.unit_y()
+
+    for i in 0..count1 {
+        for j in 0..count2 {
+            let offset = d1.scale(i.to_f64() * spacing1).add(d2.scale(j.to_f64() * spacing2))
+            let inst = if i == 0 && j == 0 {
+                s.clone()
+            } else {
+                s.transform(bc_math.Mat4.translation(offset))
+            }
+            inst.name = "${s.name}_${i}_$j"
+            inst.id = compute_solid_id(inst.name, inst.faces.len(), inst.mesh.tri_count())
+            out.push(move inst)
+        }
+    }
+    out
+}
+
+/// Creates a circular array of `count` rotated copies of `s` around `(axis_origin, axis_dir)`.
+pub fn pattern_circular(
+    s: Solid,
+    axis_origin: bc_math.Vec3,
+    axis_dir: bc_math.Vec3,
+    count: u64,
+    total_angle_rad: f64,
+) -> Vec<Solid> {
+    let out: Vec<Solid> = []
+    if count == 0 { return out }
+    let ax = axis_dir.try_normalize() ?? bc_math.Vec3.unit_z()
+    let full = std.f64.abs(std.f64.abs(total_angle_rad) - std.f64.TAU) <= 1.0e-5
+    let denom = if full || count == 1 { count.to_f64() } else { (count - 1).to_f64() }
+
+    let t_to = bc_math.Mat4.translation(axis_origin)
+    let t_from = bc_math.Mat4.translation(axis_origin.neg())
+    for i in 0..count {
+        let ang = total_angle_rad * (i.to_f64() / denom)
+        let inst = if i == 0 {
+            s.clone()
+        } else {
+            let rot = bc_math.Mat4.rotation_axis_angle(ax, ang)
+            s.transform(t_to.mul(rot).mul(t_from))
+        }
+        inst.name = "${s.name}_$i"
+        inst.id = compute_solid_id(inst.name, inst.faces.len(), inst.mesh.tri_count())
+        out.push(move inst)
+    }
+    out
+}
+
+/// Creates `count` copies of `s` distributed along `path`, optionally aligned to Bishop frames.
+pub fn pattern_path(
+    s: Solid,
+    path: bc_geom.Curve3D,
+    count: u64,
+    align_to_path: bool,
+) -> Vec<Solid> {
+    let out: Vec<Solid> = []
+    if count == 0 { return out }
+    let frames = bc_geom.compute_frames(path, count)
+    let f0 = frames[0]
+    let m0 = bc_math.Mat3.from_cols(f0.x_axis, f0.y_axis, f0.normal)
+    let m0_t = m0.transpose()
+
+    for i in 0..frames.len() {
+        let fi = frames[i]
+        let inst = if i == 0 {
+            s.clone()
+        } else if !align_to_path {
+            s.transform(bc_math.Mat4.translation(fi.origin.sub(f0.origin)))
+        } else {
+            let mi = bc_math.Mat3.from_cols(fi.x_axis, fi.y_axis, fi.normal)
+            let r = mi.mul(m0_t)
+            let t = fi.origin.sub(r.mul_vec(f0.origin))
+            s.transform(bc_math.Mat4.from_mat3_translation(r, t))
+        }
+        inst.name = "${s.name}_$i"
+        inst.id = compute_solid_id(inst.name, inst.faces.len(), inst.mesh.tri_count())
+        out.push(move inst)
+    }
+    out
+}

@@ -15,5 +15,6 @@ Workspace {
         "pkg/bc_drawing"
         "pkg/bc_sketch"
         "pkg/bc_io_mesh"
+        "pkg/bc_brep"
     ]
 }

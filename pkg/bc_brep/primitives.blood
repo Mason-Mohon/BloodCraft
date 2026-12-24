@@ -1,0 +1,617 @@
+/// Exact B-Rep 3D solid primitive constructors (Z-up matching SolidCraft):
+/// box, cylinder, cone, sphere, torus, wedge, prism, pipe, and helical coil.
+namespace bc_brep
+
+/// Validates that a floating-point dimension is finite and strictly positive.
+priv fn check_pos(val: f64, label: str) -> f64 fails { KernelError } {
+    if !std.f64.is_finite(val) || val <= bc_math.DIST_TOL {
+        fail KernelError { code: "invalid_dimension", message: "$label must be finite and positive" }
+    }
+    val
+}
+
+/// Validates and normalizes an axis vector.
+priv fn check_axis(axis: bc_math.Vec3) -> bc_math.Vec3 fails { KernelError } {
+    if !axis.is_finite() {
+        fail KernelError { code: "invalid_axis", message: "axis must be finite" }
+    }
+    match axis.try_normalize() {
+        .Some(u) => u
+        .None => fail KernelError { code: "invalid_axis", message: "axis must be non-zero" }
+    }
+}
+
+/// Resolves segment count with a sensible default when `0` is passed.
+priv fn resolve_segments(segments: u64, default_val: u64, min_val: u64) -> u64 fails { KernelError } {
+    let s = if segments == 0 { default_val } else { segments }
+    if s < min_val {
+        fail KernelError { code: "invalid_segments", message: "segments must be at least $min_val" }
+    }
+    s
+}
+
+/// Builds an exact B-Rep axis-aligned box (`length`=X, `width`=Y, `height`=Z, Z-up).
+pub fn new_box(
+    name: str,
+    length: f64,
+    width: f64,
+    height: f64,
+    origin: bc_math.Vec3,
+    centered: bool,
+) -> Solid fails { KernelError } {
+    let lx = check_pos(length, "length")?
+    let ly = check_pos(width, "width")?
+    let lz = check_pos(height, "height")?
+    if !origin.is_finite() {
+        fail KernelError { code: "invalid_origin", message: "origin must be finite" }
+    }
+
+    let min_p = if centered {
+        bc_math.Vec3.new(origin.x - 0.5 * lx, origin.y - 0.5 * ly, origin.z - 0.5 * lz)
+    } else {
+        origin
+    }
+    let max_p = bc_math.Vec3.new(min_p.x + lx, min_p.y + ly, min_p.z + lz)
+
+    let p000 = bc_math.Vec3.new(min_p.x, min_p.y, min_p.z)
+    let p100 = bc_math.Vec3.new(max_p.x, min_p.y, min_p.z)
+    let p110 = bc_math.Vec3.new(max_p.x, max_p.y, min_p.z)
+    let p010 = bc_math.Vec3.new(min_p.x, max_p.y, min_p.z)
+    let p001 = bc_math.Vec3.new(min_p.x, min_p.y, max_p.z)
+    let p101 = bc_math.Vec3.new(max_p.x, min_p.y, max_p.z)
+    let p111 = bc_math.Vec3.new(max_p.x, max_p.y, max_p.z)
+    let p011 = bc_math.Vec3.new(min_p.x, max_p.y, max_p.z)
+
+    let faces: Vec<BRepFace> = [
+        make_planar_face(0u32, "bottom", [p000, p010, p110, p100], [], .Some(bc_math.Vec3.new(0.0, 0.0, -1.0))),
+        make_planar_face(1u32, "top",    [p001, p101, p111, p011], [], .Some(bc_math.Vec3.new(0.0, 0.0, 1.0))),
+        make_planar_face(2u32, "front",  [p000, p100, p101, p001], [], .Some(bc_math.Vec3.new(0.0, -1.0, 0.0))),
+        make_planar_face(3u32, "back",   [p010, p011, p111, p110], [], .Some(bc_math.Vec3.new(0.0, 1.0, 0.0))),
+        make_planar_face(4u32, "left",   [p000, p001, p011, p010], [], .Some(bc_math.Vec3.new(-1.0, 0.0, 0.0))),
+        make_planar_face(5u32, "right",  [p100, p110, p111, p101], [], .Some(bc_math.Vec3.new(1.0, 0.0, 0.0))),
+    ]
+
+    let mesh = bc_geom.TriMesh.box_mesh(min_p, max_p)
+    finalize_solid_with_mesh(name, move faces, move mesh, false)
+}
+
+/// Builds an exact B-Rep circular cylinder oriented along `axis` starting at `base_center`.
+pub fn new_cylinder(
+    name: str,
+    radius: f64,
+    height: f64,
+    base_center: bc_math.Vec3,
+    axis: bc_math.Vec3,
+    segments: u64,
+) -> Solid fails { KernelError } {
+    let r = check_pos(radius, "radius")?
+    let h = check_pos(height, "height")?
+    let ax = check_axis(axis)?
+    let segs = resolve_segments(segments, 48, 3)?
+
+    let pl = bc_math.Plane.from_origin_normal(base_center, ax)
+    let top_pl = pl.offset(h)
+    let cyl_surf = bc_geom.CylinderSurf.new(pl, r, h)
+
+    let bot_ring = Vec.with_capacity<bc_math.Vec3>(segs)
+    let top_ring = Vec.with_capacity<bc_math.Vec3>(segs)
+    for i in 0..segs {
+        let u = std.f64.TAU * (i.to_f64() / segs.to_f64())
+        bot_ring.push(cyl_surf.eval(u, 0.0))
+        top_ring.push(cyl_surf.eval(u, h))
+    }
+
+    // Bottom outer loop reversed to match outward normal `-ax`
+    let bot_loop = bot_ring.clone()
+    reverse_vec3_loop(mut bot_loop)
+
+    let mesh = bc_geom.TriMesh.new()
+    // Bottom cap fan (outward normal `-ax`)
+    for i in 1..(segs - 1) {
+        mesh.push_tri(bot_ring[0], bot_ring[i + 1], bot_ring[i], 0u32)
+    }
+    // Top cap fan (outward normal `+ax`)
+    for i in 1..(segs - 1) {
+        mesh.push_tri(top_ring[0], top_ring[i], top_ring[i + 1], 1u32)
+    }
+    // Cylindrical side wall quads
+    for i in 0..segs {
+        let j = (i + 1) % segs
+        mesh.push_quad(bot_ring[i], bot_ring[j], top_ring[j], top_ring[i], 2u32)
+    }
+
+    let faces: Vec<BRepFace> = [
+        make_planar_face(0u32, "bottom", bot_loop, [], .Some(ax.neg())),
+        make_planar_face(1u32, "top", top_ring, [], .Some(ax)),
+        BRepFace {
+            id: 2u32
+            name: "lateral"
+            kind: .Cylindrical
+            surface: .Cylinder(cyl_surf)
+            outer: bot_ring
+            holes: []
+            normal: pl.x_axis
+            area: std.f64.TAU * r * h
+            center: base_center.add(ax.scale(0.5 * h))
+            cyl_origin: .Some(base_center)
+            cyl_axis: .Some(ax)
+            cyl_radius: .Some(r)
+        },
+    ]
+
+    let _ = top_pl
+    finalize_solid_with_mesh(name, move faces, move mesh, false)
+}
+
+/// Builds an exact B-Rep circular cone or frustum along `axis` starting at `base_center`.
+pub fn new_cone(
+    name: str,
+    r_bottom: f64,
+    r_top: f64,
+    height: f64,
+    base_center: bc_math.Vec3,
+    axis: bc_math.Vec3,
+    segments: u64,
+) -> Solid fails { KernelError } {
+    if !std.f64.is_finite(r_bottom) || !std.f64.is_finite(r_top) || r_bottom < 0.0 || r_top < 0.0 {
+        fail KernelError { code: "invalid_radius", message: "cone radii must be finite and non-negative" }
+    }
+    if r_bottom <= bc_math.DIST_TOL && r_top <= bc_math.DIST_TOL {
+        fail KernelError { code: "invalid_radius", message: "at least one cone radius must be positive" }
+    }
+    let h = check_pos(height, "height")?
+    let ax = check_axis(axis)?
+    let segs = resolve_segments(segments, 48, 3)?
+
+    let pl = bc_math.Plane.from_origin_normal(base_center, ax)
+    let cone_surf = bc_geom.ConeSurf.new(pl, r_bottom, r_top, h)
+    let has_bot = r_bottom > bc_math.DIST_TOL
+    let has_top = r_top > bc_math.DIST_TOL
+
+    let bot_ring = Vec.with_capacity<bc_math.Vec3>(segs)
+    let top_ring = Vec.with_capacity<bc_math.Vec3>(segs)
+    for i in 0..segs {
+        let u = std.f64.TAU * (i.to_f64() / segs.to_f64())
+        bot_ring.push(cone_surf.eval(u, 0.0))
+        top_ring.push(cone_surf.eval(u, h))
+    }
+
+    let faces: Vec<BRepFace> = []
+    let mesh = bc_geom.TriMesh.new()
+    let next_fid: u32 = 0
+
+    if has_bot {
+        let fid = next_fid
+        next_fid += 1
+        for i in 1..(segs - 1) {
+            mesh.push_tri(bot_ring[0], bot_ring[i + 1], bot_ring[i], fid)
+        }
+        let bot_loop = bot_ring.clone()
+        reverse_vec3_loop(mut bot_loop)
+        faces.push(make_planar_face(fid, "bottom", bot_loop, [], .Some(ax.neg())))
+    }
+
+    if has_top {
+        let fid = next_fid
+        next_fid += 1
+        for i in 1..(segs - 1) {
+            mesh.push_tri(top_ring[0], top_ring[i], top_ring[i + 1], fid)
+        }
+        faces.push(make_planar_face(fid, "top", top_ring, [], .Some(ax)))
+    }
+
+    let side_fid = next_fid
+    let apex_top = base_center.add(ax.scale(h))
+    let apex_bot = base_center
+    for i in 0..segs {
+        let j = (i + 1) % segs
+        if has_bot && has_top {
+            mesh.push_quad(bot_ring[i], bot_ring[j], top_ring[j], top_ring[i], side_fid)
+        } else if has_bot {
+            mesh.push_tri(bot_ring[i], bot_ring[j], apex_top, side_fid)
+        } else {
+            mesh.push_tri(apex_bot, top_ring[j], top_ring[i], side_fid)
+        }
+    }
+
+    let slant = std.f64.hypot(r_bottom - r_top, h)
+    let lat_area = std.f64.PI * (r_bottom + r_top) * slant
+    let ref_r = std.f64.max(r_bottom, r_top)
+    let cone_n = cone_surf.normal(0.0, 0.5 * h)
+    faces.push(BRepFace {
+        id: side_fid
+        name: "lateral"
+        kind: .Conical
+        surface: .Cone(cone_surf)
+        outer: if has_bot { bot_ring } else { top_ring }
+        holes: []
+        normal: cone_n
+        area: lat_area
+        center: base_center.add(ax.scale(0.5 * h))
+        cyl_origin: .Some(base_center)
+        cyl_axis: .Some(ax)
+        cyl_radius: .Some(ref_r)
+    })
+
+    finalize_solid_with_mesh(name, move faces, move mesh, false)
+}
+
+/// Builds an exact B-Rep UV sphere centered at `center`.
+pub fn new_sphere(
+    name: str,
+    radius: f64,
+    center: bc_math.Vec3,
+    u_segs: u64,
+    v_segs: u64,
+) -> Solid fails { KernelError } {
+    let r = check_pos(radius, "radius")?
+    if !center.is_finite() {
+        fail KernelError { code: "invalid_origin", message: "sphere center must be finite" }
+    }
+    let slices = resolve_segments(u_segs, 48, 3)?
+    let stacks = resolve_segments(v_segs, 24, 3)?
+
+    let mesh = bc_geom.TriMesh.uv_sphere(center, r, stacks, slices)
+    let surf = bc_geom.SphereSurf.new(center, r)
+    let faces: Vec<BRepFace> = [
+        BRepFace {
+            id: 0u32
+            name: "sphere"
+            kind: .Spherical
+            surface: .Sphere(surf)
+            outer: []
+            holes: []
+            normal: bc_math.Vec3.unit_z()
+            area: 4.0 * std.f64.PI * r * r
+            center
+            cyl_origin: .Some(center)
+            cyl_axis: .None
+            cyl_radius: .Some(r)
+        },
+    ]
+
+    finalize_solid_with_mesh(name, move faces, move mesh, false)
+}
+
+/// Builds an exact B-Rep ring torus oriented on `plane`.
+pub fn new_torus(
+    name: str,
+    major_r: f64,
+    minor_r: f64,
+    plane: bc_math.Plane,
+    u_segs: u64,
+    v_segs: u64,
+) -> Solid fails { KernelError } {
+    let r_maj = check_pos(major_r, "major_r")?
+    let r_min = check_pos(minor_r, "minor_r")?
+    if r_maj <= r_min + bc_math.DIST_TOL {
+        fail KernelError { code: "invalid_torus", message: "major_r must be strictly greater than minor_r" }
+    }
+    let nu = resolve_segments(u_segs, 48, 3)?
+    let nv = resolve_segments(v_segs, 24, 3)?
+
+    let tor = bc_geom.TorusSurf.new(plane, r_maj, r_min)
+    let mesh = bc_geom.TriMesh.new()
+    for i in 0..nu {
+        let u = std.f64.TAU * (i.to_f64() / nu.to_f64())
+        for j in 0..nv {
+            let v = std.f64.TAU * (j.to_f64() / nv.to_f64())
+            mesh.positions.push(tor.eval(u, v))
+            mesh.normals.push(tor.normal(u, v))
+            mesh.uvs.push(bc_math.Vec2.new(i.to_f64() / nu.to_f64(), j.to_f64() / nv.to_f64()))
+        }
+    }
+    for i in 0..nu {
+        let ni = (i + 1) % nu
+        for j in 0..nv {
+            let nj = (j + 1) % nv
+            let a = (i * nv + j).to_u32()
+            let b = (ni * nv + j).to_u32()
+            let c = (ni * nv + nj).to_u32()
+            let d = (i * nv + nj).to_u32()
+            mesh.indices.push(a)
+            mesh.indices.push(b)
+            mesh.indices.push(c)
+            mesh.face_ids.push(0u32)
+            mesh.indices.push(a)
+            mesh.indices.push(c)
+            mesh.indices.push(d)
+            mesh.face_ids.push(0u32)
+        }
+    }
+
+    let faces: Vec<BRepFace> = [
+        BRepFace {
+            id: 0u32
+            name: "torus"
+            kind: .Toroidal
+            surface: .Torus(tor)
+            outer: []
+            holes: []
+            normal: plane.normal
+            area: 4.0 * std.f64.PI * std.f64.PI * r_maj * r_min
+            center: plane.origin
+            cyl_origin: .Some(plane.origin)
+            cyl_axis: .Some(plane.normal)
+            cyl_radius: .Some(r_min)
+        },
+    ]
+
+    finalize_solid_with_mesh(name, move faces, move mesh, false)
+}
+
+/// Builds an exact B-Rep right-triangular wedge (ramp sloping from `(0, y, dz)` to `(dx, y, 0)`).
+pub fn new_wedge(
+    name: str,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    origin: bc_math.Vec3,
+) -> Solid fails { KernelError } {
+    let lx = check_pos(dx, "dx")?
+    let ly = check_pos(dy, "dy")?
+    let lz = check_pos(dz, "dz")?
+    if !origin.is_finite() {
+        fail KernelError { code: "invalid_origin", message: "origin must be finite" }
+    }
+
+    let p000 = origin
+    let p100 = origin.add(bc_math.Vec3.new(lx, 0.0, 0.0))
+    let p110 = origin.add(bc_math.Vec3.new(lx, ly, 0.0))
+    let p010 = origin.add(bc_math.Vec3.new(0.0, ly, 0.0))
+    let p001 = origin.add(bc_math.Vec3.new(0.0, 0.0, lz))
+    let p011 = origin.add(bc_math.Vec3.new(0.0, ly, lz))
+
+    let slope_n = bc_math.Vec3.new(lz, 0.0, lx).normalize()
+    let faces: Vec<BRepFace> = [
+        make_planar_face(0u32, "bottom", [p000, p010, p110, p100], [], .Some(bc_math.Vec3.new(0.0, 0.0, -1.0))),
+        make_planar_face(1u32, "back",   [p000, p001, p011, p010], [], .Some(bc_math.Vec3.new(-1.0, 0.0, 0.0))),
+        make_planar_face(2u32, "slope",  [p100, p110, p011, p001], [], .Some(slope_n)),
+        make_planar_face(3u32, "front",  [p000, p100, p001],       [], .Some(bc_math.Vec3.new(0.0, -1.0, 0.0))),
+        make_planar_face(4u32, "rear",   [p010, p011, p110],       [], .Some(bc_math.Vec3.new(0.0, 1.0, 0.0))),
+    ]
+
+    let mesh = bc_geom.TriMesh.new()
+    mesh.push_quad(p000, p010, p110, p100, 0u32)
+    mesh.push_quad(p000, p001, p011, p010, 1u32)
+    mesh.push_quad(p100, p110, p011, p001, 2u32)
+    mesh.push_tri(p000, p100, p001, 3u32)
+    mesh.push_tri(p010, p011, p110, 4u32)
+
+    finalize_solid_with_mesh(name, move faces, move mesh, false)
+}
+
+/// Builds an exact B-Rep regular N-sided prism in the XY plane extruded along `+Z`.
+pub fn new_prism(
+    name: str,
+    sides: u64,
+    radius: f64,
+    height: f64,
+    base_center: bc_math.Vec3,
+) -> Solid fails { KernelError } {
+    if sides < 3 {
+        fail KernelError { code: "invalid_sides", message: "prism requires at least 3 sides" }
+    }
+    let r = check_pos(radius, "radius")?
+    let h = check_pos(height, "height")?
+    if !base_center.is_finite() {
+        fail KernelError { code: "invalid_origin", message: "base_center must be finite" }
+    }
+
+    let bot_ring = Vec.with_capacity<bc_math.Vec3>(sides)
+    let top_ring = Vec.with_capacity<bc_math.Vec3>(sides)
+    for i in 0..sides {
+        let theta = std.f64.TAU * (i.to_f64() / sides.to_f64())
+        let (st, ct) = std.f64.sin_cos(theta)
+        bot_ring.push(bc_math.Vec3.new(base_center.x + r * ct, base_center.y + r * st, base_center.z))
+        top_ring.push(bc_math.Vec3.new(base_center.x + r * ct, base_center.y + r * st, base_center.z + h))
+    }
+
+    let mesh = bc_geom.TriMesh.new()
+    for i in 1..(sides - 1) {
+        mesh.push_tri(bot_ring[0], bot_ring[i + 1], bot_ring[i], 0u32)
+        mesh.push_tri(top_ring[0], top_ring[i], top_ring[i + 1], 1u32)
+    }
+
+    let bot_loop = bot_ring.clone()
+    reverse_vec3_loop(mut bot_loop)
+    let faces = Vec.with_capacity<BRepFace>(sides + 2)
+    faces.push(make_planar_face(0u32, "bottom", bot_loop, [], .Some(bc_math.Vec3.new(0.0, 0.0, -1.0))))
+    faces.push(make_planar_face(1u32, "top", top_ring, [], .Some(bc_math.Vec3.new(0.0, 0.0, 1.0))))
+
+    for i in 0..sides {
+        let j = (i + 1) % sides
+        let fid = (2 + i).to_u32()
+        let b0 = bot_ring[i]
+        let b1 = bot_ring[j]
+        let t1 = top_ring[j]
+        let t0 = top_ring[i]
+        mesh.push_quad(b0, b1, t1, t0, fid)
+        let n = b1.sub(b0).cross(t0.sub(b0)).normalize()
+        faces.push(make_planar_face(fid, "side_$i", [b0, b1, t1, t0], [], .Some(n)))
+    }
+
+    finalize_solid_with_mesh(name, move faces, move mesh, false)
+}
+
+/// Builds an exact B-Rep hollow cylindrical pipe along `axis` starting at `base_center`.
+pub fn new_pipe(
+    name: str,
+    outer_r: f64,
+    inner_r: f64,
+    height: f64,
+    base_center: bc_math.Vec3,
+    axis: bc_math.Vec3,
+    segments: u64,
+) -> Solid fails { KernelError } {
+    let ro = check_pos(outer_r, "outer_r")?
+    let ri = check_pos(inner_r, "inner_r")?
+    if ro <= ri + bc_math.DIST_TOL {
+        fail KernelError { code: "invalid_pipe", message: "outer_r must be strictly greater than inner_r" }
+    }
+    let h = check_pos(height, "height")?
+    let ax = check_axis(axis)?
+    let segs = resolve_segments(segments, 48, 3)?
+
+    let pl = bc_math.Plane.from_origin_normal(base_center, ax)
+    let outer_cyl = bc_geom.CylinderSurf.new(pl, ro, h)
+    let inner_cyl = bc_geom.CylinderSurf.new(pl, -ri, h)
+
+    let bo = Vec.with_capacity<bc_math.Vec3>(segs)
+    let bi = Vec.with_capacity<bc_math.Vec3>(segs)
+    let to = Vec.with_capacity<bc_math.Vec3>(segs)
+    let ti = Vec.with_capacity<bc_math.Vec3>(segs)
+    for k in 0..segs {
+        let u = std.f64.TAU * (k.to_f64() / segs.to_f64())
+        let (su, cu) = std.f64.sin_cos(u)
+        let rad = pl.x_axis.scale(cu).add(pl.y_axis.scale(su))
+        let top_off = ax.scale(h)
+        bo.push(base_center.add(rad.scale(ro)))
+        bi.push(base_center.add(rad.scale(ri)))
+        to.push(base_center.add(rad.scale(ro)).add(top_off))
+        ti.push(base_center.add(rad.scale(ri)).add(top_off))
+    }
+
+    let mesh = bc_geom.TriMesh.new()
+    for k in 0..segs {
+        let kn = (k + 1) % segs
+        // Bottom annulus (normal -ax)
+        mesh.push_quad(bo[k], bi[k], bi[kn], bo[kn], 0u32)
+        // Top annulus (normal +ax)
+        mesh.push_quad(to[k], to[kn], ti[kn], ti[k], 1u32)
+        // Outer cylindrical wall (normal radially out)
+        mesh.push_quad(bo[k], bo[kn], to[kn], to[k], 2u32)
+        // Inner cylindrical bore (normal radially in)
+        mesh.push_quad(bi[k], ti[k], ti[kn], bi[kn], 3u32)
+    }
+
+    let bot_outer = bo.clone()
+    reverse_vec3_loop(mut bot_outer)
+    let top_hole = ti.clone()
+    reverse_vec3_loop(mut top_hole)
+
+    let faces: Vec<BRepFace> = [
+        make_planar_face(0u32, "bottom", bot_outer, [bi.clone()], .Some(ax.neg())),
+        make_planar_face(1u32, "top", to, [top_hole], .Some(ax)),
+        BRepFace {
+            id: 2u32
+            name: "outer_wall"
+            kind: .Cylindrical
+            surface: .Cylinder(outer_cyl)
+            outer: bo
+            holes: []
+            normal: pl.x_axis
+            area: std.f64.TAU * ro * h
+            center: base_center.add(ax.scale(0.5 * h))
+            cyl_origin: .Some(base_center)
+            cyl_axis: .Some(ax)
+            cyl_radius: .Some(ro)
+        },
+        BRepFace {
+            id: 3u32
+            name: "inner_wall"
+            kind: .Cylindrical
+            surface: .Cylinder(inner_cyl)
+            outer: bi
+            holes: []
+            normal: pl.x_axis.neg()
+            area: std.f64.TAU * ri * h
+            center: base_center.add(ax.scale(0.5 * h))
+            cyl_origin: .Some(base_center)
+            cyl_axis: .Some(ax)
+            cyl_radius: .Some(ri)
+        },
+    ]
+
+    finalize_solid_with_mesh(name, move faces, move mesh, false)
+}
+
+/// Builds a closed helical coil solid sweeping a circular section of `section_r` along a helix.
+pub fn new_coil(
+    name: str,
+    major_r: f64,
+    section_r: f64,
+    pitch: f64,
+    turns: f64,
+    base_center: bc_math.Vec3,
+    segs_per_turn: u64,
+) -> Solid fails { KernelError } {
+    let r_maj = check_pos(major_r, "major_r")?
+    let r_sec = check_pos(section_r, "section_r")?
+    let n_turns = check_pos(turns, "turns")?
+    if !std.f64.is_finite(pitch) || std.f64.abs(pitch) <= bc_math.DIST_TOL {
+        fail KernelError { code: "invalid_pitch", message: "coil pitch must be finite and non-zero" }
+    }
+    if r_maj <= r_sec + bc_math.DIST_TOL {
+        fail KernelError { code: "invalid_coil", message: "major_r must exceed section_r" }
+    }
+    let spt = resolve_segments(segs_per_turn, 24, 6)?
+    let total_steps_f = std.f64.ceil(n_turns * spt.to_f64())
+    let total_steps = bc_math.clamp_f64(total_steps_f, 6.0, 2048.0).to_u64()
+    let prof_segs: u64 = 16
+
+    let base_pl = bc_math.Plane {
+        origin: base_center
+        normal: bc_math.Vec3.unit_z()
+        x_axis: bc_math.Vec3.unit_x()
+        y_axis: bc_math.Vec3.unit_y()
+    }
+    let helix = bc_geom.Curve3D.Helix(bc_geom.Helix3.new(base_pl, r_maj, pitch, n_turns, 0.0))
+    let frames = bc_geom.compute_frames(helix, total_steps + 1)
+
+    let rings = Vec.with_capacity<Vec<bc_math.Vec3>>(frames.len())
+    for k in 0..frames.len() {
+        let fr = frames[k]
+        let ring = Vec.with_capacity<bc_math.Vec3>(prof_segs)
+        for j in 0..prof_segs {
+            let a = std.f64.TAU * (j.to_f64() / prof_segs.to_f64())
+            let (sa, ca) = std.f64.sin_cos(a)
+            ring.push(fr.unproject_2d(bc_math.Vec2.new(r_sec * ca, r_sec * sa)))
+        }
+        rings.push(move ring)
+    }
+
+    let mesh = bc_geom.TriMesh.new()
+    // Start cap (normal -frames[0].normal)
+    for j in 1..(prof_segs - 1) {
+        mesh.push_tri(rings[0][0], rings[0][j + 1], rings[0][j], 0u32)
+    }
+    // End cap (normal +frames[last].normal)
+    let last = rings.len() - 1
+    for j in 1..(prof_segs - 1) {
+        mesh.push_tri(rings[last][0], rings[last][j], rings[last][j + 1], 1u32)
+    }
+    // Swept tube wall
+    for k in 0..last {
+        for j in 0..prof_segs {
+            let jn = (j + 1) % prof_segs
+            mesh.push_quad(rings[k][j], rings[k][jn], rings[k + 1][jn], rings[k + 1][j], 2u32)
+        }
+    }
+
+    let start_loop = rings[0].clone()
+    reverse_vec3_loop(mut start_loop)
+    let end_loop = rings[last].clone()
+    let mid_pt = frames[frames.len() / 2].origin
+
+    let faces: Vec<BRepFace> = [
+        make_planar_face(0u32, "start_cap", start_loop, [], .Some(frames[0].normal.neg())),
+        make_planar_face(1u32, "end_cap", end_loop, [], .Some(frames[last].normal)),
+        BRepFace {
+            id: 2u32
+            name: "coil_wall"
+            kind: .Freeform
+            surface: .Planar(frames[0])
+            outer: []
+            holes: []
+            normal: frames[frames.len() / 2].x_axis
+            area: 0.0
+            center: mid_pt
+            cyl_origin: .Some(base_center)
+            cyl_axis: .Some(bc_math.Vec3.unit_z())
+            cyl_radius: .Some(r_sec)
+        },
+    ]
+
+    finalize_solid_with_mesh(name, move faces, move mesh, false)
+}

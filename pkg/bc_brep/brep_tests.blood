@@ -1,0 +1,467 @@
+/// Comprehensive verification test suite for `bc_brep`:
+/// exact primitives, topology/transforms/picking, profile & surface features,
+/// exact watertight 3D CSG booleans, dress-up ops (chamfer/fillet/shell/draft/offset/holes/patterns),
+/// Catmull-Clark SubD freeforms, DFM wall-thickness/draft/section cuts, and HLR visibility.
+namespace bc_brep
+
+test "primitives exact volumes areas watertightness and topology summary" {
+    // Box: 10 x 20 x 30 -> V = 6000, A = 2200, 6 planar faces, 12 edges
+    let bx = new_box("block", 10.0, 20.0, 30.0, bc_math.Vec3.zero(), false)?
+    assert bx.is_valid
+    assert !bx.is_sheet
+    let mp_bx = bx.mass_properties()
+    assert mp_bx.is_watertight
+    assert bc_math.approx_f64(mp_bx.volume, 6000.0, 1.0e-6)
+    assert bc_math.approx_f64(mp_bx.surface_area, 2200.0, 1.0e-6)
+    assert mp_bx.centroid.approx_eq(bc_math.Vec3.new(5.0, 10.0, 15.0), 1.0e-6)
+    let sum_bx = body_topology_summary(bx)
+    assert sum_bx.face_count == 6
+    assert sum_bx.planar_faces == 6
+    assert sum_bx.edge_count == 12
+    assert sum_bx.is_watertight
+
+    // Centered box
+    let cbx = new_box("cblock", 4.0, 6.0, 8.0, bc_math.Vec3.new(1.0, 2.0, 3.0), true)?
+    assert bc_math.approx_f64(cbx.mass_properties().volume, 192.0, 1.0e-6)
+    assert cbx.mass_properties().centroid.approx_eq(bc_math.Vec3.new(1.0, 2.0, 3.0), 1.0e-6)
+
+    // Cylinder: r = 5, h = 12 -> V = pi * 25 * 12 = 300*pi
+    let cyl = new_cylinder("shaft", 5.0, 12.0, bc_math.Vec3.zero(), bc_math.Vec3.unit_z(), 64)?
+    assert cyl.is_valid
+    let mp_cyl = cyl.mass_properties()
+    assert mp_cyl.is_watertight
+    let exp_cyl_v = std.f64.PI * 25.0 * 12.0
+    let exp_cyl_a = 2.0 * std.f64.PI * 25.0 + 2.0 * std.f64.PI * 5.0 * 12.0
+    assert std.f64.abs(mp_cyl.volume - exp_cyl_v) / exp_cyl_v < 0.005
+    assert std.f64.abs(mp_cyl.surface_area - exp_cyl_a) / exp_cyl_a < 0.005
+    let sum_cyl = body_topology_summary(cyl)
+    assert sum_cyl.face_count == 3
+    assert sum_cyl.planar_faces == 2
+    assert sum_cyl.cylindrical_faces == 1
+    assert sum_cyl.edge_count == 2
+    assert sum_cyl.faces[2].cyl_radius is .Some(cr) && bc_math.approx_f64(cr, 5.0, 1.0e-9)
+
+    // Pointed cone: r_bot = 4, r_top = 0, h = 9 -> V = pi * 16 * 9 / 3 = 48*pi
+    let cone = new_cone("cone", 4.0, 0.0, 9.0, bc_math.Vec3.zero(), bc_math.Vec3.unit_z(), 64)?
+    assert cone.is_valid
+    let mp_cone = cone.mass_properties()
+    assert mp_cone.is_watertight
+    let exp_cone_v = std.f64.PI * 16.0 * 9.0 / 3.0
+    assert std.f64.abs(mp_cone.volume - exp_cone_v) / exp_cone_v < 0.005
+    assert body_topology_summary(cone).conical_faces == 1
+
+    // Frustum cone: r_bot = 5, r_top = 2, h = 6
+    let frust = new_cone("frust", 5.0, 2.0, 6.0, bc_math.Vec3.zero(), bc_math.Vec3.unit_z(), 64)?
+    assert frust.is_valid
+    let exp_frust_v = std.f64.PI * 6.0 * (25.0 + 10.0 + 4.0) / 3.0
+    assert std.f64.abs(frust.mass_properties().volume - exp_frust_v) / exp_frust_v < 0.005
+
+    // Sphere: r = 4 -> V = 4/3 * pi * 64, A = 4 * pi * 16
+    let sp = new_sphere("ball", 4.0, bc_math.Vec3.new(1.0, -2.0, 3.0), 48, 24)?
+    assert sp.is_valid
+    let mp_sp = sp.mass_properties()
+    assert mp_sp.is_watertight
+    let exp_sp_v = (4.0 / 3.0) * std.f64.PI * 64.0
+    let exp_sp_a = 4.0 * std.f64.PI * 16.0
+    assert std.f64.abs(mp_sp.volume - exp_sp_v) / exp_sp_v < 0.01
+    assert std.f64.abs(mp_sp.surface_area - exp_sp_a) / exp_sp_a < 0.01
+    assert body_topology_summary(sp).spherical_faces == 1
+
+    // Torus: R = 10, r = 3 -> V = 2 * pi^2 * 10 * 9, A = 4 * pi^2 * 10 * 3
+    let tor = new_torus("ring", 10.0, 3.0, bc_math.Plane.xy(), 48, 24)?
+    assert tor.is_valid
+    let mp_tor = tor.mass_properties()
+    assert mp_tor.is_watertight
+    let exp_tor_v = 2.0 * std.f64.PI * std.f64.PI * 10.0 * 9.0
+    let exp_tor_a = 4.0 * std.f64.PI * std.f64.PI * 10.0 * 3.0
+    assert std.f64.abs(mp_tor.volume - exp_tor_v) / exp_tor_v < 0.02
+    assert std.f64.abs(mp_tor.surface_area - exp_tor_a) / exp_tor_a < 0.02
+    assert body_topology_summary(tor).toroidal_faces == 1
+
+    // Wedge: 6 x 4 x 5 -> exact V = 60
+    let wdg = new_wedge("ramp", 6.0, 4.0, 5.0, bc_math.Vec3.zero())?
+    assert wdg.is_valid
+    assert bc_math.approx_f64(wdg.mass_properties().volume, 60.0, 1.0e-6)
+    assert body_topology_summary(wdg).face_count == 5
+    assert body_topology_summary(wdg).edge_count == 9
+
+    // Hexagonal prism: sides = 6, r = 5, h = 8 -> exact V = 3*sqrt(3)/2 * 25 * 8
+    let pr = new_prism("hex", 6, 5.0, 8.0, bc_math.Vec3.zero())?
+    assert pr.is_valid
+    let exp_hex_v = 1.5 * std.f64.sqrt(3.0) * 25.0 * 8.0
+    assert bc_math.approx_f64(pr.mass_properties().volume, exp_hex_v, 1.0e-6)
+    assert body_topology_summary(pr).face_count == 8
+
+    // Hollow pipe: R = 5, r = 3, h = 10 -> V = pi * (25 - 9) * 10
+    let pipe = new_pipe("tube", 5.0, 3.0, 10.0, bc_math.Vec3.zero(), bc_math.Vec3.unit_z(), 64)?
+    assert pipe.is_valid
+    let exp_pipe_v = std.f64.PI * 16.0 * 10.0
+    assert std.f64.abs(pipe.mass_properties().volume - exp_pipe_v) / exp_pipe_v < 0.006
+    assert body_topology_summary(pipe).cylindrical_faces == 2
+
+    // Helical coil: R = 10, sec_r = 1.5, pitch = 6, turns = 2
+    let coil = new_coil("spring", 10.0, 1.5, 6.0, 2.0, bc_math.Vec3.zero(), 24)?
+    assert coil.is_valid
+    assert coil.mesh.is_watertight()
+    let helix_len = 2.0 * std.f64.hypot(std.f64.TAU * 10.0, 6.0)
+    let exp_coil_v = std.f64.PI * 1.5 * 1.5 * helix_len
+    assert std.f64.abs(coil.mass_properties().volume - exp_coil_v) / exp_coil_v < 0.05
+
+    // Hostile inputs return typed KernelError
+    let bad = try new_box("bad", -1.0, 2.0, 3.0, bc_math.Vec3.zero(), false)
+    assert bad is .Err(_)
+}
+
+test "topology builders transforms mirror scale and geometric picking" {
+    let bx = new_box("part", 10.0, 10.0, 10.0, bc_math.Vec3.zero(), false)?
+    // Build from faces directly
+    let rebuilt = build_solid_from_faces("rebuilt", bx.faces, false)
+    assert rebuilt.is_valid
+    assert bc_math.approx_f64(rebuilt.mass_properties().volume, 1000.0, 1.0e-6)
+
+    // Mirror preserves positive volume and watertightness
+    let mirrored = bx.mirror(bc_math.Plane.yz())
+    assert mirrored.is_valid
+    assert bc_math.approx_f64(mirrored.mass_properties().volume, 1000.0, 1.0e-6)
+    assert mirrored.mass_properties().centroid.approx_eq(bc_math.Vec3.new(-5.0, 5.0, 5.0), 1.0e-6)
+
+    // Non-uniform scale about pivot
+    let scaled = bx.scale(2.0, 3.0, 0.5, bc_math.Vec3.new(5.0, 5.0, 5.0))
+    assert scaled.is_valid
+    assert bc_math.approx_f64(scaled.mass_properties().volume, 3000.0, 1.0e-6)
+    assert scaled.mass_properties().centroid.approx_eq(bc_math.Vec3.new(5.0, 5.0, 5.0), 1.0e-6)
+
+    // Pick nearest face (top face has id 1) and nearest edge
+    let top_fid = pick_nearest_face(bx, bc_math.Vec3.new(5.0, 5.0, 10.01))
+    assert top_fid is .Some(1u32)
+    let bot_fid = pick_nearest_face(bx, bc_math.Vec3.new(5.0, 5.0, -0.05))
+    assert bot_fid is .Some(0u32)
+    let eid = pick_nearest_edge(bx, bc_math.Vec3.new(10.0, 5.0, 10.0))
+    assert eid is .Some(_)
+    assert validate_solid(bx).is_empty()
+}
+
+test "profile extrude with hole taper thin wall revolve sweep loft and surface ops" {
+    // Extrude 10x10 square with 4x4 square hole by h=5 -> exact V = (100 - 16) * 5 = 420
+    let prof = Profile2D {
+        outer: [
+            bc_math.Vec2.new(-5.0, -5.0),
+            bc_math.Vec2.new(5.0, -5.0),
+            bc_math.Vec2.new(5.0, 5.0),
+            bc_math.Vec2.new(-5.0, 5.0),
+        ]
+        holes: [[
+            bc_math.Vec2.new(-2.0, -2.0),
+            bc_math.Vec2.new(2.0, -2.0),
+            bc_math.Vec2.new(2.0, 2.0),
+            bc_math.Vec2.new(-2.0, 2.0),
+        ]]
+    }
+    let ext = extrude_profile("plate", bc_math.Plane.xy(), prof, 5.0, 0.0, 0.0, .None)?
+    assert ext.is_valid
+    assert bc_math.approx_f64(ext.mass_properties().volume, 420.0, 1.0e-5)
+
+    // Two-side + thin-wall extrude: 10x10 square, wall=1 -> inner 8x8 -> area = 36, h = 6 -> V = 216
+    let rect_p = Profile2D.rect(0.0, 0.0, 10.0, 10.0)
+    let thin = extrude_profile("thin", bc_math.Plane.xy(), rect_p, 4.0, 2.0, 0.0, .Some(1.0))?
+    assert thin.is_valid
+    assert bc_math.approx_f64(thin.mass_properties().volume, 216.0, 1.0e-5)
+
+    // Tapered extrude: 10x10 bottom, h=5, taper=+atan(0.2) -> top = 12x12 -> V = 5/3*(100+144+120) = 606.6667
+    let tap = extrude_profile("taper", bc_math.Plane.xy(), rect_p, 5.0, 0.0, std.f64.atan(0.2), .None)?
+    assert tap.is_valid
+    let exp_tap_v = (5.0 / 3.0) * (100.0 + 144.0 + 120.0)
+    assert bc_math.approx_f64(tap.mass_properties().volume, exp_tap_v, 1.0e-4)
+
+    // Revolve 360 deg: rectangle x in [3, 5], z in [0, 4] on XZ plane around Z axis -> washer V = pi*(25-9)*4 = 64*pi
+    let xz_pl = bc_math.Plane {
+        origin: bc_math.Vec3.zero()
+        normal: bc_math.Vec3.new(0.0, -1.0, 0.0)
+        x_axis: bc_math.Vec3.unit_x()
+        y_axis: bc_math.Vec3.unit_z()
+    }
+    let rev_prof = Profile2D {
+        outer: [
+            bc_math.Vec2.new(3.0, 0.0),
+            bc_math.Vec2.new(5.0, 0.0),
+            bc_math.Vec2.new(5.0, 4.0),
+            bc_math.Vec2.new(3.0, 4.0),
+        ]
+        holes: []
+    }
+    let washer = revolve_profile("washer", xz_pl, rev_prof, bc_math.Vec3.zero(), bc_math.Vec3.unit_z(), std.f64.TAU, 64)?
+    assert washer.is_valid
+    let exp_wash_v = std.f64.PI * 16.0 * 4.0
+    assert std.f64.abs(washer.mass_properties().volume - exp_wash_v) / exp_wash_v < 0.01
+
+    // Partial revolve 180 deg -> half volume
+    let half_w = revolve_profile("half_w", xz_pl, rev_prof, bc_math.Vec3.zero(), bc_math.Vec3.unit_z(), std.f64.PI, 32)?
+    assert half_w.is_valid
+    assert std.f64.abs(half_w.mass_properties().volume - 0.5 * exp_wash_v) / (0.5 * exp_wash_v) < 0.01
+
+    // Sweep 4x4 square along line length 10 with scale_end=0.5 -> frustum 4x4 to 2x2, h=10 -> V = 10/3*(16+4+8) = 93.3333
+    let sq4 = Profile2D.rect(0.0, 0.0, 4.0, 4.0)
+    let line_path = bc_geom.Curve3D.Line(bc_geom.Line3.new(bc_math.Vec3.zero(), bc_math.Vec3.new(0.0, 0.0, 10.0)))
+    let swept = sweep_profile("swept", sq4, line_path, 0.0, 0.5, 10)?
+    assert swept.is_valid
+    let exp_sw_v = (10.0 / 3.0) * (16.0 + 4.0 + 8.0)
+    assert bc_math.approx_f64(swept.mass_properties().volume, exp_sw_v, 1.0e-3)
+
+    // Loft 2 squares (6x6 at z=0 to 2x2 at z=6) -> exact V = 6/3*(36+4+12) = 104
+    let s0 = Profile2D.rect(0.0, 0.0, 6.0, 6.0).outer
+    let s1 = Profile2D.rect(0.0, 0.0, 2.0, 2.0).outer
+    let lofted = loft_profiles("lofted", [(bc_math.Plane.xy(), s0), (bc_math.Plane.xy().offset(6.0), s1)], true, 1)?
+    assert lofted.is_valid
+    assert bc_math.approx_f64(lofted.mass_properties().volume, 104.0, 1.0e-4)
+
+    // Surface ops: patch + thicken 10x10 square by thickness 2.0 -> exact V = 200.0
+    let patch = patch_surface(
+        "sq_sheet",
+        [
+            bc_math.Vec3.new(0.0, 0.0, 0.0),
+            bc_math.Vec3.new(10.0, 0.0, 0.0),
+            bc_math.Vec3.new(10.0, 10.0, 0.0),
+            bc_math.Vec3.new(0.0, 10.0, 0.0),
+        ],
+    )?
+    assert patch.is_sheet
+    let thick = thicken_surface(patch, 2.0, false)?
+    assert thick.is_valid
+    assert !thick.is_sheet
+    assert bc_math.approx_f64(thick.mass_properties().volume, 200.0, 1.0e-5)
+
+    // Ruled, extrude_surface, offset_surface, and stitch_surfaces (stitch 6 faces of a 10x10x10 cube)
+    let c0 = bc_geom.Curve3D.Line(bc_geom.Line3.new(bc_math.Vec3.zero(), bc_math.Vec3.new(5.0, 0.0, 0.0)))
+    let c1 = bc_geom.Curve3D.Line(bc_geom.Line3.new(bc_math.Vec3.new(0.0, 5.0, 0.0), bc_math.Vec3.new(5.0, 5.0, 0.0)))
+    let ruled = ruled_surface("ruled", c0, c1, 8)?
+    assert ruled.is_sheet
+    assert bc_math.approx_f64(ruled.mass_properties().surface_area, 25.0, 1.0e-5)
+    let off_s = offset_surface(ruled, 3.0)?
+    assert bc_math.approx_f64(off_s.aabb().min.z, 3.0, 1.0e-5)
+
+    let ext_s = extrude_surface("ext_s", c0, bc_math.Vec3.unit_z(), 4.0, 4)?
+    assert bc_math.approx_f64(ext_s.mass_properties().surface_area, 20.0, 1.0e-5)
+
+    // Stitch 6 square patches into a closed watertight cube
+    let f0 = patch_surface("f0", [bc_math.Vec3.new(0.0,0.0,0.0), bc_math.Vec3.new(0.0,10.0,0.0), bc_math.Vec3.new(10.0,10.0,0.0), bc_math.Vec3.new(10.0,0.0,0.0)])?
+    let f1 = patch_surface("f1", [bc_math.Vec3.new(0.0,0.0,10.0), bc_math.Vec3.new(10.0,0.0,10.0), bc_math.Vec3.new(10.0,10.0,10.0), bc_math.Vec3.new(0.0,10.0,10.0)])?
+    let f2 = patch_surface("f2", [bc_math.Vec3.new(0.0,0.0,0.0), bc_math.Vec3.new(10.0,0.0,0.0), bc_math.Vec3.new(10.0,0.0,10.0), bc_math.Vec3.new(0.0,0.0,10.0)])?
+    let f3 = patch_surface("f3", [bc_math.Vec3.new(0.0,10.0,0.0), bc_math.Vec3.new(0.0,10.0,10.0), bc_math.Vec3.new(10.0,10.0,10.0), bc_math.Vec3.new(10.0,10.0,0.0)])?
+    let f4 = patch_surface("f4", [bc_math.Vec3.new(0.0,0.0,0.0), bc_math.Vec3.new(0.0,0.0,10.0), bc_math.Vec3.new(0.0,10.0,10.0), bc_math.Vec3.new(0.0,10.0,0.0)])?
+    let f5 = patch_surface("f5", [bc_math.Vec3.new(10.0,0.0,0.0), bc_math.Vec3.new(10.0,10.0,0.0), bc_math.Vec3.new(10.0,10.0,10.0), bc_math.Vec3.new(10.0,0.0,10.0)])?
+    let stitched = stitch_surfaces([f0, f1, f2, f3, f4, f5])?
+    assert stitched.is_valid
+    assert !stitched.is_sheet
+    assert bc_math.approx_f64(stitched.mass_properties().volume, 1000.0, 1.0e-5)
+}
+
+test "exact booleans union subtract box minus cylinder intersect split interference clearance" {
+    let box_a = new_box("box_a", 10.0, 10.0, 10.0, bc_math.Vec3.zero(), false)?
+    let cyl_hole = new_cylinder("bore", 2.0, 20.0, bc_math.Vec3.new(5.0, 5.0, -5.0), bc_math.Vec3.unit_z(), 48)?
+
+    // Box(10,10,10) minus Cylinder(r=2, h=20) -> V = 1000 - pi * 4 * 10 = 874.3363
+    let drilled = boolean_op("drilled_box", box_a, cyl_hole, .Subtract)?
+    assert drilled.is_valid
+    let mp_dr = drilled.mass_properties()
+    assert mp_dr.is_watertight
+    let exp_dr_v = 1000.0 - std.f64.PI * 4.0 * 10.0
+    assert std.f64.abs(mp_dr.volume - exp_dr_v) / exp_dr_v < 0.01
+    let sum_dr = body_topology_summary(drilled)
+    assert sum_dr.cylindrical_faces == 1
+    assert sum_dr.planar_faces == 6
+
+    // Overlapping box Union & Intersect
+    let box_b = new_box("box_b", 10.0, 10.0, 10.0, bc_math.Vec3.new(5.0, 0.0, 0.0), false)?
+    let uni = boolean_op("uni", box_a, box_b, .Union)?
+    assert uni.is_valid
+    assert uni.mesh.is_watertight()
+    assert bc_math.approx_f64(uni.mass_properties().volume, 1500.0, 1.0e-4)
+
+    let box_c = new_box("box_c", 10.0, 10.0, 10.0, bc_math.Vec3.new(5.0, 2.0, 0.0), false)?
+    let inter = boolean_op("inter", box_a, box_c, .Intersect)?
+    assert inter.is_valid
+    assert inter.mesh.is_watertight()
+    assert bc_math.approx_f64(inter.mass_properties().volume, 400.0, 1.0e-4)
+
+    // Disjoint subtract returns A unchanged
+    let box_far = new_box("box_far", 5.0, 5.0, 5.0, bc_math.Vec3.new(25.0, 0.0, 0.0), false)?
+    let sub_disj = boolean_op("sub_disj", box_a, box_far, .Subtract)?
+    assert bc_math.approx_f64(sub_disj.mass_properties().volume, 1000.0, 1.0e-6)
+
+    // Split body at z = 3 -> neg = 300, pos = 700
+    let cut_pl = bc_math.Plane.from_origin_normal(bc_math.Vec3.new(0.0, 0.0, 3.0), bc_math.Vec3.unit_z())
+    let (pos_opt, neg_opt) = split_body(box_a, cut_pl)?
+    assert pos_opt is .Some(pos_s) && bc_math.approx_f64(pos_s.mass_properties().volume, 700.0, 1.0e-4) && pos_s.mesh.is_watertight()
+    assert neg_opt is .Some(neg_s) && bc_math.approx_f64(neg_s.mass_properties().volume, 300.0, 1.0e-4) && neg_s.mesh.is_watertight()
+
+    // Interference check & exact minimum clearance
+    let ov_res = check_interference(box_a, box_c)
+    assert ov_res.overlaps
+    assert bc_math.approx_f64(ov_res.overlap_volume, 400.0, 1.0e-4)
+    assert ov_res.intersection_solid is .Some(_)
+    assert bc_math.approx_f64(min_clearance(box_a, box_c), 0.0, 1.0e-9)
+
+    let disj_res = check_interference(box_a, box_far)
+    assert !disj_res.overlaps
+    assert bc_math.approx_f64(disj_res.overlap_volume, 0.0, 1.0e-9)
+    assert bc_math.approx_f64(min_clearance(box_a, box_far), 15.0, 1.0e-6)
+
+    let box_gap = new_box("box_gap", 4.0, 4.0, 4.0, bc_math.Vec3.new(13.5, 2.0, 2.0), false)?
+    assert bc_math.approx_f64(min_clearance(box_a, box_gap), 3.5, 1.0e-6)
+}
+
+test "dressup chamfer fillet shell draft offset standard m6 cbore hole and patterns" {
+    let bx = new_box("cube", 10.0, 10.0, 10.0, bc_math.Vec3.zero(), false)?
+
+    // Chamfer single top-right edge (10, 5, 10) with d1=2, d2=2 -> V = 1000 - 0.5*2*2*10 = 980
+    let ch1 = chamfer_edges(bx, [bc_math.Vec3.new(10.0, 5.0, 10.0)], 2.0, 2.0)?
+    assert ch1.is_valid
+    assert ch1.mesh.is_watertight()
+    assert bc_math.approx_f64(ch1.mass_properties().volume, 980.0, 1.0e-4)
+
+    // Fillet single top-right edge with r=2, segs=8 -> V = 1000 - (4 - pi)*4*10/4 = 991.4159
+    let fil2 = fillet_edges(bx, [bc_math.Vec3.new(10.0, 5.0, 10.0)], 2.0, 2)?
+    assert fil2.is_valid && fil2.mesh.is_watertight()
+    let fil = fillet_edges(bx, [bc_math.Vec3.new(10.0, 5.0, 10.0)], 2.0, 8)?
+    assert fil.is_valid
+    assert fil.mesh.is_watertight()
+    let exp_fil_v = 1000.0 - (4.0 - std.f64.PI) * 4.0 * 10.0 * 0.25
+    assert std.f64.abs(fil.mass_properties().volume - exp_fil_v) < 0.15
+
+    // Shell 10x10x10 box inward by thickness=1.0, top open -> cavity 8x8x9 = 576 -> V = 424.0
+    let sh = shell_solid(bx, [bc_math.Vec3.new(5.0, 5.0, 10.0)], 1.0, false)?
+    assert sh.is_valid
+    assert sh.mesh.is_watertight()
+    assert bc_math.approx_f64(sh.mass_properties().volume, 424.0, 1.0e-3)
+    assert bc_math.approx_f64(min_wall_thickness(sh), 1.0, 0.02)
+
+    // Offset top face by +5.0 -> V = 1500.0
+    let off = offset_faces(bx, [bc_math.Vec3.new(5.0, 5.0, 10.0)], 5.0)?
+    assert off.is_valid
+    assert bc_math.approx_f64(off.mass_properties().volume, 1500.0, 1.0e-4)
+
+    // Draft all 4 side faces of 10x10x10 box by -5 deg about z=0 (tapers inward as z increases)
+    let draft_ang = bc_math.deg_to_rad(-5.0)
+    let drafted = draft_faces(
+        bx,
+        [
+            bc_math.Vec3.new(5.0, 0.0, 5.0),
+            bc_math.Vec3.new(5.0, 10.0, 5.0),
+            bc_math.Vec3.new(0.0, 5.0, 5.0),
+            bc_math.Vec3.new(10.0, 5.0, 5.0),
+        ],
+        bc_math.Vec3.unit_z(),
+        bc_math.Plane.xy(),
+        draft_ang,
+    )?
+    assert drafted.is_valid
+    let top_side = 10.0 + 2.0 * 10.0 * std.f64.tan(draft_ang)
+    let exp_draft_v = (10.0 / 3.0) * (100.0 + top_side * top_side + 10.0 * top_side)
+    assert bc_math.approx_f64(drafted.mass_properties().volume, exp_draft_v, 1.0e-3)
+
+    // Standard M6 Normal Counterbore through-hole in 30x30x20 block (M6 Normal: dia=6.6, cbore=11.0 x 6.8)
+    let block = new_box("plate", 30.0, 30.0, 20.0, bc_math.Vec3.zero(), false)?
+    let m6 = drill_standard_hole(
+        block,
+        bc_math.Vec3.new(15.0, 15.0, 20.0),
+        bc_math.Vec3.new(0.0, 0.0, -1.0),
+        "M6",
+        .Normal,
+        20.0,
+        true,
+        true,
+        false,
+    )?
+    assert m6.is_valid
+    assert m6.mesh.is_watertight()
+    let r_clr = 3.3
+    let r_cb = 5.5
+    let exp_m6_v = 18000.0 - std.f64.PI * r_clr * r_clr * 20.0 - std.f64.PI * (r_cb * r_cb - r_clr * r_clr) * 6.8
+    assert std.f64.abs(m6.mass_properties().volume - exp_m6_v) / exp_m6_v < 0.005
+
+    // Rectangular & Circular & Path patterns
+    let pin = new_box("pin", 2.0, 2.0, 4.0, bc_math.Vec3.new(9.0, -1.0, 0.0), false)?
+    let rect_pat = pattern_rectangular(pin, bc_math.Vec3.unit_x(), 3, 5.0, bc_math.Vec3.unit_y(), 2, 6.0)
+    assert rect_pat.len() == 6
+    assert rect_pat[5].mass_properties().centroid.approx_eq(bc_math.Vec3.new(20.0, 6.0, 2.0), 1.0e-6)
+
+    let circ_pat = pattern_circular(pin, bc_math.Vec3.zero(), bc_math.Vec3.unit_z(), 4, std.f64.TAU)
+    assert circ_pat.len() == 4
+    // Instance 1 rotated 90 deg CCW around Z: centroid (10, 0, 2) -> (0, 10, 2)
+    assert circ_pat[1].mass_properties().centroid.approx_eq(bc_math.Vec3.new(0.0, 10.0, 2.0), 1.0e-5)
+
+    let arc = bc_geom.Curve3D.Line(bc_geom.Line3.new(bc_math.Vec3.zero(), bc_math.Vec3.new(0.0, 20.0, 0.0)))
+    let path_pat = pattern_path(pin, arc, 5, false)
+    assert path_pat.len() == 5
+    assert path_pat[4].mass_properties().centroid.approx_eq(bc_math.Vec3.new(10.0, 20.0, 2.0), 1.0e-5)
+}
+
+test "subd catmull clark freeforms wall thickness draft analysis section cut and hlr" {
+    // Catmull-Clark SubD cube -> smooth watertight sphere-like solid
+    let cage = new_box_cage(10.0, 10.0, 10.0, bc_math.Vec3.zero())
+    let sub2 = subdivide_catmull_clark(cage, 2)
+    assert sub2.faces.len() == 96
+    let smooth_solid = cage_to_solid(sub2, "smooth_cube")
+    assert smooth_solid.is_valid
+    assert !smooth_solid.is_sheet
+    assert smooth_solid.mesh.is_watertight()
+    let sub_v = smooth_solid.mass_properties().volume
+    // Catmull-Clark limit of 10x10x10 cube converges to sphere-like solid of R ~ 4.35 (V ~ 345-355)
+    assert sub_v > 320.0 && sub_v < 420.0
+    assert body_topology_summary(smooth_solid).freeform_faces == 1
+
+    // Creased cage + extruded cage face + cylinder/sphere cages
+    let creased = new_box_cage(10.0, 10.0, 10.0, bc_math.Vec3.zero())
+    set_edge_crease(mut creased, 4u32, 5u32, 3.0)
+    let cr_sub = subdivide_catmull_clark(creased, 2)
+    let cr_solid = cage_to_solid(cr_sub, "creased")
+    assert cr_solid.is_valid
+    assert cr_solid.mass_properties().volume > sub_v
+
+    let ext_cage = extrude_cage_face(cage, 1, 5.0)?
+    assert ext_cage.faces.len() == 10
+    assert cage_to_solid(ext_cage, "ext_cage").is_valid
+
+    let cyl_cage = new_cylinder_cage(4.0, 8.0, bc_math.Vec3.zero(), 8, 2)
+    assert cage_to_solid(subdivide_catmull_clark(cyl_cage, 1), "subd_cyl").is_valid
+    let sph_cage = new_sphere_cage(5.0, bc_math.Vec3.zero())
+    assert cage_to_solid(subdivide_catmull_clark(sph_cage, 1), "subd_sph").is_valid
+
+    // Inspection on 10x10x10 box
+    let bx = new_box("inspect_box", 10.0, 10.0, 10.0, bc_math.Vec3.zero(), false)?
+    assert bc_math.approx_f64(min_wall_thickness(bx), 10.0, 0.05)
+
+    // Draft analysis on box along +Z: 1 positive (+90), 4 vertical (0), 1 undercut (-90)
+    let da = draft_analysis(bx, bc_math.Vec3.unit_z(), 2.0)
+    assert da.len() == 6
+    let pos_c: u64 = 0
+    let vert_c: u64 = 0
+    let neg_c: u64 = 0
+    for i in 0..da.len() {
+        let (_, _, cls) = da[i]
+        if cls == 1i8 { pos_c += 1 }
+        else if cls == 0i8 { vert_c += 1 }
+        else { neg_c += 1 }
+    }
+    assert pos_c == 1 && vert_c == 4 && neg_c == 1
+
+    // Section cut at z = 5 -> perimeter length = 40.0
+    let sec = section_cut_polygons(bx, bc_math.Plane.from_origin_normal(bc_math.Vec3.new(0.0, 0.0, 5.0), bc_math.Vec3.unit_z()))
+    assert !sec.is_empty()
+    let perim: f64 = 0.0
+    for i in 0..sec.len() {
+        let (p0, p1) = sec[i]
+        perim += p0.dist(p1)
+    }
+    assert bc_math.approx_f64(perim, 40.0, 1.0e-5)
+
+    // HLR orthographic projection of cube from isometric (1, 1, 1): 9 visible + 3 hidden edges
+    let hlr = hlr_project(bx, bc_math.Vec3.new(1.0, 1.0, 1.0), bc_math.Vec3.unit_z())
+    let vis_cnt: u64 = 0
+    let hid_cnt: u64 = 0
+    for i in 0..hlr.len() {
+        if hlr[i].visible { vis_cnt += 1 } else { hid_cnt += 1 }
+    }
+    assert vis_cnt == 9
+    assert hid_cnt == 3
+}
