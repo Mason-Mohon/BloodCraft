@@ -1,0 +1,100 @@
+namespace bloodcraft_cli
+
+/// Setup only emits configuration. A running server owns stdout until EOF.
+priv fn mcp(o: Options) -> CliReply needs { std.sys.Stdio, std.sys.Fs } fails { CliError } {
+    if !o.positional.is_empty() {
+        return CliReply { stdout: "{\"mcpServers\":{\"bloodcraft\":{\"command\":\"bloodcraft-cli\",\"args\":[\"mcp\",\"--headless\"]}}}" }
+    }
+    let opts = bc_mcp.McpOptions.default()
+    opts.allowed_paths = o.roots.clone()
+    opts.allow_any_path = o.flags.contains("--allow-any-path")
+    opts.compact = o.flags.contains("--compact")
+    opts.structured = o.flags.contains("--structured")
+    opts.all_tools = o.flags.contains("--all-tools")
+    opts.step_mode = o.flags.contains("--step-mode")
+    opts.conjure_text_only = o.flags.contains("--conjure-text-only")
+    opts.conjure = o.flags.contains("--conjure") || opts.conjure_text_only
+    let st = bc_mcp.McpServerState.new(opts)
+    initial_design(mut st.session, o)?
+    CliReply { code: bc_mcp.serve_stdio(mut st) }
+}
+
+/// Execute only the declared local entry under the plugin VM's standard ceilings.
+/// Host commands emitted by a test never mutate a design.
+priv fn test_module(manifest: bc_plugin.PluginManifest, bytes: [u8]) -> u64 fails { bc_plugin.PluginError } {
+    let wasm = bc_plugin.decode_module(bytes)?
+    // Instantiation deliberately leaves the MVP start function to the host.
+    // Expose it to this VM only, sharing the test's fuel and memory budget.
+    if wasm.start is .Some(idx) {
+        wasm.exports.push(bc_plugin.WasmExport { name: "__bloodcraft_start", kind: .Func, idx })
+    }
+    let vm = bc_plugin.WasmInstance.instantiate(wasm, bc_plugin.ResourceLimits.standard())?
+    if wasm.start.is_some() {
+        let _ = vm.call("__bloodcraft_start", [])?
+    }
+    let entry = ""
+    for name in ["test", "run", "_start", "main"] {
+        if vm.has_export(name) {
+            entry = name.clone()
+            break
+        }
+    }
+    if entry.is_empty() {
+        for cmd in manifest.commands {
+            if vm.has_export(cmd.id) {
+                entry = cmd.id.clone()
+                break
+            }
+        }
+    }
+    if entry.is_empty() {
+        if wasm.start.is_some() { return vm.fuel_consumed() }
+        for ex in wasm.exports {
+            if ex.kind is .Func {
+                entry = ex.name.clone()
+                break
+            }
+        }
+    }
+    if entry.is_empty() {
+        fail bc_plugin.plugin_err("missing_entry", "No callable test or command export", "Export run")
+    }
+    let _ = vm.call(entry, [])?
+    vm.fuel_consumed()
+}
+
+priv fn plugin(o: Options) -> CliReply needs { std.sys.Fs } fails { CliError } {
+    let path = o.positional[1]
+    let file = if extension(path) == "json" { path.clone() } else { "$path/manifest.json" }
+    let bytes = try {
+        std.sys.Fs.read_regular_bounded(file, bc_plugin.MAX_MANIFEST_BYTES)?
+    } catch {
+        e => fail problem("Cannot read manifest $file: ${e.kind.message()}")
+    }
+    let text = utf8(bytes.view_of())?
+    let m = try { bc_plugin.parse_manifest(text)? } catch {
+        e => fail problem("$e")
+    }
+    let errors = bc_plugin.validate_manifest(m)
+    if !errors.is_empty() { fail problem("${errors[0]}") }
+    let rel = m.entry_wasm
+    if rel.starts_with("/") || rel.contains("\\") || (rel.split("/").any { part => part == ".." }) {
+        fail problem("Expected a relative plugin entry inside the package")
+    }
+    let action = o.positional[0]
+    let fuel: u64 = 0
+    if action == "test" {
+        let parent: Option<str> = try std.path.parent_in(.Posix, file)
+        let module_path = std.path.join_in(.Posix, parent ?? ".", rel)
+        let wasm = try {
+            std.sys.Fs.read_regular_bounded_nofollow(module_path, bc_plugin.DEFAULT_MAX_MEMORY_BYTES)?
+        } catch {
+            _ => fail problem("Cannot read bounded Wasm entry $module_path")
+        }
+        fuel = try { test_module(m, wasm.view_of())? } catch { e => fail problem("$e") }
+    }
+    if o.flags.contains("--json") {
+        return CliReply { stdout: "{\"ok\":true,\"id\":${std.json.encode(m.id)},\"version\":${std.json.encode(m.version)},\"fuel_used\":$fuel}" }
+    }
+    CliReply { stdout: "${m.id} ${m.version} $action passed (fuel $fuel)" }
+}

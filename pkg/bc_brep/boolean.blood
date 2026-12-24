@@ -111,32 +111,27 @@ priv fn solid_to_csg_polys(s: Solid, from_b: bool) -> Vec<CsgPoly> {
 priv fn split_poly_build(
     plane_n: bc_math.Vec3,
     plane_d: f64,
-    poly: CsgPoly,
+    move poly: CsgPoly,
     mut coplanar: Vec<CsgPoly>,
     mut front: Vec<CsgPoly>,
     mut back: Vec<CsgPoly>,
 ) {
     let nv = poly.verts.len()
     let poly_type: u8 = 0
-    let types = Vec.with_capacity<u8>(nv)
-    let dists = Vec.with_capacity<f64>(nv)
-
     for i in 0..nv {
         let d = plane_n.dot(poly.verts[i]) - plane_d
-        dists.push(d)
-        let t: u8 = if d < -BSP_EPS { 2u8 } else if d > BSP_EPS { 1u8 } else { 0u8 }
-        poly_type = poly_type | t
-        types.push(t)
+        if d < -BSP_EPS { poly_type = poly_type | 2u8 }
+        else if d > BSP_EPS { poly_type = poly_type | 1u8 }
     }
 
     if poly_type == 0u8 {
-        coplanar.push(poly.clone())
+        coplanar.push(move poly)
     } else if poly_type == 1u8 {
-        front.push(poly.clone())
+        front.push(move poly)
     } else if poly_type == 2u8 {
-        back.push(poly.clone())
+        back.push(move poly)
     } else {
-        split_poly_spanning(poly, types.view_of(), dists.view_of(), mut front, mut back)
+        split_poly_spanning(plane_n, plane_d, poly, mut front, mut back)
     }
 }
 
@@ -145,43 +140,38 @@ priv fn split_poly_build(
 priv fn split_poly_clip(
     plane_n: bc_math.Vec3,
     plane_d: f64,
-    poly: CsgPoly,
+    move poly: CsgPoly,
     mut front: Vec<CsgPoly>,
     mut back: Vec<CsgPoly>,
 ) {
     let nv = poly.verts.len()
     let poly_type: u8 = 0
-    let types = Vec.with_capacity<u8>(nv)
-    let dists = Vec.with_capacity<f64>(nv)
-
     for i in 0..nv {
         let d = plane_n.dot(poly.verts[i]) - plane_d
-        dists.push(d)
-        let t: u8 = if d < -BSP_EPS { 2u8 } else if d > BSP_EPS { 1u8 } else { 0u8 }
-        poly_type = poly_type | t
-        types.push(t)
+        if d < -BSP_EPS { poly_type = poly_type | 2u8 }
+        else if d > BSP_EPS { poly_type = poly_type | 1u8 }
     }
 
     if poly_type == 0u8 {
         if plane_n.dot(poly.normal) > 0.0 {
-            front.push(poly.clone())
+            front.push(move poly)
         } else {
-            back.push(poly.clone())
+            back.push(move poly)
         }
     } else if poly_type == 1u8 {
-        front.push(poly.clone())
+        front.push(move poly)
     } else if poly_type == 2u8 {
-        back.push(poly.clone())
+        back.push(move poly)
     } else {
-        split_poly_spanning(poly, types.view_of(), dists.view_of(), mut front, mut back)
+        split_poly_spanning(plane_n, plane_d, poly, mut front, mut back)
     }
 }
 
 /// Sutherland-Hodgman split of a spanning polygon into `front` and `back` halves.
 priv fn split_poly_spanning(
+    plane_n: bc_math.Vec3,
+    plane_d: f64,
     poly: CsgPoly,
-    types: [u8],
-    dists: [f64],
     mut front: Vec<CsgPoly>,
     mut back: Vec<CsgPoly>,
 ) {
@@ -190,16 +180,18 @@ priv fn split_poly_spanning(
     let b_verts = Vec.with_capacity<bc_math.Vec3>(nv + 1)
     for i in 0..nv {
         let j = (i + 1) % nv
-        let ti = types[i]
-        let tj = types[j]
         let vi = poly.verts[i]
         let vj = poly.verts[j]
+        let di = plane_n.dot(vi) - plane_d
+        let dj = plane_n.dot(vj) - plane_d
+        let ti: u8 = if di < -BSP_EPS { 2u8 } else if di > BSP_EPS { 1u8 } else { 0u8 }
+        let tj: u8 = if dj < -BSP_EPS { 2u8 } else if dj > BSP_EPS { 1u8 } else { 0u8 }
         if ti != 2u8 { f_verts.push(vi) }
         if ti != 1u8 { b_verts.push(vi) }
         if (ti | tj) == 3u8 {
-            let denom = dists[i] - dists[j]
+            let denom = di - dj
             let alpha = if std.f64.abs(denom) > 1.0e-15 {
-                bc_math.clamp_f64(dists[i] / denom, 0.0, 1.0)
+                bc_math.clamp_f64(di / denom, 0.0, 1.0)
             } else {
                 0.5
             }
@@ -224,7 +216,7 @@ priv fn score_split_plane(pn: bc_math.Vec3, pd: f64, polys: [CsgPoly]) -> u64 {
     let step = if polys.len() > 64 { polys.len() / 64 } else { 1 }
     let idx: u64 = 0
     while idx < polys.len() {
-        let p = polys[idx]
+        let p: view CsgPoly = polys[idx]
         let pt: u8 = 0
         for k in 0..p.verts.len() {
             let d = pn.dot(p.verts[k]) - pd
@@ -276,10 +268,8 @@ priv fn bsp_build(mut tree: BspTree, move init_polys: Vec<CsgPoly>) {
     }
 
     let stack: Vec<(u32, Vec<CsgPoly>)> = [(root_idx, init_polys)]
-    while !stack.is_empty() {
-        let last = stack.len() - 1
-        let (nid, batch) = stack[last].clone()
-        stack.truncate(last)
+    loop {
+        let .Ok((nid, batch)) = try stack.pop() else { break }
         if batch.is_empty() { continue }
 
         let pn = tree.nodes[nid.to_u64()].plane_n
@@ -288,11 +278,11 @@ priv fn bsp_build(mut tree: BspTree, move init_polys: Vec<CsgPoly>) {
         let b_list: Vec<CsgPoly> = []
         let coplanar: Vec<CsgPoly> = []
 
-        for i in 0..batch.len() {
-            split_poly_build(pn, pd, batch[i], mut coplanar, mut f_list, mut b_list)
+        for poly in move batch {
+            split_poly_build(pn, pd, move poly, mut coplanar, mut f_list, mut b_list)
         }
-        for i in 0..coplanar.len() {
-            tree.nodes[nid.to_u64()].polys.push(coplanar[i].clone())
+        for p in move coplanar {
+            tree.nodes[nid.to_u64()].polys.push(move p)
         }
 
         if !f_list.is_empty() {
@@ -352,38 +342,40 @@ priv fn bsp_invert(mut tree: BspTree) {
 }
 
 /// Removes all portions of `input_polys` lying inside (behind) `clipper`.
-priv fn bsp_clip_polygons(clipper: BspTree, input_polys: Vec<CsgPoly>) -> Vec<CsgPoly> {
+priv fn bsp_clip_polygons(clipper: BspTree, move input_polys: Vec<CsgPoly>) -> Vec<CsgPoly> {
     let root_id = match clipper.root {
         .Some(r) => r
-        .None => return input_polys.clone()
+        .None => return input_polys
     }
     let out: Vec<CsgPoly> = []
-    let stack: Vec<(u32, Vec<CsgPoly>)> = [(root_id, input_polys.clone())]
+    let stack: Vec<(u32, Vec<CsgPoly>)> = [(root_id, input_polys)]
 
-    while !stack.is_empty() {
-        let last = stack.len() - 1
-        let (nid, batch) = stack[last].clone()
-        stack.truncate(last)
+    loop {
+        let .Ok((nid, batch)) = try stack.pop() else { break }
         if batch.is_empty() { continue }
 
-        let node = clipper.nodes[nid.to_u64()]
+        let node: view BspNode = clipper.nodes[nid.to_u64()]
+        let pn = node.plane_n
+        let pd = node.plane_d
+        let f_child = node.front
+        let b_child = node.back
         let f_list: Vec<CsgPoly> = []
         let b_list: Vec<CsgPoly> = []
-        for i in 0..batch.len() {
+        for poly in move batch {
             // coplanar_front -> front (kept at leaf), coplanar_back -> back (discarded at leaf)
-            split_poly_clip(node.plane_n, node.plane_d, batch[i], mut f_list, mut b_list)
+            split_poly_clip(pn, pd, move poly, mut f_list, mut b_list)
         }
 
         if !f_list.is_empty() {
-            match node.front {
+            match f_child {
                 .Some(fid) => stack.push((fid, move f_list))
                 .None => {
-                    for i in 0..f_list.len() { out.push(f_list[i].clone()) }
+                    for p in move f_list { out.push(move p) }
                 }
             }
         }
         if !b_list.is_empty() {
-            if node.back is .Some(bid) {
+            if b_child is .Some(bid) {
                 stack.push((bid, move b_list))
             }
         }
@@ -395,7 +387,12 @@ priv fn bsp_clip_polygons(clipper: BspTree, input_polys: Vec<CsgPoly>) -> Vec<Cs
 priv fn bsp_clip_to(mut target: BspTree, clipper: BspTree) {
     for node in mut target.nodes {
         if !node.polys.is_empty() {
-            node.polys = bsp_clip_polygons(clipper, node.polys)
+            let polys = Vec.with_capacity<CsgPoly>(node.polys.len())
+            loop {
+                let .Ok(p) = try node.polys.pop() else { break }
+                polys.push(move p)
+            }
+            node.polys = bsp_clip_polygons(clipper, move polys)
         }
     }
 }
@@ -578,7 +575,7 @@ priv fn build_solid_from_csg_polys(
     let raw_mesh = bc_geom.TriMesh.new()
 
     for i in 0..polys.len() {
-        let p = polys[i]
+        let p: view CsgPoly = polys[i]
         let tag: u64 = if p.from_b { 1u64 << 32 } else { 0u64 }
         let fkey = tag | p.face_id.to_u64()
         let out_fid = match key_to_fid.get_cloned(fkey) {
@@ -709,7 +706,7 @@ pub fn boolean_op(name: str, a: Solid, b: Solid, op: BoolOp) -> Solid fails { Ke
             bsp_invert(mut tree_b)
             let combined = bsp_all_polygons(tree_a)
             let pb = bsp_all_polygons(tree_b)
-            for i in 0..pb.len() { combined.push(pb[i].clone()) }
+            for p in move pb { combined.push(move p) }
             build_solid_from_csg_polys(name, combined.view_of(), a, b, false)?
         }
         .Subtract => {
@@ -721,7 +718,7 @@ pub fn boolean_op(name: str, a: Solid, b: Solid, op: BoolOp) -> Solid fails { Ke
             bsp_invert(mut tree_b)
             let combined = bsp_all_polygons(tree_a)
             let pb = bsp_all_polygons(tree_b)
-            for i in 0..pb.len() { combined.push(pb[i].clone()) }
+            for p in move pb { combined.push(move p) }
             for p in mut combined {
                 invert_csg_poly(mut p)
             }
@@ -735,7 +732,7 @@ pub fn boolean_op(name: str, a: Solid, b: Solid, op: BoolOp) -> Solid fails { Ke
             bsp_clip_to(mut tree_b, tree_a)
             let combined = bsp_all_polygons(tree_a)
             let pb = bsp_all_polygons(tree_b)
-            for i in 0..pb.len() { combined.push(pb[i].clone()) }
+            for p in move pb { combined.push(move p) }
             for p in mut combined {
                 invert_csg_poly(mut p)
             }
@@ -813,12 +810,12 @@ priv fn clip_solid_halfspace(
     let kept: Vec<CsgPoly> = []
     let discarded_front: Vec<CsgPoly> = []
     let coplanar: Vec<CsgPoly> = []
-    for i in 0..polys.len() {
-        split_poly_build(pn, pd, polys[i], mut coplanar, mut discarded_front, mut kept)
+    for p in move polys {
+        split_poly_build(pn, pd, move p, mut coplanar, mut discarded_front, mut kept)
     }
-    for i in 0..coplanar.len() {
-        if pn.dot(coplanar[i].normal) > 0.0 {
-            kept.push(coplanar[i].clone())
+    for p in move coplanar {
+        if pn.dot(p.normal) > 0.0 {
+            kept.push(move p)
         }
     }
     if kept.is_empty() { return .None }
@@ -828,7 +825,7 @@ priv fn clip_solid_halfspace(
     let faces: Vec<BRepFace> = []
     let raw = bc_geom.TriMesh.new()
     for i in 0..kept.len() {
-        let p = kept[i]
+        let p: view CsgPoly = kept[i]
         let out_fid = match key_to_fid.get_cloned(p.face_id) {
             .Some(id) => id
             .None => {

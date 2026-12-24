@@ -1,0 +1,83 @@
+namespace bloodcraft_cli
+
+/// Recreate commands from evaluated feature recipes, retaining expressions
+/// and full precision picks. Embedded geometry, constrained sketches and
+/// rollback state need a native file.open seed to retain their references.
+priv fn replay_script(s: bc_engine.Session) -> str fails { CliError } {
+    let doc = s.tabs[bc_engine.active_tab_index(s)].doc
+    let steps: Vec<bc_engine.BatchStep> = []
+    let first: u64 = 0
+    for i in 0..doc.features.len() {
+        match doc.features[i].kind {
+            .ImportedSolid { .. } | .SketchRef { .. } | .Construct { .. } => first = i + 1
+            _ => {}
+        }
+    }
+    if doc.rollback_index.is_some() || !doc.active_config.is_empty() {
+        first = doc.features.len()
+    }
+    if first > 0 || !doc.sketches.is_empty() || !doc.construct_geoms.is_empty() {
+        let seed = doc.clone()
+        seed.features.truncate(first)
+        let content = bc_doc.save_design_json(seed)
+        steps.push(bc_engine.BatchStep { command: "file.open", params_json: "{\"content\":${std.json.encode(content)}}" })
+    } else {
+        for name in doc.params.eval_order() {
+            let .Some(p) = doc.params.get_view(name) else { fail problem("Missing parameter '$name'") }
+            let json = "{\"name\":${std.json.encode(p.name)},\"expression\":${std.json.encode(p.expr_src)},\"unit\":${std.json.encode(p.dim.canonical_unit())},\"comment\":${std.json.encode(p.comment)}}"
+            steps.push(bc_engine.BatchStep { command: "parameters.add", params_json: json })
+        }
+    }
+    if first < doc.features.len() {
+        let root = parse_json(bc_doc.save_design_json(doc))?
+        let .Some(features) = root.get_view("features") else { fail problem("Missing timeline") }
+        for i in first..doc.features.len() {
+            let f = doc.features[i]
+            let .Some(item) = features.at_view(i) else { fail problem("Missing feature $i") }
+            let .Some(recipe) = item.get_view("kind") else { fail problem("Missing recipe $i") }
+            steps.push(feature_step(f, recipe)?)
+            if f.suppressed {
+                steps.push(bc_engine.BatchStep { command: "timeline.suppress", params_json: "{\"feature\":${std.json.encode(f.name)}}" })
+            }
+        }
+    }
+    for step in move drawing_steps(s) { steps.push(move step) }
+    encode_steps(steps.view_of())
+}
+
+priv fn feature_step(f: bc_doc.Feature, recipe: std.json.Value) -> bc_engine.BatchStep fails { CliError } {
+    let .Object { keys, values } = recipe else { fail problem("Invalid feature recipe") }
+    let kind = f.kind.kind_name()
+    let cmd = match kind {
+        "pattern_rect" => "solid.pattern.rectangular"
+        "pattern_circ" => "solid.pattern.circular"
+        "move_copy" => "solid.move"
+        _ => "solid.$kind"
+    }
+    let params = std.json.object()
+    params.push("name", .Str { value: f.name.clone() })
+    params.push("body_name", .Str { value: f.body_name.clone() })
+    for i in 0..keys.len() {
+        let key = keys.get(i).clone()
+        if key == "type" || values.get(i).is_null() { continue }
+        if key == "plane" && kind == "torus" {
+            let plane = values.get(i)
+            if plane.get_view("origin") is .Some(p) { params.push("center", p) }
+            if plane.get_view("normal") is .Some(n) { params.push("normal", n) }
+            continue
+        }
+        let field = match key {
+            "base_center" => "base"
+            "open_face_picks" | "face_picks" => "faces"
+            "edge_picks" => "edges"
+            "target_body" => "target"
+            "csink_angle_deg" => "csink_angle"
+            "total_angle_deg_expr" => "total_angle"
+            "neutral_plane" => "neutral"
+            "sketch_id" => "sketch"
+            _ => std.text.replace(key, "_expr", "")
+        }
+        params.push(field, values.get(i))
+    }
+    bc_engine.BatchStep { command: cmd, params_json: params.finish().encode() }
+}

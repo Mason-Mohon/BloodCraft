@@ -1,0 +1,55 @@
+namespace bloodcraft_cli
+
+/// One invocation owns its session and captures its report. Only MCP transport
+/// and stdin scripts use the caller's streams directly.
+pub struct CliReply {
+    pub code: u8 = 0u8
+    pub stdout: str = ""
+    pub stderr: str = ""
+}
+
+priv struct CliError {
+    priv message: str
+}
+
+priv fn problem(message: str) -> CliError {
+    CliError { message: message.clone() }
+}
+
+/// Accept arguments after the executable name. No terminating process calls.
+pub fn run_cli_args(args: [str]) -> CliReply needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        let opts = parse_args(args)?
+        dispatch(opts)?
+    } catch {
+        CliError { message } => {
+            if args.len() > 0 && args[0] == "plugin" && (args.any { a => a == "--json" }) {
+                return CliReply { code: 1u8, stdout: bc_engine.err_json("plugin", message) }
+            }
+            CliReply { code: 1u8, stderr: message }
+        }
+    }
+}
+
+/// Keep stdout machine readable even on script errors and parameter warnings.
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    let reply = run_cli_args(args.view_of())
+    if !reply.stderr.is_empty() {
+        std.sys.Stdio.eprintln(reply.stderr)
+    }
+    if !reply.stdout.is_empty() {
+        try {
+            std.sys.Stdio.write_out(reply.stdout)?
+            if !reply.stdout.ends_with("\n") {
+                std.sys.Stdio.write_out("\n")?
+            }
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln(e.kind.message())
+                return 1u8
+            }
+        }
+    }
+    reply.code
+}

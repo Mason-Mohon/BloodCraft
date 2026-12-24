@@ -1,0 +1,332 @@
+namespace bloodcraft_cli
+
+priv const BOX_SCRIPT: str = "[{\"command\":\"parameters.add\",\"params\":{\"name\":\"L\",\"expression\":2}},{\"command\":\"solid.box\",\"params\":{\"name\":\"Block\",\"length\":\"L\",\"width\":3,\"height\":4}}]"
+
+test "version help aliases and MIT notice" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        for flag in ["version", "-V", "--version"] {
+            let reply = run_cli_args([flag.clone()])
+            assert reply.code == 0 && reply.stdout == "bloodcraft-cli 0.71.0-blood"
+        }
+        assert run_cli_args([]).stdout == USAGE
+        for flag in ["help", "--help", "-h"] {
+            let r = run_cli_args([flag.clone()])
+            assert r.code == 0 && r.stdout.contains("export-snapshot") && r.stdout.contains("bench-agent")
+        }
+        assert run_cli_args(["licences"]).stdout.contains("Copyright (c) 2026 Mason Mohon")
+        assert run_cli_args(["licenses"]).stdout.contains("MIT License")
+    }
+}
+
+test "commands preserve catalog bytes and schema selection" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let all = run_cli_args(["commands", "--schemas"])
+        assert all.code == 0 && all.stdout == bc_catalog.commands_json(.None, true)
+        assert std.json.Value.parse(all.stdout)?.len() == 1223
+        let filtered = run_cli_args(["commands", "solid.box"])
+        assert filtered.stdout.contains("solid.box") && !filtered.stdout.contains("\"input\":")
+        assert run_cli_args(["commands", "solid.box", "--schemas"]).stdout.contains("\"input\":{")
+        let one = run_cli_args(["commands", "--id", "solid.box"])
+        assert field_text(std.json.Value.parse(one.stdout)?, "id") == "solid.box"
+        assert one.stdout.contains("\"input\":{")
+        assert run_cli_args(["commands", "--id", "bad.id"]).code == 1
+    }
+}
+
+test "skill guides and unknown files" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let list = run_cli_args(["skill"])
+        assert list.code == 0
+        for guide in bc_catalog.all_skills() {
+            assert list.stdout.contains(guide.name) && list.stdout.contains(guide.summary)
+            assert run_cli_args(["skill", guide.name.clone(), guide.file.clone()]).stdout == guide.body
+        }
+        assert run_cli_args(["skill", "solidcraft-modeling"]).stdout.contains("Modeling Guide")
+        assert run_cli_args(["skill", "solidcraft-modeling", "missing.md"]).code == 1
+        assert !run_cli_args(["skill", "missing"]).stderr.is_empty()
+    }
+}
+
+test "exec saves a design and accepts a starting document" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let box = run_cli_args(["exec", "solid.box", "--save", "/one.bcx"])
+        assert box.code == 0 && box.stdout.contains("\"volume\":1000")
+        let sphere = run_cli_args(["exec", "--in", "/one.bcx", "solid.sphere", "{\"radius\":2}", "--save", "/two.json"])
+        assert sphere.code == 0 && sphere.stdout.contains("\"body_count\":2")
+        let eval = run_cli_args(["eval", "/two.json"])
+        assert eval.code == 0 && eval.stdout.contains("\"feature_count\":2") && eval.stdout.contains("\"measure\":")
+        assert run_cli_args(["inspect", "/two.json"]).stdout == eval.stdout
+        assert run_cli_args(["exec", "no.such"]).code == 1
+        assert run_cli_args(["exec", "solid.box", "{"]).code == 1
+    }
+}
+
+test "run steps override precedence and results with timing" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        write_file("/box.json", "{\"steps\":$BOX_SCRIPT,\"version\":1}")?
+        write_file("/params.json", "{\"L\":\"4\"}")?
+        let r = run_cli_args(["run", "/box.json", "--param", "L=5", "--params-file", "/params.json", "--timings", "--results", "--save", "/doc.bcx"])
+        assert r.code == 0 && r.stdout.contains("\"volume\":60")
+        let report_json = std.json.Value.parse(r.stdout)?
+        assert report_json.get("results")?.len() == 2
+        assert report_json.get("timings")?.len() == 2
+        assert report_json.get("total_ms")?.is_number()
+        let saved = run_cli_args(["eval", "/doc.bcx", "--param", "L=7", "--json-out", "/report.json", "--quiet"])
+        assert saved.code == 0 && saved.stdout.is_empty()
+        assert utf8(read_file("/report.json")?.view_of())?.contains("\"volume\":84")
+        write_file("/change.json", "[{\"command\":\"parameters.change\",\"params\":{\"name\":\"L\",\"expression\":8}}]")?
+        let changed = run_cli_args(["run", "/change.json", "--in", "/doc.bcx", "--param", "L=6"])
+        assert changed.stdout.contains("\"volume\":96")
+    }
+}
+
+test "run reads stdin and writes real multi format exports" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(BOX_SCRIPT)
+        let r = run_cli_args(["run", "-", "--quiet", "--out", "/a.step", "--out", "/a.stl", "--out", "/a.3mf", "--out", "/a.obj", "--out", "/a.glb"])
+        assert r.code == 0 && r.stdout.is_empty()
+        assert utf8(read_file("/a.step")?.view_of())?.contains("ISO-10303-21")
+        assert bc_io_mesh.import_stl(read_file("/a.stl")?.view_of())?.tri_count() == 12
+        assert bc_io_mesh.import_3mf(read_file("/a.3mf")?.view_of())?.len() == 1
+        assert bc_io_mesh.import_glb(read_file("/a.glb")?.view_of())?.len() == 1
+        assert bc_io_mesh.import_obj(utf8(read_file("/a.obj")?.view_of())?)?.len() == 1
+        assert run_cli_args(["eval", "/a.step"]).stdout.contains("\"body_count\":1")
+    }
+}
+
+test "CAD script interpreter and traced overrides use live geometry" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let source = "parameters.add({name:'L',expression:2}); solid.box({length:'L',width:3,height:4});"
+        write_file("/free.ts", "solid.box({length:'L',width:2,height:3});")?
+        assert run_cli_args(["run", "/free.ts", "--param", "L=7"]).stdout.contains("\"volume\":42")
+        for path in ["/a.ts", "/a.js", "/a.bc"] {
+            write_file(path, source)?
+            assert run_cli_args(["run", path.clone()]).stdout.contains("\"volume\":24")
+            let traced = run_cli_args(["run", path.clone(), "--results", "--timings", "--param", "L=6"])
+            assert traced.code == 0 && traced.stdout.contains("\"volume\":72")
+            assert std.json.Value.parse(traced.stdout)?.get("results")?.len() == 2
+        }
+    }
+}
+
+test "script failures never write designs even with allow errors" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        write_file("/steps.json", "[{\"command\":\"solid.box\"},{\"command\":\"bad.command\"}]")?
+        let r = run_cli_args(["run", "/steps.json", "--allow-errors", "--save", "/bad.bcx", "--results", "--json-out", "/err.json"])
+        assert r.code == 1 && r.stdout.is_empty()
+        assert (try std.sys.Fs.read("/bad.bcx")) is .Err(_)
+        let detail = std.json.Value.parse_bytes(read_file("/err.json")?.view_of())?
+        assert detail.get("results")?.len() == 1
+        assert field_text(detail.get("error")?, "command") == "bad.command"
+        write_file("/steps.json", "[{\"command\":\"solid.box\",\"params\":{\"typo\":2}}]")?
+        assert run_cli_args(["run", "/steps.json", "--param-check", "strict"]).code == 1
+        let warn = run_cli_args(["run", "/steps.json", "--param-check", "warn"])
+        assert warn.code == 0 && !warn.stderr.is_empty()
+        write_file("/steps.json", "{}")?
+        assert run_cli_args(["run", "/steps.json"]).code == 1
+    }
+}
+
+test "drawing check counts findings and filters by name or id" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        write_file("/a.json", BOX_SCRIPT)?
+        assert run_cli_args(["check", "/a.json"]).stdout == "{\"drawings\":[],\"findings\":0}"
+        write_file("/a.json", "[{\"command\":\"drawing.create\",\"params\":{\"name\":\"Plan\"}}]")?
+        let bad = run_cli_args(["check", "/a.json", "--drawing", "Plan", "--sheet", "1"])
+        assert bad.code == 1 && bad.stdout.contains("empty_sheet")
+        let file = run_cli_args(["check", "/a.json", "--drawing", "1", "--sheet", "Sheet 1", "--json-out", "/checks.json"])
+        assert file.code == 1 && file.stdout.is_empty()
+        assert utf8(read_file("/checks.json")?.view_of())? == bad.stdout
+        assert !run_cli_args(["check", "/a.json", "--sheet", "other"]).stderr.is_empty()
+    }
+}
+
+priv fn assert_png(data: [u8]) {
+    assert data.len() > 64
+    assert std.bytes.load_u32_be(data, 0) == 0x89504e47u32
+    assert std.bytes.load_u32_be(data, 4) == 0x0d0a1a0au32
+    assert std.bytes.load_u32_be(data, 16) == 80u32
+    assert std.bytes.load_u32_be(data, 20) == 60u32
+    let i: u64 = 8
+    while i + 12 <= data.len() {
+        let end = i + 8 + std.bytes.load_u32_be(data, i).to_u64()
+        assert end + 4 <= data.len()
+        assert std.hash.crc32(data[(i + 4)..end]) == std.bytes.load_u32_be(data, end)
+        i = end + 4
+    }
+    assert i == data.len() && std.bytes.load_u32_be(data, i - 8) == 0x49454e44u32
+}
+
+test "snapshot and studio render write distinct valid PNGs" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        write_file("/a.json", BOX_SCRIPT)?
+        let shot = run_cli_args(["snapshot", "/a.json", "--out", "/s.png", "--width", "80", "--height", "60", "--view", "iso", "--section", "z=2,flip", "--theme", "light", "--no-grid", "--no-axes"])
+        assert shot.code == 0 && shot.stdout.contains("\"width\":80")
+        let studio_reply = run_cli_args(["render", "/a.json", "--out", "/r.png", "--width", "80", "--height", "60", "--samples", "1", "--max-depth", "2", "--tone-map", "reinhard", "--seed", "2", "--exposure", "-1"])
+        assert studio_reply.code == 0 && studio_reply.stdout.contains("\"bytes\":")
+        let a = read_file("/s.png")?
+        let b = read_file("/r.png")?
+        assert_png(a.view_of())
+        assert_png(b.view_of())
+        assert a != b
+        assert run_cli_args(["render", "/a.json", "--out", "/p.png", "--width", "80", "--height", "60", "--samples", "1"]).code == 0
+        assert_png(read_file("/p.png")?.view_of())
+    }
+}
+
+test "benchmark replay textconv and deterministic CADIR exchange" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let b = run_cli_args(["bench-agent", "--scale", "0.8", "--save", "/a.bcx", "--script-out", "/build.json"])
+        assert b.code == 0 && b.stdout.contains("\"bodies\":2") && b.stdout.contains("\"faces\":")
+        let original = run_cli_args(["run", "/a.bcx"])
+        assert original.code == 0 && original.stdout == run_cli_args(["run", "/build.json"]).stdout
+        let script = run_cli_args(["script", "/a.bcx", "--out", "/again.json"])
+        assert script.code == 0 && script.stdout.is_empty()
+        assert run_cli_args(["script", "/a.bcx"]).stdout.contains("solid.shell")
+        assert run_cli_args(["run", "/again.json"]).stdout == original.stdout
+        assert run_cli_args(["textconv", "/a.bcx"]).stdout.contains("Timeline")
+        let binary: Vec<u8> = [255, 0, 192]
+        std.sys.Fs.write("/raw", binary)?
+        let summary = run_cli_args(["textconv", "/raw"])
+        assert summary.code == 0 && summary.stdout.contains("3 bytes") && summary.stdout.contains("FNV")
+        for path in ["/one.json", "/two.json"] {
+            assert run_cli_args(["export-snapshot", "/a.bcx", "--record", "--out", path.clone()]).code == 0
+        }
+        let one = read_file("/one.json")?
+        assert one == read_file("/two.json")?
+        assert bc_io_cad.import_exchange_snapshot_json(utf8(one.view_of())?)?.bodies.len() == 2
+    }
+}
+
+test "mcp setup and live stdio transport" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let config = run_cli_args(["mcp", "setup", "--dry-run", "--client", "codex", "--live"])
+        assert config.code == 0 && config.stdout.contains("bloodcraft-cli") && config.stdout.contains("--headless")
+        assert run_cli_args(["mcp", "install"]).stdout == config.stdout
+        std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n")
+        let r = run_cli_args(["mcp", "--headless", "--all-tools", "--allow-path", "/data", "--structured", "--step-mode"])
+        assert r.code == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("serverInfo") && out.contains("call_command") && out.contains("tools")
+    }
+}
+
+test "plugin checks manifest rejection and metered Wasm" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let json = "{\"id\":\"demo\",\"name\":\"Demo\",\"version\":\"1.0.0\",\"entry_wasm\":\"demo.wasm\"}"
+        write_file("/manifest.json", json)?
+        assert run_cli_args(["plugin", "check", "/manifest.json", "--json"]).stdout.contains("\"ok\":true")
+        let wasm: Vec<u8> = [0,97,115,109,1,0,0,0,1,4,1,96,0,0,3,2,1,0,7,7,1,3,114,117,110,0,0,10,5,1,3,0,1,11]
+        std.sys.Fs.write("/demo.wasm", wasm)?
+        let r = run_cli_args(["plugin", "test", "/", "--json"])
+        assert r.code == 0 && r.stdout.contains("fuel_used")
+        write_file("/demo.wasm", "invalid")?
+        assert run_cli_args(["plugin", "test", "/manifest.json"]).code == 1
+        write_file("/manifest.json", std.text.replace(json, "}", ",\"permissions\":[\"net\"]}"))?
+        let bad = run_cli_args(["plugin", "check", "/manifest.json", "--json"])
+        assert bad.code == 1 && bad.stdout.contains("net")
+    }
+}
+
+test "reject bad arguments and missing inputs" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        assert run_cli_args(["no-such-command"]).code == 1
+        assert run_cli_args(["run"]).code == 1
+        assert run_cli_args(["run", "/missing.json"]).code == 1
+        assert run_cli_args(["exec", "--save"]).code == 1
+        assert run_cli_args(["snapshot", "/in.json"]).code == 1
+        assert run_cli_args(["render", "/in.json", "--x"]).code == 1
+        assert run_cli_args(["bench-agent", "--scale", "0"]).code == 1
+        assert run_cli_args(["mcp", "other"]).code == 1
+        write_file("/a.json", "[]")?
+        assert run_cli_args(["run", "/a.json", "--param", "oops"]).code == 1
+        assert run_cli_args(["run", "/a.json", "--out", "/out.unknown"]).code == 1
+        assert run_cli_args(["snapshot", "/a.json", "--out", "/s.png", "--height", "0"]).code == 1
+        assert run_cli_args(["render", "/a.json", "--out", "/s.png", "--tone-map", "unknown"]).code == 1
+    }
+}
+
+test "CLI adapters export and reload mesh containers and all document aliases" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        write_file("/input.json", BOX_SCRIPT)?
+        for ext in ["fcstd", "3dm", "vrml", "wrl", "cadir", "bcx", "json", "sc", "stp", "igs", "iges", "ply", "usd", "usda"] {
+            let path = "/part.$ext"
+            let r = run_cli_args(["run", "/input.json", "--out", path.clone()])
+            assert r.code == 0
+            let imported = run_cli_args(["run", path.clone()])
+            assert imported.code == 0 && imported.stdout.contains("\"body_count\":1")
+        }
+        let other = run_cli_args(["run", "/input.json", "--out", "/a.gltf", "--out", "/a.dxf", "--out", "/a.pdf", "--out", "/a.svg"])
+        assert other.code == 0
+        let gltf = std.json.Value.parse_bytes(read_file("/a.gltf")?.view_of())?
+        assert field_text(gltf.get("buffers")?.at(0)?, "uri").starts_with("data:application/octet-stream;base64,")
+        assert utf8(read_file("/a.svg")?.view_of())?.contains("<svg")
+        assert utf8(read_file("/a.dxf")?.view_of())?.contains("ENTITIES")
+        assert std.bytes.load_u32_be(read_file("/a.pdf")?.view_of(), 0) == 0x25504446u32
+    }
+}
+
+test "failed timeline features block writes until explicitly allowed" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        write_file("/box.json", BOX_SCRIPT)?
+        assert run_cli_args(["run", "/box.json", "--save", "/part.bcx"]).code == 0
+        assert run_cli_args(["run", "/part.bcx", "--param", "L=-1", "--out", "/bad.json"]).code == 1
+        assert (try std.sys.Fs.read("/bad.json")) is .Err(_)
+        let allowed = run_cli_args(["eval", "/part.bcx", "--param", "L=-1", "--allow-errors"])
+        assert allowed.code == 0 && allowed.stdout.contains("\"status\":\"failed\"")
+        write_file("/fail.ts", "no.such({})")?
+        assert run_cli_args(["run", "/fail.ts", "--allow-errors"]).code == 1
+        write_file("/fail.ts", "solid.box({length:-1}); measure();")?
+        assert run_cli_args(["run", "/fail.ts"]).code == 1
+    }
+}
+
+test "native documents retain drawing checks across saves" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        write_file("/draw.json", "[{\"command\":\"drawing.create\",\"params\":{\"name\":\"Detail\"}},{\"command\":\"drawing.sheet.add\",\"params\":{\"name\":\"Detail B\"}}]")?
+        let checked = run_cli_args(["check", "/draw.json", "--sheet", "Detail B"])
+        assert checked.code == 1 && checked.stdout.contains("empty_sheet")
+        assert run_cli_args(["run", "/draw.json", "--save", "/sheet.bcx"]).code == 0
+        let saved = run_cli_args(["check", "/sheet.bcx", "--drawing", "Detail", "--sheet", "Detail B"])
+        assert saved.stdout == checked.stdout
+    }
+}
+
+test "script replay preserves sketch profiles moves and parameter overrides" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let src = "[
+            {\"command\":\"parameters.add\",\"params\":{\"name\":\"H\",\"expression\":5}},
+            {\"command\":\"sketch.create\",\"params\":{\"plane\":\"XY\",\"name\":\"Outline\"}},
+            {\"command\":\"sketch.line\",\"params\":{\"points\":[[0,0],[10,0],[10,8],[0,8]],\"closed\":true}},
+            {\"command\":\"sketch.auto_constrain\"},
+            {\"command\":\"sketch.solve\"},
+            {\"command\":\"sketch.finish\"},
+            {\"command\":\"solid.extrude\",\"params\":{\"name\":\"Plate\",\"sketch\":\"Outline\",\"distance\":\"H\"}},
+            {\"command\":\"solid.move\",\"params\":{\"body\":\"Plate\",\"translate\":[1,2,3]}}
+        ]"
+        write_file("/sketch.json", src)?
+        let initial = run_cli_args(["run", "/sketch.json", "--save", "/plate.bcx"])
+        assert initial.code == 0 && initial.stdout.contains("\"volume\":400")
+        let script = run_cli_args(["script", "/plate.bcx"])
+        assert script.code == 0 && script.stdout.contains("solid.extrude") && script.stdout.contains("solid.move")
+        write_file("/replay.json", script.stdout)?
+        let again = run_cli_args(["run", "/replay.json"])
+        assert again.code == 0 && again.stdout == initial.stdout
+        let taller = run_cli_args(["run", "/replay.json", "--param", "H=10"])
+        assert taller.code == 0 && taller.stdout.contains("\"volume\":800")
+    }
+}
+
+test "plugin test meters infinite loops and rejects excessive linear memory" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        write_file("/manifest.json", "{\"id\":\"demo\",\"name\":\"Demo\",\"version\":\"1.0.0\",\"entry_wasm\":\"demo.wasm\"}")?
+        let endless: Vec<u8> = [0,97,115,109,1,0,0,0,1,4,1,96,0,0,3,2,1,0,7,7,1,3,114,117,110,0,0,10,9,1,7,0,3,64,12,0,11,11]
+        std.sys.Fs.write("/demo.wasm", endless)?
+        let timeout = run_cli_args(["plugin", "test", "/manifest.json", "--json"])
+        assert timeout.code == 1 && timeout.stdout.contains("fuel")
+        let memory: Vec<u8> = [0,97,115,109,1,0,0,0,5,4,1,0,129,2]
+        std.sys.Fs.write("/demo.wasm", memory)?
+        let limited = run_cli_args(["plugin", "test", "/manifest.json", "--json"])
+        assert limited.code == 1 && limited.stdout.contains("memory")
+    }
+}

@@ -1,0 +1,172 @@
+namespace bloodcraft_cli
+
+/// Keep the engine's file formats byte-identical. The four mesh containers
+/// below use its GLB payload or the same tessellated scene as the mesh codecs.
+priv fn export_design(s: bc_engine.Session, path: str) needs { std.sys.Fs } fails { CliError } {
+    let fmt = extension(path)
+    if fmt == "json" {
+        write_file(path, native_json(s))?
+        return
+    }
+    let doc = s.tabs[bc_engine.active_tab_index(s)].doc
+    let bytes = match fmt {
+        "vrml" => vrml(doc)
+        "fcstd" => freecad_archive(doc)?
+        "3dm" => rhino_meshes(doc)?
+        _ => {
+            let format = if fmt == "gltf" { "glb" } else { fmt.clone() }
+            let data = try { bc_engine.export_format_bytes(s, format, .None)? } catch {
+                e => fail problem("$path: ${e.message}")
+            }
+            if fmt == "gltf" { inline_gltf(data.view_of())? } else { data }
+        }
+    }
+    write_file(path, bytes.view_of())?
+}
+
+/// The GLB writer emits one BIN chunk. Give its buffer a data URI for .gltf
+/// so the requested path is a self-contained file.
+priv fn inline_gltf(glb: [u8]) -> Vec<u8> fails { CliError } {
+    if glb.len() < 28 { fail problem("Incomplete GLB") }
+    let end = 20 + std.bytes.load_u32_le(glb, 12).to_u64()
+    if end + 8 > glb.len() { fail problem("Invalid GLB chunk size") }
+    let text = utf8(glb[20..end])?
+    let .Ok(split) = try std.text.split_once(text, "\"buffers\":[{") else { fail problem("GLB has no buffer") }
+    let out = std.bytes.Bytes.new()
+    out.push_str(split.before)
+    out.push_str("\"buffers\":[{\"uri\":\"data:application/octet-stream;base64,")
+    out.push_str(bc_mcp_proto.base64_encode(glb[(end + 8)..glb.len()]))
+    out.push_str("\",")
+    out.push_str(split.after)
+    out.into_vec()
+}
+
+priv fn vrml(doc: bc_doc.Document) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("#VRML V2.0 utf8\n")
+    for body in doc.bodies {
+        let mesh = body.solid.mesh
+        out.push_str("Shape { geometry IndexedFaceSet {\ncoord Coordinate { point [\n")
+        for p in mesh.positions {
+            bc_engine.push_f64_json(mut out, p.x)
+            out.push_byte(' ')
+            bc_engine.push_f64_json(mut out, p.y)
+            out.push_byte(' ')
+            bc_engine.push_f64_json(mut out, p.z)
+            out.push_str(",\n")
+        }
+        out.push_str("] }\ncoordIndex [\n")
+        for i in 0..mesh.indices.len() {
+            out.push_u64(mesh.indices[i].to_u64())
+            out.push_str(if i % 3 == 2 { ", -1,\n" } else { ", " })
+        }
+        out.push_str("] } }\n")
+    }
+    out.into_vec()
+}
+
+priv fn put_point(mut out: std.bytes.Bytes, p: bc_math.Vec3) {
+    out.push_u32_le(p.x.to_f32().to_bits())
+    out.push_u32_le(p.y.to_f32().to_bits())
+    out.push_u32_le(p.z.to_f32().to_bits())
+}
+
+/// FreeCAD's binary mesh stores a neighbouring triangle for each directed
+/// edge. Weld shared positions before computing those links.
+priv fn freecad_mesh(mesh: bc_geom.TriMesh) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(0xa0b0c0d0u32)
+    out.push_u32_le(65536u32)
+    for _ in 0..51 { out.push_str("MESH-") }
+    out.push_byte('\n')
+    out.push_u32_le(mesh.positions.len().to_u32())
+    out.push_u32_le(mesh.tri_count().to_u32())
+    for p in mesh.positions { put_point(mut out, p) }
+    let directed: Map<u64, u32> = Map.new()
+    for i in 0..mesh.indices.len() {
+        let a = mesh.indices[i].to_u64()
+        let b = mesh.indices[3 * (i / 3) + (i + 1) % 3].to_u64()
+        directed.insert((a << 32) | b, (i / 3).to_u32())
+    }
+    for t in 0..mesh.tri_count() {
+        for j in 0..3 { out.push_u32_le(mesh.indices[3 * t + j]) }
+        for j in 0..3 {
+            let a = mesh.indices[3 * t + j].to_u64()
+            let b = mesh.indices[3 * t + (j + 1) % 3].to_u64()
+            out.push_u32_le(directed.get_cloned((b << 32) | a) ?? 0xffffffffu32)
+        }
+    }
+    let box = mesh.aabb()
+    for x in [box.min.x, box.max.x, box.min.y, box.max.y, box.min.z, box.max.z] {
+        out.push_u32_le(x.to_f32().to_bits())
+    }
+    out.into_vec()
+}
+
+/// Store uncompressed ZIP members with fixed timestamps. The workspace ZIP
+/// helpers are package-private. Reject values that would require ZIP64.
+priv fn archive(entries: [(str, Vec<u8>)]) -> Vec<u8> fails { CliError } {
+    if entries.len() >= 65535 { fail problem("Too many archive members") }
+    let out = std.bytes.Bytes.new()
+    let directory = std.bytes.Bytes.new()
+    for (name, data) in entries {
+        let offset = out.len()
+        if offset + data.len() + directory.len() + 2 * name.len() + 100 >= 4294967295u64 {
+            fail problem("Archive exceeds ZIP32 size")
+        }
+        let common = std.bytes.Bytes.new()
+        common.push_u16_le(20u16)
+        common.push_u32_le(0u32)
+        common.push_u32_le(0x00210000u32)
+        common.push_u32_le(std.hash.crc32(data.view_of()))
+        common.push_u32_le(data.len().to_u32())
+        common.push_u32_le(data.len().to_u32())
+        common.push_u16_le(name.len().to_u16())
+        common.push_u16_le(0u16)
+        out.push_u32_le(0x04034b50u32)
+        out.push_bytes(common.view_of())
+        out.push_str(name)
+        out.push_bytes(data.view_of())
+        directory.push_u32_le(0x02014b50u32)
+        directory.push_u16_le(20u16)
+        directory.push_bytes(common.view_of())
+        directory.push_u64_le(0u64)
+        directory.push_u16_le(0u16)
+        directory.push_u32_le(offset.to_u32())
+        directory.push_str(name)
+    }
+    let start = out.len()
+    out.push_bytes(directory.view_of())
+    out.push_u32_le(0x06054b50u32)
+    out.push_u32_le(0u32)
+    out.push_u16_le(entries.len().to_u16())
+    out.push_u16_le(entries.len().to_u16())
+    out.push_u32_le(directory.len().to_u32())
+    out.push_u32_le(start.to_u32())
+    out.push_u16_le(0u16)
+    out.into_vec()
+}
+
+/// FreeCAD reads Mesh::Feature objects. Include the STL representation for
+/// bc_io_cad, whose FCStd reader handles embedded meshes but not BMS.
+priv fn freecad_archive(doc: bc_doc.Document) -> Vec<u8> fails { CliError } {
+    let n = doc.bodies.len()
+    let xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<Document SchemaVersion=\"4\" FileVersion=\"1\"><Properties Count=\"0\"/><Objects Count=\"$n\">"
+    let entries: Vec<(str, Vec<u8>)> = []
+    for i in 0..n {
+        xml.push("<Object type=\"Mesh::Feature\" name=\"Mesh$i\" id=\"${i + 1}\"/>")
+    }
+    xml.push("</Objects><ObjectData Count=\"$n\">")
+    for i in 0..n {
+        xml.push("<Object name=\"Mesh$i\"><Properties Count=\"1\"><Property name=\"Mesh\" type=\"Mesh::PropertyMeshKernel\"><Mesh file=\"Mesh$i.bms\"/></Property></Properties></Object>")
+    }
+    xml.push("</ObjectData></Document>\n")
+    let raw: [u8] = xml
+    entries.push(("Document.xml", raw.to_vec()))
+    for i in 0..n {
+        let m = doc.bodies[i].solid.mesh.weld_vertices(1.0e-7)
+        entries.push(("Mesh$i.bms", freecad_mesh(m)))
+        entries.push(("Mesh$i.stl", bc_io_mesh.export_stl_binary(m, doc.bodies[i].name)))
+    }
+    archive(entries.view_of())?
+}

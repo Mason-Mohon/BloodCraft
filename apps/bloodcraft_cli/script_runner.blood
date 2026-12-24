@@ -1,0 +1,288 @@
+namespace bloodcraft_cli
+
+/// Both script languages share step semantics. Overrides for parameters
+/// declared by the script are consumed on the first add, never on change.
+priv struct Run {
+    priv session: bc_engine.Session
+    priv pending: Map<str, str> = Map.new()
+    priv results: Vec<str> = []
+    priv timings: Vec<str> = []
+    priv warnings: str = ""
+    priv index: u64 = 0
+    priv command: str = ""
+    priv check: str = "off"
+    priv collect_results: bool = false
+    priv collect_timings: bool = false
+}
+
+priv fn elapsed_ms(start: u64) -> f64 {
+    (std.perf.now_ns() - start).to_f64() / 1_000_000.0
+}
+
+priv fn field_text(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(f) { return f.as_str() ?? "" }
+    ""
+}
+
+priv fn overrides(o: Options) -> Vec<(str, str)> needs { std.sys.Fs } fails { CliError } {
+    let pairs: Vec<(str, str)> = []
+    if o.flags.get_view("--params-file") is .Some(path) {
+        let data = read_file(path)?
+        let obj = parse_json(utf8(data.view_of())?)?
+        let .Object { keys, values } = obj else { fail problem("Expected a JSON object in $path") }
+        for i in 0..keys.len() {
+            let key = keys.get(i)
+            let v = values.get(i)
+            if !v.is_str() && !v.is_number() { fail problem("Invalid expression for $key") }
+            pairs.push((key.clone(), v.as_str() ?? v.encode()))
+        }
+    }
+    for spec in o.params {
+        let .Ok(pair) = try std.text.split_once(spec, "=") else { fail problem("Expected --param NAME=EXPR") }
+        pairs.push((pair.before.trim(), pair.after.trim()))
+    }
+    pairs
+}
+
+priv fn decode_steps(root: std.json.Value) -> Vec<bc_engine.BatchStep> fails { CliError } {
+    let .List { items } = root else { fail problem("Expected a JSON command array or a steps array") }
+    let steps: Vec<bc_engine.BatchStep> = []
+    for i in 0..items.len() {
+        let item = items.get(i)
+        let cmd = field_text(item, "command")
+        if cmd.is_empty() { fail problem("Missing command at step $i") }
+        let params = "{}"
+        if item.get_view("params") is .Some(v) {
+            if !v.is_object() { fail problem("Expected an object for step $i params") }
+            params = v.encode()
+        }
+        steps.push(bc_engine.BatchStep { command: cmd, params_json: move params })
+    }
+    steps
+}
+
+priv fn encode_steps(steps: [bc_engine.BatchStep]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0..steps.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"command\":")
+        std.json.push_str(mut out, steps[i].command)
+        out.push_str(",\"params\":")
+        out.push_str(steps[i].params_json)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+priv fn evaluate_input(mut run: Run, o: Options) needs { std.sys.Stdio, std.sys.Fs } fails { CliError } {
+    run.collect_results = o.flags.contains("--results")
+    run.collect_timings = o.flags.contains("--timings")
+    run.check = o.flags.get_cloned("--param-check") ?? "off"
+    if run.check != "off" && run.check != "warn" && run.check != "strict" {
+        fail problem("--param-check must be off, warn or strict")
+    }
+    let steps: Vec<bc_engine.BatchStep> = []
+    let source: Option<str> = .None
+    if !o.positional.is_empty() {
+        let path = o.positional[0]
+        let bytes = read_input(path)?
+        let ext = if path == "-" { "json" } else { extension(path) }
+        if ext == "ts" || ext == "js" || ext == "bc" {
+            source = .Some(utf8(bytes.view_of())?)
+        } else if ext == "json" {
+            let text = utf8(bytes.view_of())?
+            let root = parse_json(text)?
+            if root.get_view("steps") is .Some(list) {
+                steps = decode_steps(list)?
+            } else if root.get_view("schema_version").is_some() {
+                if o.flags.contains("--in") { fail problem("A second design would replace --in") }
+                open_native(mut run.session, text, root)?
+            } else {
+                steps = decode_steps(root)?
+            }
+        } else {
+            load_design(mut run.session, path, bytes.view_of())?
+        }
+    }
+    // Native seeds in reconstructed scripts must precede parameter changes.
+    if !steps.is_empty() && steps[0].command == "file.open" {
+        let _ = execute_step(mut run, steps[0].command, steps[0].params_json)?
+    }
+    let declared: Set<str> = Set.new()
+    for step in steps {
+        if step.command == "parameters.add" {
+            declared.insert(field_text(parse_json(step.params_json)?, "name"))
+        }
+    }
+    for (name, expr) in overrides(o)? {
+        if name.trim_view().is_empty() || expr.trim_view().is_empty() { fail problem("Expected NAME=EXPR") }
+        let idx = bc_engine.active_tab_index(run.session)
+        let exists = run.session.tabs[idx].doc.params.contains(name)
+        if !exists && declared.contains(name) {
+            run.pending.insert(name.clone(), expr.clone())
+            continue
+        }
+        // Script declarations may be computed at runtime. Seed free inputs
+        // now, and let the first dynamic declaration consume the override.
+        let dynamic = source.is_some() && (!exists || run.pending.contains(name))
+        if dynamic { run.pending.insert(name.clone(), expr.clone()) }
+        let cmd = if exists { "parameters.change" } else { "parameters.add" }
+        let params = "{\"name\":${std.json.encode(name)},\"expression\":${std.json.encode(expr)}}"
+        let reply = bc_engine.execute(mut run.session, cmd, params, false)
+        if !reply.ok {
+            // A dependent expression may only resolve after earlier script adds.
+            if dynamic && !exists { continue }
+            fail problem(reply.error ?? "Invalid parameter override")
+        }
+    }
+    let first = run.index
+    for i in first..steps.len() {
+        let _ = execute_step(mut run, steps[i].command, steps[i].params_json)?
+    }
+    if source is .Some(text) {
+        run.command = "run_script"
+        // measure() counts as a command but bypasses the engine step log.
+        // Trace those scripts directly so missing dispatches remain detectable.
+        if run.pending.is_empty() && !run.collect_results && !run.collect_timings && run.check == "off" && !text.contains("measure") {
+            let start = run.session.step_log.len()
+            let reply = bc_engine.run_cad_script(mut run.session, text, bc_script.ScriptLimits.default())
+            if !reply.ok { fail problem(reply.error ?? "Script failed") }
+            let summary = parse_json(reply.result_json)?
+            let .Some(count) = summary.get_view("commands_run") else { fail problem("Missing script command count") }
+            if count.as_u64() != .Some(run.session.step_log.len() - start) {
+                fail problem("Script invoked an unknown command or invalid command parameters")
+            }
+            for i in start..run.session.step_log.len() {
+                let log = run.session.step_log[i]
+                if log.contains(": error: ") { fail problem(log) }
+            }
+        } else {
+            traced_script(mut run, text)?
+        }
+    }
+    if !run.pending.is_empty() {
+        let idx = bc_engine.active_tab_index(run.session)
+        let missing = ""
+        run.pending.for_each { key, _ =>
+            if !run.session.tabs[idx].doc.params.contains(key) { missing = key.clone() }
+        }
+        if !missing.is_empty() { fail problem("Unresolved parameter override '$missing'") }
+    }
+}
+
+/// Match the catalog's expression convention. Numeric slots also accept
+/// strings, since their values may depend on document parameters.
+priv fn contract_issue(cmd: str, params: std.json.Value) -> Option<str> {
+    let .Some(meta) = bc_catalog.find_by_id(cmd) else { return .None }
+    let .Ok(schema) = try std.json.Value.parse(meta.input_schema) else { return .None }
+    if schema.get_view("required") is .Some(required) && required is .List { items } {
+        for i in 0..items.len() {
+            let key = items.get(i).as_str() ?? ""
+            if params.get_view(key).is_none() { return .Some("missing '$key'") }
+        }
+    }
+    let .Some(props) = schema.get_view("properties") else { return .None }
+    if params is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let key = keys.get(i)
+            let v = values.get(i)
+            let .Some(rule) = props.get_view(key) else { return .Some("unknown parameter '$key'") }
+            let kind = field_text(rule, "type")
+            let valid = match kind {
+                "number" | "integer" => v.is_number() || v.is_str()
+                "string" => v.is_str()
+                "boolean" => v.is_bool()
+                "array" => v.is_array()
+                "object" => v.is_object()
+                _ => true
+            }
+            if !valid { return .Some("'$key' must be $kind") }
+        }
+    }
+    .None
+}
+
+priv fn execute_step(mut run: Run, cmd: str, params: str) -> str fails { CliError } {
+    run.command = cmd.clone()
+    let start = std.perf.now_ns()
+    let json = params.clone()
+    let dispatch_id = cmd.clone()
+    if cmd == "parameters.add" && !run.pending.is_empty() {
+        let obj = parse_json(params)?
+        let name = field_text(obj, "name")
+        if run.pending.remove(name) is .Some(expr) {
+            if run.session.tabs[bc_engine.active_tab_index(run.session)].doc.params.contains(name) {
+                dispatch_id = "parameters.change"
+            }
+            let updated = std.json.object()
+            if obj is .Object { keys, values } {
+                for i in 0..keys.len() {
+                    let key = keys.get(i)
+                    if key != "expression" && key != "expr" && key != "value" {
+                        updated.push(key, values.get(i))
+                    }
+                }
+            }
+            updated.push("expression", .Str { value: expr })
+            json = updated.finish().encode()
+        }
+    }
+    if run.check != "off" {
+        if contract_issue(cmd, parse_json(json)?) is .Some(issue) {
+            let msg = "Step ${run.index} $cmd: $issue"
+            if run.check == "strict" { fail problem(msg) }
+            run.warnings.push("$msg\n")
+        }
+    }
+    let reply = bc_engine.execute(mut run.session, dispatch_id, json, false)
+    if !reply.ok {
+        let reason = reply.error ?? "Command failed"
+        fail problem("Step ${run.index} $cmd: $reason")
+    }
+    record_step(mut run, cmd, reply.result_json, start)
+    reply.result_json
+}
+
+priv fn record_step(mut run: Run, cmd: str, result: str, start: u64) {
+    if run.collect_timings {
+        let ms = elapsed_ms(start)
+        run.timings.push("{\"index\":${run.index},\"command\":${std.json.encode(cmd)},\"ms\":${std.json.encode(ms)}}")
+    }
+    if run.collect_results { run.results.push(result.clone()) }
+    run.index += 1
+}
+
+/// The engine's normal script API returns one aggregate reply. Use its
+/// interpreter dispatch hook when the caller needs individual invocations.
+priv layer CliDispatch(move state: Shared<Mutex<Run>>): bc_script.CommandDispatch {
+    fn exec(cmd_id: str, params_json: str) -> str fails { bc_script.ScriptError } {
+        let reply: Result<str, CliError> = state.with_mutex { mut r => try execute_step(mut r, cmd_id, params_json) }
+        match reply {
+            .Ok(json) => json
+            .Err(e) => fail bc_script.ScriptError.new(0, 0, e.message)
+        }
+    }
+    fn measure(body_opt: Option<str>) -> str fails { bc_script.ScriptError } {
+        state.with_mutex { mut r =>
+            let start = std.perf.now_ns()
+            let json = bc_engine.measure_json(r.session, body_opt)
+            record_step(mut r, "measure", json, start)
+            json
+        }
+    }
+}
+
+priv fn traced_script(mut run: Run, source: str) fails { CliError } {
+    let state = Shared.new_mutex(run.clone())
+    let reader = state.share()
+    defer Shared.release_mutex(move reader)
+    let result: Result<bc_script.ScriptResult, bc_script.ScriptError> = provide {
+        CliDispatch(move state)
+    } {
+        try bc_script.run(source, bc_script.ScriptLimits.default())
+    }
+    run = reader.with_mutex { r => r.clone() }
+    if result is .Err(e) { fail problem("Script error at ${e.line}:${e.col}: ${e.message}") }
+}

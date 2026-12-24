@@ -25,5 +25,6 @@ Workspace {
         "apps/bloodcraft_web"
         "pkg/bc_mcp"
         "bench/bloodcraft_bench"
+        "apps/bloodcraft_cli"
     ]
 }

@@ -1,0 +1,205 @@
+namespace bloodcraft_cli
+
+priv const VERSION: str = "bloodcraft-cli 0.71.0-blood"
+priv const USAGE: str = "Usage: bloodcraft-cli COMMAND [OPTIONS]
+
+  version | --version | -V
+  help | --help | -h
+  commands [FILTER] [--schemas] [--id COMMAND]
+  skill [NAME [FILE]]
+  exec [--in FILE] [--save FILE] COMMAND [JSON-PARAMS]
+  run INPUT [--in FILE] [--out FILE]... [--save FILE] [--results] [--timings]
+            [--param-check off|warn|strict] [REPORT] [PARAMETERS]
+  eval | inspect INPUT [--in FILE] [REPORT] [PARAMETERS]
+  check INPUT [--drawing ID|NAME] [--sheet ID|NAME] [--json-out FILE]
+  snapshot INPUT [--in FILE] --out FILE.png [--width W] [--height H] [--view NAME]
+           [--no-grid] [--no-axes] [--section z=MM[,flip]] [--theme dark|light] [PARAMETERS]
+  render INPUT [--in FILE] --out FILE.png [--width W] [--height H] [--samples N]
+         [--max-depth N] [--seed N] [--exposure EV] [--tone-map reinhard|aces_fitted] [PARAMETERS]
+  script INPUT [--out FILE.json]
+  textconv FILE
+  export-snapshot INPUT --out FILE.json [--record] [PARAMETERS]
+  mcp [--headless] [--in FILE] [--allow-path DIR]... [--allow-any-path] [--compact]
+      [--structured] [--all-tools] [--step-mode] [--conjure] [--conjure-text-only]
+  mcp setup | install [--dry-run] [--client NAME] [--live]
+  plugin check | test PATH [--json]
+  bench-agent [--scale F] [--save FILE] [--script-out FILE]
+  licences | licenses
+
+INPUT       JSON steps, - for stdin, .ts/.js/.bc script, design or CAD file
+REPORT      [--quiet] [--json-out FILE] [--allow-errors]
+PARAMETERS  [--params-file FILE.json] [--param NAME=EXPR]..."
+
+/// The parser enforces option ownership and arity before touching any files.
+priv struct Options {
+    priv verb: str
+    priv positional: Vec<str> = []
+    priv flags: Map<str, str> = Map.new()
+    priv outputs: Vec<str> = []
+    priv params: Vec<str> = []
+    priv roots: Vec<str> = []
+}
+
+priv fn allowed_flags(verb: str) -> str fails { CliError } {
+    let params = "--param --params-file"
+    let report = "--in --json-out --quiet --allow-errors $params"
+    let image = "--in --out --width --height $params"
+    match verb {
+        "version" | "help" | "licences" | "skill" | "textconv" => ""
+        "commands" => "--schemas --id"
+        "exec" => "--in --save"
+        "run" => "$report --out --save --results --timings --param-check"
+        "eval" => report
+        "check" => "--drawing --sheet --json-out"
+        "snapshot" => "$image --view --no-grid --no-axes --section --theme"
+        "render" => "$image --samples --max-depth --seed --exposure --tone-map"
+        "script" => "--out"
+        "export-snapshot" => "--out --record $params"
+        "mcp" => "--headless --in --allow-path --allow-any-path --compact --structured --all-tools --step-mode --conjure --conjure-text-only --dry-run --client --live"
+        "plugin" => "--json"
+        "bench-agent" => "--scale --save --script-out"
+        _ => fail problem("Unknown command '$verb'. Run bloodcraft-cli help for usage.")
+    }
+}
+
+priv fn parse_args(args: [str]) -> Options fails { CliError } {
+    if args.is_empty() { return Options { verb: "help" } }
+    let verb = match args[0] {
+        "--version" | "-V" => "version"
+        "--help" | "-h" => "help"
+        "inspect" => "eval"
+        "licenses" => "licences"
+        _ => args[0].clone()
+    }
+    let o = Options { verb: verb.clone() }
+    let allowed = allowed_flags(verb)?.split(" ")
+    let switches = "--schemas --results --timings --quiet --allow-errors --no-grid --no-axes --record --headless --allow-any-path --compact --structured --all-tools --step-mode --conjure --conjure-text-only --dry-run --live --json".split(" ")
+    let i: u64 = 1
+    let positional_only = false
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if positional_only || !arg.starts_with("-") || arg == "-" {
+            o.positional.push(arg.clone())
+            continue
+        }
+        if arg == "--" {
+            positional_only = true
+            continue
+        }
+        if !(allowed.any { key => key == arg }) { fail problem("Unknown option for $verb: $arg") }
+        let value = ""
+        if !(switches.any { key => key == arg }) {
+            if i >= args.len() || args[i].is_empty() || args[i].starts_with("--") {
+                fail problem("$arg requires a value")
+            }
+            value = args[i].clone()
+            i += 1
+        }
+        match arg {
+            "--param" => o.params.push(move value)
+            "--allow-path" => o.roots.push(move value)
+            "--out" => o.outputs.push(move value)
+            _ => {
+                if o.flags.contains(arg) { fail problem("Repeated option $arg") }
+                o.flags.insert(arg.clone(), move value)
+            }
+        }
+    }
+    let n = o.positional.len()
+    let valid = match verb {
+        "version" | "help" | "licences" | "bench-agent" => n == 0
+        "skill" => n <= 2
+        "commands" => n == 0 || (n == 1 && !o.flags.contains("--id"))
+        "exec" => n == 1 || n == 2
+        "plugin" => n == 2 && (o.positional[0] == "check" || o.positional[0] == "test")
+        "mcp" => if n == 0 {
+            !o.flags.contains("--client") && !o.flags.contains("--dry-run") && !o.flags.contains("--live")
+        } else {
+            n == 1 && (o.positional[0] == "setup" || o.positional[0] == "install")
+        }
+        "run" | "eval" | "snapshot" | "render" => n == 1 || (n == 0 && o.flags.contains("--in"))
+        _ => n == 1
+    }
+    if !valid { fail problem("Invalid arguments for $verb. Run bloodcraft-cli help for usage.") }
+    if verb != "run" && o.outputs.len() > 1 { fail problem("$verb takes only one --out") }
+    if (verb == "snapshot" || verb == "render" || verb == "export-snapshot") && o.outputs.is_empty() {
+        fail problem("$verb requires --out FILE")
+    }
+    o
+}
+
+/// Return the report or redirect it, preserving a failure exit even in quiet mode.
+priv fn report(o: Options, message: str, failed: bool) -> CliReply needs { std.sys.Fs } fails { CliError } {
+    let reply = CliReply { code: if failed { 1u8 } else { 0u8 } }
+    if o.flags.get_view("--json-out") is .Some(path) {
+        write_file(path, message)?
+    } else if !o.flags.contains("--quiet") {
+        reply.stdout = message.clone()
+    }
+    reply
+}
+
+priv fn dispatch(o: Options) -> CliReply needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let pos = o.positional
+    match o.verb {
+        "version" => CliReply { stdout: VERSION }
+        "help" => CliReply { stdout: USAGE }
+        "licences" => CliReply { stdout: LICENSE_TEXT }
+        "commands" => {
+            if o.flags.get_view("--id") is .Some(id) {
+                let .Some(meta) = bc_catalog.find_by_id(id) else { fail problem("Unknown command '$id'") }
+                return CliReply { stdout: bc_catalog.format_command_json(meta, true) }
+            }
+            let filter: Option<str> = if pos.is_empty() { .None } else { .Some(pos[0].clone()) }
+            CliReply { stdout: bc_catalog.commands_json(filter, o.flags.contains("--schemas")) }
+        }
+        "skill" => {
+            if pos.is_empty() {
+                let list = ""
+                for guide in bc_catalog.all_skills() {
+                    let lines = guide.body.split("\n")
+                    list.push("${guide.name}  ${lines[0]}\n  ${guide.summary}\n  ${guide.file}\n")
+                }
+                return CliReply { stdout: list }
+            }
+            let file: Option<str> = if pos.len() == 2 { .Some(pos[1].clone()) } else { .None }
+            let .Some(guide) = bc_catalog.find_skill(pos[0], file) else {
+                fail problem("Unknown skill or file: ${std.text.join(pos, " ")}")
+            }
+            if file is .Some(wanted) && !std.text.eq_ignore_ascii_case(guide.file, wanted) {
+                fail problem("Unknown skill file: $wanted")
+            }
+            CliReply { stdout: guide.body }
+        }
+        "textconv" => textconv(pos[0])?
+        "mcp" => mcp(o)?
+        "plugin" => plugin(o)?
+        "bench-agent" => benchmark(o)?
+        _ => evaluate(o)?
+    }
+}
+
+priv const LICENSE_TEXT: str = "MIT License
+
+Copyright (c) 2026 Mason Mohon
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the \"Software\"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+BloodCraft provides a SolidCraft-compatible command interface. Third-party components retain their respective licences."

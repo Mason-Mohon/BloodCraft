@@ -1,0 +1,143 @@
+namespace bloodcraft_cli
+
+priv fn extension(path: str) -> str {
+    let ext: Option<str> = try std.path.extension_in(.Posix, path)
+    match bc_catalog.to_ascii_lower(ext ?? "") {
+        "bcx" | "sc" => "json"
+        "cadir" => "snapshot"
+        "wrl" => "vrml"
+        other => other
+    }
+}
+
+priv fn read_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { CliError } {
+    try { std.sys.Fs.read(path)? } catch {
+        e => fail problem("Cannot read $path: ${e.kind.message()}")
+    }
+}
+
+priv fn write_file(path: str, data: [u8]) needs { std.sys.Fs } fails { CliError } {
+    try { std.sys.Fs.write_atomic(path, data)? } catch {
+        e => fail problem("Cannot write $path: ${e.kind.message()}")
+    }
+}
+
+priv fn utf8(data: [u8]) -> str fails { CliError } {
+    try { std.text.from_utf8_slice(data)? } catch {
+        _ => fail problem("Expected UTF-8 text")
+    }
+}
+
+priv fn parse_json(text: str) -> std.json.Value fails { CliError } {
+    try { std.json.Value.parse(text)? } catch {
+        e => fail problem("Invalid JSON: ${e.format()}")
+    }
+}
+
+priv fn read_input(path: str) -> Vec<u8> needs { std.sys.Stdio, std.sys.Fs } fails { CliError } {
+    if path != "-" { return read_file(path)? }
+    let input = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    loop {
+        chunk.clear()
+        let n = try { std.sys.Stdio.read_in(mut chunk)? } catch {
+            e => fail problem("Cannot read stdin: ${e.kind.message()}")
+        }
+        if n == 0 { break }
+        input.push_bytes(chunk.view_of())
+    }
+    input.into_vec()
+}
+
+/// Native documents replace the active tab. Other imports add geometry to it.
+priv fn load_design(mut s: bc_engine.Session, path: str, bytes: [u8]) fails { CliError } {
+    let format = extension(path)
+    if format == "json" {
+        let text = utf8(bytes)?
+        open_native(mut s, text, parse_json(text)?)?
+        return
+    }
+    try {
+        let _ = bc_engine.import_format_bytes(mut s, format, bytes, "Imported")?
+    } catch {
+        e => fail problem("Cannot load $path: ${e.message}")
+    }
+}
+
+priv fn initial_design(mut s: bc_engine.Session, o: Options) needs { std.sys.Fs } fails { CliError } {
+    if o.flags.get_view("--in") is .Some(path) {
+        let bytes = read_file(path)?
+        load_design(mut s, path, bytes.view_of())?
+    }
+}
+
+priv fn save_design(s: bc_engine.Session, o: Options) needs { std.sys.Fs } fails { CliError } {
+    if o.flags.get_view("--save") is .Some(path) {
+        write_file(path, native_json(s))?
+    }
+}
+
+/// Git needs a stable, successful diff even when a blob has no known decoder.
+priv fn textconv(path: str) -> CliReply needs { std.sys.Fs } fails { CliError } {
+    let bytes = read_file(path)?
+    if (try utf8(bytes.view_of())) is .Ok(text) {
+        if (try bc_doc.load_design_json(text)) is .Ok(doc) {
+            return CliReply { stdout: bc_doc.format_textconv(doc) }
+        }
+    }
+    CliReply { stdout: "Binary or unknown file: ${bytes.len()} bytes, FNV-1a64 ${std.hash.fnv1a(bytes.view_of())}" }
+}
+
+/// bc_doc serializes solids and sketches but omits drawing sheets. Preserve
+/// the drawing recipes as an optional extension, keeping other saves identical.
+priv fn drawing_edit(cmd: str) -> bool {
+    (cmd.starts_with("drawing.") && cmd != "drawing.check" && cmd != "drawing.export")
+        || cmd == "annotation.frame.add" || cmd == "annotation.datum.add"
+}
+
+priv fn drawing_steps(s: bc_engine.Session) -> Vec<bc_engine.BatchStep> {
+    let steps: Vec<bc_engine.BatchStep> = []
+    for (cmd, params) in s.command_history {
+        if cmd == "file.new" || cmd == "file.open" || cmd == "doc.open" {
+            steps.clear()
+        } else if drawing_edit(cmd) {
+            steps.push(bc_engine.BatchStep { command: cmd.clone(), params_json: params.clone() })
+        }
+    }
+    steps
+}
+
+priv fn native_json(s: bc_engine.Session) -> str {
+    let doc = s.tabs[bc_engine.active_tab_index(s)].doc
+    let base = bc_doc.save_design_json(doc)
+    if doc.drawings.is_empty() { return base }
+    let prefix: view str = base[0..(base.len() - 1)]
+    let out = prefix.to_owned()
+    let ids: Vec<u64> = []
+    for d in doc.drawings { ids.push(d.id) }
+    let steps = drawing_steps(s)
+    out.push(",\"drawing_ids\":${std.json.encode(ids)},\"drawing_steps\":${encode_steps(steps.view_of())}}")
+    out
+}
+
+priv fn open_native(mut s: bc_engine.Session, text: str, root: std.json.Value) fails { CliError } {
+    let doc = try { bc_doc.load_design_json(text)? } catch { e => fail problem(e.message) }
+    let idx = bc_engine.active_tab_index(s)
+    s.tabs[idx].title = doc.metadata.name.clone()
+    s.tabs[idx].doc = move doc
+    let .Some(list) = root.get_view("drawing_steps") else { return }
+    let .Some(ids) = root.get_view("drawing_ids") else { fail problem("Missing drawing ids") }
+    let next = s.tabs[idx].doc.next_id
+    for step in decode_steps(list)? {
+        if !drawing_edit(step.command) { fail problem("Invalid drawing operation") }
+        let reply = bc_engine.execute(mut s, step.command, step.params_json, false)
+        if !reply.ok { fail problem(reply.error ?? "Drawing failed to load") }
+    }
+    if ids.len() != s.tabs[idx].doc.drawings.len() { fail problem("Invalid drawing count") }
+    for i in 0..ids.len() {
+        let .Some(item) = ids.at_view(i) else { fail problem("Expected drawing ids") }
+        let .Some(id) = item.as_u64() else { fail problem("Invalid drawing id") }
+        s.tabs[idx].doc.drawings[i].id = id
+    }
+    s.tabs[idx].doc.next_id = next
+}

@@ -1,0 +1,104 @@
+namespace bloodcraft_cli
+
+priv fn real_number(text: str, flag: str) -> f64 fails { CliError } {
+    let value: Option<f64> = try std.num.parse_f64(text)
+    if value is .Some(v) && std.f64.is_finite(v) { return v }
+    fail problem("Invalid $flag value '$text'")
+}
+
+priv fn integer(o: Options, flag: str, fallback: u64, low: u64, high: u64) -> u64 fails { CliError } {
+    let .Some(text) = o.flags.get_view(flag) else { return fallback }
+    let value: Option<u64> = try std.num.parse_u64(text)
+    if value is .Some(v) && v >= low && v <= high { return v }
+    fail problem("$flag requires an integer from $low to $high")
+}
+
+/// Positive axis normals keep the smaller coordinates in the viewport.
+priv fn section(move spec: str) -> bc_math.Plane from {} fails { CliError } {
+    if spec.starts_with("{") {
+        let cur = try { bc_engine.parse_params(spec)? } catch { e => fail problem(e.message) }
+        let origin = bc_engine.param_vec3(cur, "origin", bc_math.Vec3.zero())
+        let normal = bc_engine.param_vec3(cur, "normal", bc_math.Vec3.unit_z())
+        let .Some(n) = normal.try_normalize() else { fail problem("Invalid section normal") }
+        let plane = bc_math.Plane.from_origin_normal(origin, n)
+        if bc_engine.param_bool(cur, "flip", false) { return plane.flip() }
+        return plane
+    }
+    let parts = bc_catalog.to_ascii_lower(spec).split(",")
+    if parts.len() > 2 || (parts.len() == 2 && parts[1] != "flip") { fail problem("Invalid section '$spec'") }
+    let axis = parts[0].clone()
+    let offset = 0.0
+    if (try std.text.split_once(axis, "=")) is .Ok(pair) {
+        axis = pair.before
+        offset = real_number(pair.after, "--section")?
+    }
+    let normal = match axis {
+        "x" | "yz" => bc_math.Vec3.unit_x()
+        "y" | "xz" => bc_math.Vec3.unit_y()
+        "z" | "xy" => bc_math.Vec3.unit_z()
+        _ => fail problem("Invalid section '$spec'")
+    }
+    let plane = bc_math.Plane.from_origin_normal(normal.scale(offset), normal)
+    if parts.len() == 2 { plane.flip() } else { plane }
+}
+
+priv fn viewport(mut s: bc_engine.Session, o: Options, w: u32, h: u32) -> Vec<u8> fails { CliError } {
+    let opts = bc_engine.ScreenshotOptions.default(w, h)
+    opts.show_grid = !o.flags.contains("--no-grid")
+    opts.show_axes = !o.flags.contains("--no-axes")
+    opts.mode = .Some(.Shaded)
+    if o.flags.get_cloned("--view") is .Some(view_name) {
+        let name = bc_catalog.to_ascii_lower(view_name)
+        match name {
+            "iso" | "isometric" | "trimetric" | "front" | "back" | "rear" | "left" | "right" | "top" | "bottom" => opts.view = .Some(name)
+            _ => {
+                let json = "{\"name\":${std.json.encode(view_name)}}"
+                let saved = bc_engine.execute(mut s, "view.restore", json, false)
+                if !saved.ok { fail problem("Unknown view '$view_name'") }
+            }
+        }
+    }
+    s.theme = match o.flags.get_cloned("--theme") ?? "dark" {
+        "light" => .Light
+        "dark" => .Dark
+        _ => fail problem("--theme must be dark or light")
+    }
+    let cut = o.flags.get_cloned("--section")
+    if cut is .Some(spec) {
+        let idx = bc_engine.active_tab_index(s)
+        let plane = section(move spec)?
+        s.tabs[idx].section_plane = .Some(plane)
+    }
+    bc_engine.render_screenshot_png(s, opts)
+}
+
+priv fn studio(s: bc_engine.Session, o: Options, w: u32, h: u32) -> Vec<u8> fails { CliError } {
+    let opts = bc_render.PathTraceOptions.default(w, h)
+    opts.samples_per_pixel = integer(o, "--samples", 4, 1, 65536)?.to_u32()
+    opts.max_bounces = integer(o, "--max-depth", 4, 1, 128)?.to_u32()
+    opts.seed = integer(o, "--seed", 42, 0, 18446744073709551615u64)?
+    opts.exposure_ev = real_number(o.flags.get_cloned("--exposure") ?? "0", "--exposure")?
+    opts.tone_map = match o.flags.get_cloned("--tone-map") ?? "aces_fitted" {
+        "reinhard" => .Reinhard
+        "aces_fitted" => .AcesFitted
+        _ => fail problem("--tone-map must be reinhard or aces_fitted")
+    }
+    // The engine convenience API fixes four bounces and ACES.
+    if opts.max_bounces == 4u32 && opts.tone_map is .AcesFitted {
+        return bc_engine.render_pathtraced_png(s, w, h, opts.samples_per_pixel, opts.seed, opts.exposure_ev)
+    }
+    let bodies = bc_engine.scene_bodies(s)
+    let cam = s.tabs[bc_engine.active_tab_index(s)].camera
+    cam.fit_aabb(bc_engine.scene_aabb(s), w.to_f64() / h.to_f64())
+    bc_render.render_pathtraced(bodies.view_of(), cam, s.render_lights.view_of(), opts).to_png()
+}
+
+priv fn render_image(mut s: bc_engine.Session, o: Options) -> CliReply needs { std.sys.Fs } fails { CliError } {
+    let w = integer(o, "--width", 1280, 1, 8192)?.to_u32()
+    let h = integer(o, "--height", 720, 1, 8192)?.to_u32()
+    let path = o.outputs[0]
+    if extension(path) != "png" { fail problem("Expected --out FILE.png") }
+    let bytes = if o.verb == "snapshot" { viewport(mut s, o, w, h)? } else { studio(s, o, w, h)? }
+    write_file(path, bytes.view_of())?
+    CliReply { stdout: "{\"ok\":true,\"out\":${std.json.encode(path)},\"width\":$w,\"height\":$h,\"bytes\":${bytes.len()}}" }
+}

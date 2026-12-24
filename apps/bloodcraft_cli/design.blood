@@ -1,0 +1,141 @@
+namespace bloodcraft_cli
+
+/// A session belongs to just one evaluation. Only completed scripts may save
+/// the result, even when failed timeline features are explicitly allowed.
+priv fn evaluate(o: Options) -> CliReply needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let s = bc_engine.Session.new()
+    initial_design(mut s, o)?
+    if o.verb == "exec" {
+        let params = if o.positional.len() == 2 { o.positional[1].clone() } else { "{}" }
+        let reply = bc_engine.execute(mut s, o.positional[0], params, false)
+        if reply.ok { save_design(s, o)? }
+        return report(o, reply.result_json, !reply.ok)?
+    }
+    let run = Run { session: move s }
+    let started = std.perf.now_ns()
+    if (try evaluate_input(mut run, o)) is .Err(e) {
+        if o.flags.contains("--results") {
+            let detail = "{\"step\":${run.index},\"command\":${std.json.encode(run.command)},\"error\":${std.json.encode(e.message)}}"
+            let r = report(o, "{\"results\":[${std.text.join(run.results, ",")}],\"error\":$detail}", true)?
+            r.stderr = e.message
+            return r
+        }
+        fail e
+    }
+    let elapsed = elapsed_ms(started)
+    let response = finish_design(mut run, o, elapsed)?
+    if !run.warnings.is_empty() {
+        run.warnings.push(response.stderr)
+        response.stderr = run.warnings
+    }
+    response
+}
+
+priv fn finish_design(mut run: Run, o: Options, elapsed: f64) -> CliReply needs { std.sys.Fs } fails { CliError } {
+    let idx = bc_engine.active_tab_index(run.session)
+    if !o.flags.contains("--allow-errors") {
+        for f in run.session.tabs[idx].doc.features {
+            if f.status is .Failed {
+                fail problem("Feature ${f.id} (${f.name}) failed: ${f.error_msg}")
+            }
+        }
+    }
+    match o.verb {
+        "check" => check_drawings(run.session.tabs[idx].doc, o)?
+        "eval" => report(o, bc_engine.inspect_design_json(run.session, bc_engine.InspectOptions.default()), false)?
+        "snapshot" | "render" => render_image(mut run.session, o)?
+        "script" => {
+            let script = replay_script(run.session)?
+            if o.outputs.is_empty() { return CliReply { stdout: script } }
+            write_file(o.outputs[0], script)?
+            CliReply {}
+        }
+        "export-snapshot" => {
+            let json = bc_engine.export_snapshot_json(run.session, o.flags.contains("--record"))
+            write_file(o.outputs[0], json)?
+            CliReply {}
+        }
+        _ => {
+            for path in o.outputs { export_design(run.session, path)? }
+            save_design(run.session, o)?
+            let measurement = bc_engine.measure_json(run.session, .None)
+            let body: view str = measurement[0..(measurement.len() - 1)]
+            let json = body.to_owned()
+            if o.flags.contains("--results") {
+                json.push(",\"results\":[${std.text.join(run.results, ",")}]")
+            }
+            if o.flags.contains("--timings") {
+                json.push(",\"timings\":[${std.text.join(run.timings, ",")}],\"total_ms\":${std.json.encode(elapsed)}")
+            }
+            json.push("}")
+            report(o, json, false)?
+        }
+    }
+}
+
+/// Apply both selectors before counting. A misspelled selector is an error,
+/// while a design with no drawings passes an unfiltered check.
+priv fn check_drawings(doc: bc_doc.Document, o: Options) -> CliReply needs { std.sys.Fs } fails { CliError } {
+    let drawings: Vec<str> = []
+    let count: u64 = 0
+    for d in doc.drawings {
+        if o.flags.get_view("--drawing") is .Some(key) {
+            if key != d.name && key != "${d.id}" { continue }
+        }
+        let selected = bc_drawing.DrawingDoc.new(d.id, d.name)
+        for sheet in d.sheets {
+            if o.flags.get_view("--sheet") is .Some(key) {
+                if key != sheet.name && key != "${sheet.id}" { continue }
+            }
+            selected.sheets.push(sheet.clone())
+        }
+        if o.flags.contains("--sheet") && selected.sheets.is_empty() { continue }
+        let findings: Vec<str> = []
+        for f in bc_drawing.check_drawing(selected) {
+            let level = match f.severity {
+                .Info => "info"
+                .Warning => "warning"
+                .Error => "error"
+            }
+            findings.push("{\"sheet_id\":${f.sheet_id},\"severity\":\"$level\",\"code\":${std.json.encode(f.code)},\"message\":${std.json.encode(f.message)}}")
+        }
+        count += findings.len()
+        drawings.push("{\"id\":${d.id},\"name\":${std.json.encode(d.name)},\"check\":{\"findings\":[${std.text.join(findings, ",")}]}}")
+    }
+    if drawings.is_empty() && (o.flags.contains("--drawing") || o.flags.contains("--sheet")) {
+        fail problem("No matching drawing or sheet")
+    }
+    report(o, "{\"drawings\":[${std.text.join(drawings, ",")}],\"findings\":$count}", count > 0)?
+}
+
+/// Benchmark the same replayable steps that --script-out records.
+priv fn benchmark(o: Options) -> CliReply needs { std.sys.Fs } fails { CliError } {
+    let scale = real_number(o.flags.get_cloned("--scale") ?? "1", "--scale")?
+    if scale <= 0.0 { fail problem("--scale must be positive") }
+    let steps: Vec<bc_engine.BatchStep> = []
+    let dimensions: Vec<(str, f64)> = [("L", 90.0), ("W", 60.0), ("H", 28.0), ("wall", 2.5)]
+    for (name, size) in dimensions {
+        let value = std.json.encode(size * scale)
+        steps.push(bc_engine.BatchStep { command: "parameters.add", params_json: "{\"name\":\"$name\",\"expression\":$value}" })
+    }
+    steps.push(bc_engine.BatchStep { command: "solid.box", params_json: "{\"name\":\"Enclosure\",\"length\":\"L\",\"width\":\"W\",\"height\":\"H\"}" })
+    steps.push(bc_engine.BatchStep { command: "solid.shell", params_json: "{\"body\":\"Enclosure\",\"faces\":[\"top\"],\"thickness\":\"wall\"}" })
+    steps.push(bc_engine.BatchStep { command: "solid.box", params_json: "{\"name\":\"Lid\",\"corner\":[0,0,\"H + wall\"],\"length\":\"L\",\"width\":\"W\",\"height\":\"wall\"}" })
+    let s = bc_engine.Session.new()
+    let start = std.perf.now_ns()
+    let result = bc_engine.execute_batch(mut s, steps.view_of(), bc_engine.BatchOptions.default())
+    if !result.ok { fail problem(result.error ?? "Benchmark failed") }
+    let elapsed = elapsed_ms(start)
+    let faces: u64 = 0
+    let volume = 0.0
+    let doc = s.tabs[bc_engine.active_tab_index(s)].doc
+    for b in doc.bodies {
+        faces += b.solid.faces.len()
+        volume += b.solid.mass_properties().volume
+    }
+    save_design(s, o)?
+    if o.flags.get_view("--script-out") is .Some(path) {
+        write_file(path, encode_steps(steps.view_of()))?
+    }
+    CliReply { stdout: "{\"ok\":true,\"scale\":${std.json.encode(scale)},\"bodies\":${doc.bodies.len()},\"faces\":$faces,\"volume_mm3\":${std.json.encode(volume)},\"elapsed_ms\":${std.json.encode(elapsed)}}" }
+}
