@@ -6,6 +6,8 @@ BloodCraft targets complete functional parity with [SolidCraft](https://github.c
 
 ![BloodCraft Desktop IDE — Dark Crimson Theme](docs/screenshots/desktop-dark.png)
 
+> **Launch Promo Film (Defense Labs, 1080p60):** [docs/bloodcraft_defense_labs_promo.mp4](docs/bloodcraft_defense_labs_promo.mp4)
+
 <details>
 <summary>Light Theme &amp; Browser WASM Screenshots</summary>
 
@@ -151,14 +153,18 @@ blood lint
 ### Build & Run the Desktop CAD IDE
 
 ```sh
+# Build and install into ~/.local/bin and your Linux app launcher menu (Wayland + X11)
+./install.sh
+
+# Or build directly
 blood build bloodcraft.main --release --opt 3 --lto thin -o ./bloodcraft
 
-# Launch interactive X11 CAD window with the crimson demo bracket
-./bloodcraft --demo
+# Launch interactive native Wayland/X11 CAD window (~20.2 ms cold launch on Hyprland)
+bloodcraft --demo
 
 # Or render a headless 1280x720 screenshot (dark or light theme)
-./bloodcraft --demo --theme dark --headless-render shot-dark.png --width 1280 --height 720
-./bloodcraft --demo --theme light --headless-render shot-light.png --width 1280 --height 720
+bloodcraft --demo --theme dark --headless-render shot-dark.png --width 1280 --height 720
+bloodcraft --demo --theme light --headless-render shot-light.png --width 1280 --height 720
 ```
 
 ### Build & Run the CLI and MCP Server
