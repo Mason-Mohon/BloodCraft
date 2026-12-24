@@ -16,5 +16,8 @@ Workspace {
         "pkg/bc_sketch"
         "pkg/bc_io_mesh"
         "pkg/bc_brep"
+        "pkg/bc_features"
+        "pkg/bc_io_cad"
+        "pkg/bc_doc"
     ]
 }

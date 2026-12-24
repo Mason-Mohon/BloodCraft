@@ -1,0 +1,17 @@
+Package {
+    name: "bc_doc"
+    caps: []
+    deps: [
+        Dep { name: "bc_math", source: .Path { path: "../bc_math" } }
+        Dep { name: "bc_geom", source: .Path { path: "../bc_geom" } }
+        Dep { name: "bc_brep", source: .Path { path: "../bc_brep" } }
+        Dep { name: "bc_sketch", source: .Path { path: "../bc_sketch" } }
+        Dep { name: "bc_expr", source: .Path { path: "../bc_expr" } }
+        Dep { name: "bc_color", source: .Path { path: "../bc_color" } }
+        Dep { name: "bc_standards", source: .Path { path: "../bc_standards" } }
+        Dep { name: "bc_assembly", source: .Path { path: "../bc_assembly" } }
+        Dep { name: "bc_drawing", source: .Path { path: "../bc_drawing" } }
+        Dep { name: "bc_cam", source: .Path { path: "../bc_cam" } }
+        Dep { name: "bc_io_mesh", source: .Path { path: "../bc_io_mesh" } }
+    ]
+}

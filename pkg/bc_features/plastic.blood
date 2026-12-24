@@ -1,0 +1,186 @@
+namespace bc_features
+
+/// A positive draft reduces the free end. The bore remains parallel to the axis.
+pub fn mounting_boss(name: str, base_center: bc_math.Vec3, axis: bc_math.Vec3, height: f64,
+    outer_dia: f64, inner_dia: f64, draft_deg: f64, rib_count: u64, rib_thickness: f64) -> bc_brep.Solid fails { FeatureError } {
+    point(base_center)?
+    let z = direction(axis)?
+    dimensions([height, outer_dia])?
+    let r = outer_dia * 0.5
+    let top = r - height * std.f64.tan(radians(draft_deg))
+    if !(std.f64.abs(draft_deg) < 90.0 && inner_dia >= 0.0 && 0.5 * inner_dia < std.f64.min(r, top)) || rib_count > 64 {
+        fail FeatureError { message: "Invalid boss draft, bore or rib count" }
+    }
+    dimensions([top])?
+    let boss = if draft_deg == 0.0 {
+        kernel(try bc_brep.new_cylinder(name, r, height, base_center, z, 48))?
+    } else {
+        kernel(try bc_brep.new_cone(name, r, top, height, base_center, z, 48))?
+    }
+    if inner_dia > 0.0 {
+        let bore = kernel(try bc_brep.new_cylinder("bore", 0.5 * inner_dia, height + 2.0, base_center.sub(z), z, 48))?
+        boss = combine(name, boss, bore, .Subtract)?
+    }
+    if rib_count > 0 { dimensions([rib_thickness])? }
+    let (u, v) = z.orthogonal_basis()
+    for i in 0..rib_count {
+        let (sn, cs) = std.f64.sin_cos(std.f64.TAU * i.to_f64() / rib_count.to_f64())
+        let x = u.scale(cs).add(v.scale(sn))
+        let y = x.cross(z)
+        let pl = bc_math.Plane { origin: base_center.sub(y.scale(0.5 * rib_thickness)), x_axis: x, y_axis: z, normal: y }
+        let root = 0.5 * (std.f64.min(r, top) + 0.5 * inner_dia)
+        let gusset = bc_brep.Profile2D.new([bc_math.Vec2.new(root, 0.0),
+            bc_math.Vec2.new(2.0 * r, 0.0), bc_math.Vec2.new(root, height * 0.8)], [])
+        let rib = extrude("gusset", pl, gusset, rib_thickness)?
+        boss = combine(name, boss, rib, .Union)?
+    }
+    boss
+}
+
+/// The beam runs along plane X and the catch projects along its normal.
+/// Taper ratio is the tip thickness divided by the root thickness.
+pub fn snap_fit_hook(name: str, plane: bc_math.Plane, length: f64, width: f64, thickness: f64,
+    hook_overhang: f64, hook_height: f64, taper_ratio: f64) -> bc_brep.Solid fails { FeatureError } {
+    dimensions([length, width, thickness, hook_overhang, hook_height, thickness * taper_ratio])?
+    if hook_overhang >= length { fail FeatureError { message: "Catch must be shorter than beam" } }
+    let tip = thickness * taper_ratio
+    let shoulder = length - hook_overhang
+    let beam = thickness + (tip - thickness) * shoulder / length
+    let section = bc_brep.Profile2D.new([bc_math.Vec2.new(shoulder, beam), bc_math.Vec2.new(0.0, thickness),
+        bc_math.Vec2.zero(), bc_math.Vec2.new(length, 0.0),
+        bc_math.Vec2.new(length, tip), bc_math.Vec2.new(shoulder, beam + hook_height)], [])
+    let side = bc_math.Plane { origin: plane.origin.add(plane.y_axis.scale(width * 0.5)),
+        x_axis: plane.x_axis, y_axis: plane.normal, normal: plane.y_axis.neg() }
+    extrude(name, side, section, width)?
+}
+
+// Sweep an inset/elevation section around a rectangular perimeter. Shared
+// corner miters keep the two groove rails connected without coplanar unions.
+priv fn rim(name: str, w: f64, l: f64, section: [(f64, f64)]) -> bc_brep.Solid fails { FeatureError } {
+    let s = shell()
+    for i in 0..section.len() {
+        let (a, z) = section[i]
+        let (b, h) = section[(i + 1) % section.len()]
+        let lower = bc_brep.Profile2D.rect(0.0, 0.0, w - 2.0 * a, l - 2.0 * a)
+        let upper = bc_brep.Profile2D.rect(0.0, 0.0, w - 2.0 * b, l - 2.0 * b)
+        for j in 0..4 {
+            let k = (j + 1) % 4
+            let dz = bc_math.Vec3.unit_z().scale(z)
+            let dh = bc_math.Vec3.unit_z().scale(h)
+            panel(mut s, xy(lower.outer[j]).add(dz), xy(lower.outer[k]).add(dz),
+                xy(upper.outer[k]).add(dh), xy(upper.outer[j]).add(dh))
+        }
+    }
+    close_shell(name, move s)?
+}
+
+/// Mated rectangular rims with the parting plane at Z=0. Clearance applies
+/// to each side of the tongue and to the bottom of its recess.
+pub fn lip_and_groove(name: str, outer_w: f64, outer_l: f64, wall_t: f64, lip_h: f64,
+    lip_t: f64, clearance: f64) -> (bc_brep.Solid, bc_brep.Solid) fails { FeatureError } {
+    dimensions([outer_w, outer_l, wall_t, lip_h, lip_t, outer_w - 2.0 * wall_t,
+        outer_l - 2.0 * wall_t, wall_t - lip_t - 2.0 * clearance])?
+    if !(clearance >= 0.0) { fail FeatureError { message: "Negative lip clearance" } }
+    let a = (wall_t - lip_t) * 0.5
+    let b = wall_t - a
+    let d = -lip_h - clearance
+    let upper = rim("${name}_lip", outer_w, outer_l, [(0.0, 0.0), (0.0, wall_t),
+        (wall_t, wall_t), (wall_t, 0.0), (b, 0.0), (b, -lip_h), (a, -lip_h), (a, 0.0)])?
+    let lower = rim("${name}_groove", outer_w, outer_l, [(0.0, d - wall_t), (0.0, 0.0),
+        (a - clearance, 0.0), (a - clearance, d), (b + clearance, d),
+        (b + clearance, 0.0), (wall_t, 0.0), (wall_t, d - wall_t)])?
+    (upper, lower)
+}
+
+/// Cut concentric annular sectors down from center.z. Each ring leaves
+/// equally spaced radial webs, with a continuous slot for zero ribs.
+pub fn vent_grill_cut(target: bc_brep.Solid, center: bc_math.Vec3, outer_r: f64,
+    ring_count: u64, rib_count: u64, slot_w: f64, depth: f64) -> bc_brep.Solid fails { FeatureError } {
+    point(center)?
+    dimensions([outer_r, slot_w, depth])?
+    if ring_count == 0 || ring_count > 128 || rib_count > 256 || ring_count * rib_count > 1024 {
+        fail FeatureError { message: "Invalid vent counts" }
+    }
+    let pitch = outer_r / ring_count.to_f64()
+    dimensions([pitch - slot_w])?
+    let sectors = if rib_count == 0 { 1 } else { rib_count }
+    let step = std.f64.TAU / sectors.to_f64()
+    let samples = 48 / sectors + 1
+    let pl = bc_math.Plane { origin: center.sub(bc_math.Vec3.unit_z().scale(depth)),
+        x_axis: bc_math.Vec3.unit_x(), y_axis: bc_math.Vec3.unit_y(), normal: bc_math.Vec3.unit_z() }
+    let tools = shell()
+    for i in 0..ring_count {
+        let r = pitch * (i + 1).to_f64()
+        for j in 0..sectors {
+            let slot = if rib_count == 0 {
+                bc_brep.Profile2D.new(bc_brep.Profile2D.circle(0.0, 0.0, r, 64).outer,
+                    [bc_brep.Profile2D.circle(0.0, 0.0, r - slot_w, 64).outer])
+            } else {
+                let gap = std.f64.min(0.25 * step, 0.5 * slot_w / (r - slot_w))
+                let arc: Vec<bc_math.Vec2> = []
+                for k in 0..=samples {
+                    let angle = step * j.to_f64() + gap + (step - 2.0 * gap) * k.to_f64() / samples.to_f64()
+                    arc.push(bc_math.Vec2.new(r, 0.0).rotate(angle))
+                }
+                for k in 0..=samples { arc.push(arc[samples - k].scale((r - slot_w) / r)) }
+                bc_brep.Profile2D { outer: arc, holes: [] }
+            }
+            let count = if rib_count == 0 { 64u64 } else { samples }
+            let first = if rib_count == 0 { count } else { count + 1 }
+            let tool = round_extrusion("slot", pl, slot, depth, [
+                RoundWall { first: 0, count, center: bc_math.Vec2.zero(), radius: r },
+                RoundWall { first, count, center: bc_math.Vec2.zero(), radius: r - slot_w },
+            ])?
+            let offset = tools.faces.len().to_u32()
+            tools.mesh.append_mesh(tool.mesh, offset)
+            for f in move tool.faces {
+                f.id += offset
+                tools.faces.push(move f)
+            }
+        }
+    }
+    let cutter = close_shell("slots", move tools)?
+    combine(target.name, target, cutter, .Subtract)?
+}
+
+/// Rib along a baseline with height measured along the projected global Z axis.
+pub fn plastic_rib(name: str, start: bc_math.Vec3, end: bc_math.Vec3, height: f64,
+    thickness: f64, draft_deg: f64) -> bc_brep.Solid fails { FeatureError } {
+    let x = direction(end.sub(start))?
+    let y = direction(bc_math.Vec3.unit_z().cross(x))?
+    let h = 0.5 * thickness
+    let top = h - height * std.f64.tan(radians(draft_deg))
+    dimensions([height, h, top])?
+    if !(std.f64.abs(draft_deg) < 90.0) { fail FeatureError { message: "Invalid rib draft" } }
+    let pl = bc_math.Plane { origin: start, x_axis: y, y_axis: x.cross(y), normal: x }
+    extrude(name, pl, bc_brep.Profile2D.new([bc_math.Vec2.new(-h, 0.0), bc_math.Vec2.new(h, 0.0),
+        bc_math.Vec2.new(top, height), bc_math.Vec2.new(-top, height)], []), start.dist(end))?
+}
+
+/// Rectangular locating pad with tangent quarter-round corners on an XY base.
+pub fn rest_pad(name: str, center: bc_math.Vec3, width: f64, length: f64, height: f64,
+    corner_r: f64) -> bc_brep.Solid fails { FeatureError } {
+    dimensions([width, length, height])?
+    point(center)?
+    let r = corner_r
+    if !(r >= 0.0 && 2.0 * r <= std.f64.min(width, length)) {
+        fail FeatureError { message: "Invalid pad corner radius" }
+    }
+    let pl = bc_math.Plane.xy()
+    pl.origin = center
+    if r == 0.0 { return extrude(name, pl, bc_brep.Profile2D.rect(0.0, 0.0, width, length), height)? }
+    let centers = bc_brep.Profile2D.rect(0.0, 0.0, width - 2.0 * r, length - 2.0 * r)
+    let pts: Vec<bc_math.Vec2> = []
+    let arcs: Vec<RoundWall> = []
+    for i in 0..4 {
+        for k in 0..=16 {
+            let a = std.f64.HALF_PI * (i.to_f64() - 2.0 + k.to_f64() / 16.0)
+            let q = centers.outer[i].add(bc_math.Vec2.new(r, 0.0).rotate(a))
+            if pts.is_empty() || (q.dist(pts[pts.len() - 1]) > 1.0e-8 && q.dist(pts[0]) > 1.0e-8) { pts.push(q) }
+            if k == 0 {
+                arcs.push(RoundWall { first: pts.len() - 1, count: 16, center: centers.outer[i], radius: r })
+            }
+        }
+    }
+    round_extrusion(name, pl, bc_brep.Profile2D { outer: pts, holes: [] }, height, arcs.view_of())?
+}

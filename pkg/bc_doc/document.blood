@@ -1,0 +1,514 @@
+/// Core parametric CAD document container, body records, configurations, notes,
+/// saved views, reference canvases, and history snapshots.
+namespace bc_doc
+
+/// Current native JSON document schema version.
+pub const CURRENT_SCHEMA_VERSION: u32 = 1u32
+
+/// A single rebuilt B-Rep body owned by a `Document` along with material and display metadata.
+pub struct BodyRecord {
+    pub id: u64
+    pub name: str
+    pub solid: bc_brep.Solid
+    pub material_id: str
+    pub appearance: bc_color.Appearance
+    pub visible: bool
+    pub component_id: Option<u64>
+    pub source_feature_id: u64
+}
+
+/// Named design configuration overriding parameter expressions and feature suppressions.
+pub struct ConfigRow {
+    pub name: str
+    pub param_overrides: Vec<(str, str)>
+    pub suppressed_features: Vec<u64>
+}
+
+/// Design review annotation optionally anchored to a 3D point in model space.
+pub struct DesignNote {
+    pub id: u64
+    pub title: str
+    pub text: str
+    pub anchor: Option<bc_math.Vec3>
+    pub resolved: bool
+}
+
+/// Named camera viewpoint bookmark.
+pub struct SavedView {
+    pub name: str
+    pub target: bc_math.Vec3
+    pub yaw: f64
+    pub pitch: f64
+    pub distance: f64
+}
+
+/// Reference image canvas placed on a 3D construction or origin plane.
+pub struct CanvasImage {
+    pub id: u64
+    pub name: str
+    pub plane: bc_math.Plane
+    pub width_mm: f64
+    pub height_mm: f64
+    pub opacity: f64
+    pub visible: bool
+}
+
+/// Document-level identity, engineering revision, display units, and schema metadata.
+pub struct DocumentMetadata {
+    pub name: str
+    pub author: str
+    pub description: str
+    pub part_number: str
+    pub revision: str
+    pub units: bc_color.DisplayUnits
+    pub schema_version: u32
+}
+
+/// Serializable point-in-time snapshot of all parametric authoring state for undo/redo & checkpoints.
+pub struct DocSnapshot {
+    pub params: bc_expr.ParamTable
+    pub sketches: Vec<bc_sketch.Sketch>
+    pub features: Vec<Feature>
+    pub rollback_index: Option<u64>
+    pub construct_geoms: Vec<ConstructGeom>
+    pub configs: Vec<ConfigRow>
+    pub active_config: str
+    pub notes: Vec<DesignNote>
+    pub saved_views: Vec<SavedView>
+}
+
+/// Root parametric CAD document uniting parameters, sketches, feature timeline, rebuilt bodies,
+/// construction geometry, assembly, drawings, CAM toolpaths, configurations, and edit history.
+pub struct Document {
+    pub metadata: DocumentMetadata
+    pub params: bc_expr.ParamTable
+    pub sketches: Vec<bc_sketch.Sketch>
+    pub features: Vec<Feature>
+    pub bodies: Vec<BodyRecord>
+    pub construct_geoms: Vec<ConstructGeom>
+    pub assembly: bc_assembly.Assembly
+    pub drawings: Vec<bc_drawing.DrawingDoc>
+    pub toolpaths: Vec<bc_cam.Toolpath>
+    pub configs: Vec<ConfigRow>
+    pub active_config: str
+    pub notes: Vec<DesignNote>
+    pub saved_views: Vec<SavedView>
+    pub canvases: Vec<CanvasImage>
+    pub rollback_index: Option<u64>
+    pub undo_stack: Vec<DocSnapshot>
+    pub redo_stack: Vec<DocSnapshot>
+    pub checkpoints: Vec<(str, DocSnapshot)>
+    pub next_id: u64
+    pub dirty: bool
+}
+
+/// Creates a new empty parametric CAD `Document` with metric millimeter display units.
+pub fn Document.new(name: str) -> Document {
+    Document {
+        metadata: DocumentMetadata {
+            name: name.clone()
+            author: ""
+            description: ""
+            part_number: ""
+            revision: "A"
+            units: bc_color.default_metric()
+            schema_version: CURRENT_SCHEMA_VERSION
+        }
+        params: bc_expr.ParamTable.new()
+        sketches: []
+        features: []
+        bodies: []
+        construct_geoms: []
+        assembly: bc_assembly.Assembly.new()
+        drawings: []
+        toolpaths: []
+        configs: []
+        active_config: ""
+        notes: []
+        saved_views: []
+        canvases: []
+        rollback_index: .None
+        undo_stack: []
+        redo_stack: []
+        checkpoints: []
+        next_id: 1u64
+        dirty: false
+    }
+}
+
+/// Allocates the next unique positive document-scoped identifier.
+pub fn Document.alloc_id(mut doc: Document) -> u64 {
+    let id = if doc.next_id == 0u64 { 1u64 } else { doc.next_id }
+    doc.next_id = id + 1u64
+    id
+}
+
+/// Captures a deep `DocSnapshot` of all editable parametric state in `doc`.
+pub fn Document.snapshot(doc: Document) -> DocSnapshot {
+    DocSnapshot {
+        params: doc.params.clone()
+        sketches: doc.sketches.clone()
+        features: doc.features.clone()
+        rollback_index: doc.rollback_index
+        construct_geoms: doc.construct_geoms.clone()
+        configs: doc.configs.clone()
+        active_config: doc.active_config.clone()
+        notes: doc.notes.clone()
+        saved_views: doc.saved_views.clone()
+    }
+}
+
+/// Restores all parametric state from `snap` into `doc` (call `rebuild` afterward to regenerate geometry).
+pub fn Document.restore_snapshot(mut doc: Document, snap: DocSnapshot) {
+    doc.params = snap.params.clone()
+    doc.sketches = snap.sketches.clone()
+    doc.features = snap.features.clone()
+    doc.rollback_index = snap.rollback_index
+    doc.construct_geoms = snap.construct_geoms.clone()
+    doc.configs = snap.configs.clone()
+    doc.active_config = snap.active_config.clone()
+    doc.notes = snap.notes.clone()
+    doc.saved_views = snap.saved_views.clone()
+    doc.dirty = true
+}
+
+/// Adds a user parameter to `doc.params` (with undo capture).
+pub fn Document.add_param(
+    mut doc: Document,
+    name: str,
+    expr_src: str,
+    dim: bc_expr.UnitDim,
+    comment: str,
+) fails { DocError } {
+    let snap = doc.snapshot()
+    try {
+        doc.params.add(name, expr_src, dim, comment)?
+    } catch {
+        e => fail DocError { code: "param_error", message: e.message }
+    }
+    push_undo_snapshot(mut doc, move snap)
+    doc.dirty = true
+}
+
+/// Updates an existing parameter expression in `doc.params` (with undo capture).
+pub fn Document.set_param(mut doc: Document, name: str, expr_src: str) fails { DocError } {
+    let snap = doc.snapshot()
+    try {
+        doc.params.set(name, expr_src)?
+    } catch {
+        e => fail DocError { code: "param_error", message: e.message }
+    }
+    push_undo_snapshot(mut doc, move snap)
+    doc.dirty = true
+}
+
+/// Removes a parameter from `doc.params` if unused (with undo capture).
+pub fn Document.remove_param(mut doc: Document, name: str) fails { DocError } {
+    let snap = doc.snapshot()
+    try {
+        doc.params.remove(name)?
+    } catch {
+        e => fail DocError { code: "param_error", message: e.message }
+    }
+    push_undo_snapshot(mut doc, move snap)
+    doc.dirty = true
+}
+
+/// Renames a parameter across `doc.params` (with undo capture).
+pub fn Document.rename_param(mut doc: Document, old_name: str, new_name: str) fails { DocError } {
+    let snap = doc.snapshot()
+    try {
+        doc.params.rename(old_name, new_name)?
+    } catch {
+        e => fail DocError { code: "param_error", message: e.message }
+    }
+    push_undo_snapshot(mut doc, move snap)
+    doc.dirty = true
+}
+
+/// Finds the index of a body in `doc.bodies` by exact name.
+pub fn Document.find_body_index(doc: Document, name: str) -> Option<u64> {
+    for i in 0..doc.bodies.len() {
+        if doc.bodies[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Returns a cloned copy of the named `BodyRecord`, if present.
+pub fn Document.find_body(doc: Document, name: str) -> Option<BodyRecord> {
+    if doc.find_body_index(name) is .Some(i) {
+        return .Some(doc.bodies[i].clone())
+    }
+    .None
+}
+
+/// Returns the volume (in mm^3) of the named body, if present.
+pub fn Document.body_volume(doc: Document, name: str) -> Option<f64> {
+    if doc.find_body_index(name) is .Some(i) {
+        return .Some(doc.bodies[i].solid.mass_properties().volume)
+    }
+    .None
+}
+
+/// Returns the total volume (in mm^3) across all rebuilt bodies.
+pub fn Document.total_volume(doc: Document) -> f64 {
+    let total: f64 = 0.0
+    for i in 0..doc.bodies.len() {
+        total += doc.bodies[i].solid.mass_properties().volume
+    }
+    total
+}
+
+/// Assigns a physical material ID (from `bc_color`) to the named body, updating its appearance
+/// to the material's default finish when the material is found in the catalog.
+pub fn Document.set_body_material(mut doc: Document, body_name: str, material_id: str) fails { DocError } {
+    let .Some(idx) = doc.find_body_index(body_name) else {
+        fail DocError { code: "missing_body", message: "body `$body_name` not found" }
+    }
+    match bc_color.find_material(material_id) {
+        .Some(mat) => {
+            doc.bodies[idx].material_id = mat.id
+            doc.bodies[idx].appearance = mat.default_appearance
+        }
+        .None => {
+            doc.bodies[idx].material_id = material_id.clone()
+        }
+    }
+    doc.dirty = true
+}
+
+/// Assigns a custom `bc_color.Appearance` to the named body.
+pub fn Document.set_body_appearance(
+    mut doc: Document,
+    body_name: str,
+    appearance: bc_color.Appearance,
+) fails { DocError } {
+    let .Some(idx) = doc.find_body_index(body_name) else {
+        fail DocError { code: "missing_body", message: "body `$body_name` not found" }
+    }
+    doc.bodies[idx].appearance = appearance.clone()
+    doc.dirty = true
+}
+
+/// Toggles visibility of the named body.
+pub fn Document.set_body_visibility(mut doc: Document, body_name: str, visible: bool) fails { DocError } {
+    let .Some(idx) = doc.find_body_index(body_name) else {
+        fail DocError { code: "missing_body", message: "body `$body_name` not found" }
+    }
+    doc.bodies[idx].visible = visible
+    doc.dirty = true
+}
+
+/// Creates and registers a new planar 2D `bc_sketch.Sketch` on `plane`, returning its ID.
+pub fn Document.add_sketch(mut doc: Document, name: str, plane: bc_math.Plane) -> u64 {
+    let id = doc.alloc_id()
+    let sk = bc_sketch.Sketch.new(id, name, plane)
+    doc.sketches.push(move sk)
+    doc.dirty = true
+    id
+}
+
+/// Creates and registers a new 3D `bc_sketch.Sketch`, returning its ID.
+pub fn Document.add_sketch_3d(mut doc: Document, name: str) -> u64 {
+    let id = doc.alloc_id()
+    let sk = bc_sketch.Sketch.new_3d(id, name)
+    doc.sketches.push(move sk)
+    doc.dirty = true
+    id
+}
+
+/// Finds the index of sketch `sketch_id` in `doc.sketches`.
+pub fn Document.find_sketch_index(doc: Document, sketch_id: u64) -> Option<u64> {
+    for i in 0..doc.sketches.len() {
+        if doc.sketches[i].id == sketch_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Returns a cloned copy of sketch `sketch_id`, if present.
+pub fn Document.find_sketch(doc: Document, sketch_id: u64) -> Option<bc_sketch.Sketch> {
+    if doc.find_sketch_index(sketch_id) is .Some(i) {
+        return .Some(doc.sketches[i].clone())
+    }
+    .None
+}
+
+/// Adds a construction geometry entity and appends a `FeatureKind.Construct` timeline step.
+/// Returns `(geom_id, rebuild_report)`.
+pub fn Document.add_construct_geom(
+    mut doc: Document,
+    name: str,
+    kind: ConstructGeomKind,
+) -> (u64, RebuildReport) {
+    let gid = doc.alloc_id()
+    let cg = ConstructGeom.new(gid, name, kind)
+    doc.construct_geoms.push(move cg)
+    let (_, report) = add_feature(mut doc, name, .Construct { geom_id: gid }, "")
+    (gid, report)
+}
+
+/// Looks up a construction geometry item by numeric ID string or name.
+pub fn Document.find_construct_geom(doc: Document, id_or_name: str) -> Option<ConstructGeom> {
+    let parsed_id: Option<u64> = try std.num.parse_u64(id_or_name.trim_view().to_owned())
+    if parsed_id is .Some(id) {
+        for i in 0..doc.construct_geoms.len() {
+            if doc.construct_geoms[i].id == id {
+                return .Some(doc.construct_geoms[i].clone())
+            }
+        }
+    }
+    for i in 0..doc.construct_geoms.len() {
+        if doc.construct_geoms[i].name == id_or_name {
+            return .Some(doc.construct_geoms[i].clone())
+        }
+    }
+    .None
+}
+
+/// Resolves a standard origin plane (`XY`/`top`, `XZ`/`front`, `YZ`/`right`) or a named
+/// construction plane in `doc.construct_geoms`.
+pub fn Document.resolve_plane(doc: Document, plane_name: str) -> Option<bc_math.Plane> {
+    let key = std.text.ascii_lower_str(plane_name.trim_view().to_owned())
+    match key {
+        "xy" | "top" | "world_xy" => return .Some(bc_math.Plane.xy())
+        "xz" | "front" | "world_xz" => return .Some(bc_math.Plane.xz())
+        "yz" | "right" | "world_yz" => return .Some(bc_math.Plane.yz())
+        _ => {}
+    }
+    for i in 0..doc.construct_geoms.len() {
+        if std.text.eq_ignore_ascii_case(doc.construct_geoms[i].name, plane_name.trim_view().to_owned()) {
+            return .Some(doc.construct_geoms[i].plane)
+        }
+    }
+    .None
+}
+
+/// Adds a new configuration row (fails if a row with the same name already exists).
+pub fn Document.add_config(mut doc: Document, row: ConfigRow) fails { DocError } {
+    if row.name.trim_view().is_empty() {
+        fail DocError { code: "invalid_config", message: "configuration name cannot be empty" }
+    }
+    for i in 0..doc.configs.len() {
+        if doc.configs[i].name == row.name {
+            fail DocError { code: "duplicate_config", message: "configuration `${row.name}` already exists" }
+        }
+    }
+    push_undo(mut doc)
+    doc.configs.push(row.clone())
+    doc.dirty = true
+}
+
+/// Inserts or replaces a configuration row by name.
+pub fn Document.upsert_config(mut doc: Document, row: ConfigRow) {
+    push_undo(mut doc)
+    for i in 0..doc.configs.len() {
+        if doc.configs[i].name == row.name {
+            doc.configs[i] = row.clone()
+            doc.dirty = true
+            return
+        }
+    }
+    doc.configs.push(row.clone())
+    doc.dirty = true
+}
+
+/// Appends a design review note and returns its allocated ID.
+pub fn Document.add_note(
+    mut doc: Document,
+    title: str,
+    text: str,
+    anchor: Option<bc_math.Vec3>,
+) -> u64 {
+    push_undo(mut doc)
+    let id = doc.alloc_id()
+    doc.notes.push(DesignNote {
+        id
+        title: title.clone()
+        text: text.clone()
+        anchor
+        resolved: false
+    })
+    doc.dirty = true
+    id
+}
+
+/// Marks a design note resolved or unresolved by ID.
+pub fn Document.set_note_resolved(mut doc: Document, note_id: u64, resolved: bool) fails { DocError } {
+    for i in 0..doc.notes.len() {
+        if doc.notes[i].id == note_id {
+            push_undo(mut doc)
+            doc.notes[i].resolved = resolved
+            doc.dirty = true
+            return
+        }
+    }
+    fail DocError { code: "missing_note", message: "design note $note_id not found" }
+}
+
+/// Adds or replaces a named `SavedView`.
+pub fn Document.add_saved_view(mut doc: Document, view_cfg: SavedView) {
+    push_undo(mut doc)
+    for i in 0..doc.saved_views.len() {
+        if doc.saved_views[i].name == view_cfg.name {
+            doc.saved_views[i] = view_cfg.clone()
+            doc.dirty = true
+            return
+        }
+    }
+    doc.saved_views.push(view_cfg.clone())
+    doc.dirty = true
+}
+
+/// Adds a reference `CanvasImage` and returns its allocated ID.
+pub fn Document.add_canvas(
+    mut doc: Document,
+    name: str,
+    plane: bc_math.Plane,
+    width_mm: f64,
+    height_mm: f64,
+    opacity: f64,
+) -> u64 {
+    let id = doc.alloc_id()
+    doc.canvases.push(CanvasImage {
+        id
+        name: name.clone()
+        plane
+        width_mm
+        height_mm
+        opacity: bc_math.clamp_f64(opacity, 0.0, 1.0)
+        visible: true
+    })
+    doc.dirty = true
+    id
+}
+
+/// Finds a timeline feature index by numeric ID.
+pub fn Document.find_feature_by_id(doc: Document, id: u64) -> Option<u64> {
+    for i in 0..doc.features.len() {
+        if doc.features[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Finds a timeline feature index by numeric ID string or exact feature name.
+pub fn Document.find_feature_index(doc: Document, id_or_name: str) -> Option<u64> {
+    let trimmed: str = id_or_name.trim_view().to_owned()
+    let parsed_id: Option<u64> = try std.num.parse_u64(trimmed)
+    if parsed_id is .Some(id) {
+        if doc.find_feature_by_id(id) is .Some(idx) {
+            return .Some(idx)
+        }
+    }
+    for i in 0..doc.features.len() {
+        if doc.features[i].name == id_or_name {
+            return .Some(i)
+        }
+    }
+    .None
+}

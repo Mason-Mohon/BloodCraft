@@ -1,0 +1,1717 @@
+/// Incremental parametric rebuild engine, expression evaluation, timeline editing,
+/// rollback, undo/redo, checkpoints, and configuration activation.
+namespace bc_doc
+
+priv const MAX_UNDO_HISTORY: u64 = 128u64
+
+/// Summary returned after evaluating the parametric feature timeline.
+pub struct RebuildReport {
+    pub features_evaluated: u64
+    pub features_failed: u64
+    pub body_count: u64
+    pub total_volume_mm3: f64
+    pub errors: Vec<(u64, str)>
+}
+
+/// Preserved visual/material/identity metadata of a body across rebuilds.
+priv struct BodyStyleMeta {
+    priv id: u64
+    priv material_id: str
+    priv appearance: bc_color.Appearance
+    priv visible: bool
+    priv component_id: Option<u64>
+}
+
+// ---------------------------------------------------------------------------
+// Expression & Parsing Helpers
+// ---------------------------------------------------------------------------
+
+priv fn eval_len(expr: str, env: Map<str, bc_expr.Quantity>) -> f64 fails { DocError } {
+    let trimmed: view str = expr.trim_view()
+    if trimmed.is_empty() {
+        fail DocError { code: "expr_error", message: "expected non-empty length expression" }
+    }
+    try {
+        bc_expr.eval_length_mm(expr, env)?
+    } catch {
+        e => fail DocError { code: "expr_error", message: "expression `$expr`: ${e.message}" }
+    }
+}
+
+priv fn eval_len_or_default(
+    expr: str,
+    env: Map<str, bc_expr.Quantity>,
+    default_val: f64,
+) -> f64 fails { DocError } {
+    if expr.trim_view().is_empty() {
+        return default_val
+    }
+    eval_len(expr, env)?
+}
+
+priv fn eval_opt_pos_len(expr: str, env: Map<str, bc_expr.Quantity>) -> Option<f64> fails { DocError } {
+    if expr.trim_view().is_empty() {
+        return .None
+    }
+    let v = eval_len(expr, env)?
+    if v <= bc_math.DIST_TOL {
+        return .None
+    }
+    .Some(v)
+}
+
+/// Evaluates an angle expression to radians.
+/// Expressions with explicit angle units (`45 deg`, `pi/2 rad`, or an `Angle` parameter)
+/// return their canonical radians; bare scalars are interpreted as degrees.
+priv fn eval_angle_to_rad(
+    expr: str,
+    env: Map<str, bc_expr.Quantity>,
+    default_deg: f64,
+) -> f64 fails { DocError } {
+    if expr.trim_view().is_empty() {
+        return bc_math.deg_to_rad(default_deg)
+    }
+    let q = try {
+        bc_expr.eval_str(expr, env)?
+    } catch {
+        e => fail DocError { code: "expr_error", message: "expression `$expr`: ${e.message}" }
+    }
+    match q.dim {
+        .Angle => q.value
+        .Scalar => bc_math.deg_to_rad(q.value)
+        _ => fail DocError {
+            code: "expr_error"
+            message: "expected angle for `$expr`, got ${q.dim.label()}"
+        }
+    }
+}
+
+priv fn eval_scalar_expr(expr: str, env: Map<str, bc_expr.Quantity>) -> f64 fails { DocError } {
+    if expr.trim_view().is_empty() {
+        fail DocError { code: "expr_error", message: "expected non-empty scalar expression" }
+    }
+    try {
+        bc_expr.eval_scalar(expr, env)?
+    } catch {
+        e => fail DocError { code: "expr_error", message: "expression `$expr`: ${e.message}" }
+    }
+}
+
+priv fn parse_bool_str(s: str) -> Option<bool> {
+    let key = std.text.ascii_lower_str(s.trim_view().to_owned())
+    match key {
+        "true" | "1" | "yes" | "on" => .Some(true)
+        "false" | "0" | "no" | "off" => .Some(false)
+        _ => .None
+    }
+}
+
+priv fn parse_bool_op_str(s: str) -> Option<bc_brep.BoolOp> {
+    let key = std.text.ascii_lower_str(s.trim_view().to_owned())
+    match key {
+        "union" | "join" | "add" => .Some(.Union)
+        "subtract" | "cut" | "diff" | "difference" => .Some(.Subtract)
+        "intersect" | "intersection" => .Some(.Intersect)
+        _ => .None
+    }
+}
+
+priv fn parse_opt_target_str(s: str) -> Option<str> {
+    let t: view str = s.trim_view()
+    if t.is_empty() || t == "none" || t == "null" {
+        .None
+    } else {
+        .Some(t.to_owned())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Body Management & SolidOperation Application
+// ---------------------------------------------------------------------------
+
+priv fn unique_body_name(doc: Document, preferred: str, feat_id: u64) -> str {
+    let base = if preferred.trim_view().is_empty() {
+        "Body_$feat_id"
+    } else {
+        preferred.clone()
+    }
+    if doc.find_body_index(base) is .None {
+        return base
+    }
+    let suffix: u64 = 2
+    loop {
+        let cand = "${base}_$suffix"
+        if doc.find_body_index(cand) is .None {
+            return cand
+        }
+        suffix += 1
+    }
+}
+
+priv fn make_body_record(
+    mut doc: Document,
+    name: str,
+    move solid: bc_brep.Solid,
+    source_feature_id: u64,
+    saved_meta: Map<str, BodyStyleMeta>,
+    fallback_style: Option<BodyStyleMeta>,
+) -> BodyRecord {
+    solid.name = name.clone()
+    if saved_meta.get_cloned(name) is .Some(meta) {
+        return BodyRecord {
+            id: meta.id
+            name: name.clone()
+            solid
+            material_id: meta.material_id
+            appearance: meta.appearance
+            visible: meta.visible
+            component_id: meta.component_id
+            source_feature_id
+        }
+    }
+    let id = doc.alloc_id()
+    match fallback_style {
+        .Some(fb) => BodyRecord {
+            id
+            name: name.clone()
+            solid
+            material_id: fb.material_id.clone()
+            appearance: fb.appearance.clone()
+            visible: fb.visible
+            component_id: fb.component_id
+            source_feature_id
+        }
+        .None => BodyRecord {
+            id
+            name: name.clone()
+            solid
+            material_id: bc_color.default_steel().id
+            appearance: bc_color.default_body_appearance()
+            visible: true
+            component_id: .None
+            source_feature_id
+        }
+    }
+}
+
+priv fn clone_body_style(b: BodyRecord) -> BodyStyleMeta {
+    BodyStyleMeta {
+        id: b.id
+        material_id: b.material_id.clone()
+        appearance: b.appearance.clone()
+        visible: b.visible
+        component_id: b.component_id
+    }
+}
+
+priv fn find_target_body_for_op(
+    doc: Document,
+    default_body_name: str,
+    target_body: Option<str>,
+    tool: bc_brep.Solid,
+) -> u64 fails { DocError } {
+    if target_body is .Some(tname) {
+        if !tname.trim_view().is_empty() {
+            let .Some(idx) = doc.find_body_index(tname) else {
+                fail DocError { code: "missing_body", message: "target body `$tname` not found" }
+            }
+            return idx
+        }
+    }
+    if !default_body_name.trim_view().is_empty() {
+        if doc.find_body_index(default_body_name) is .Some(idx) {
+            return idx
+        }
+    }
+    if doc.bodies.is_empty() {
+        fail DocError { code: "missing_body", message: "no target body available for boolean operation" }
+    }
+    // Prefer the most recent body whose bounding box overlaps the tool solid.
+    let tool_box = tool.aabb()
+    let i = doc.bodies.len()
+    while i > 0 {
+        i -= 1
+        if doc.bodies[i].solid.aabb().intersects(tool_box) {
+            return i
+        }
+    }
+    doc.bodies.len() - 1
+}
+
+priv fn apply_solid_op(
+    mut doc: Document,
+    feat_id: u64,
+    default_body_name: str,
+    move tool: bc_brep.Solid,
+    op: SolidOperation,
+    target_body: Option<str>,
+    saved_meta: Map<str, BodyStyleMeta>,
+) -> Vec<str> fails { DocError } {
+    match op {
+        .NewBody => {
+            let bname = unique_body_name(doc, default_body_name, feat_id)
+            let rec = make_body_record(mut doc, bname, move tool, feat_id, saved_meta, .None)
+            doc.bodies.push(move rec)
+            [bname]
+        }
+        .Join | .Cut | .Intersect => {
+            let bool_op: bc_brep.BoolOp = match op {
+                .Join => .Union
+                .Cut => .Subtract
+                .Intersect => .Intersect
+                .NewBody => .Union
+            }
+            let idx = find_target_body_for_op(doc, default_body_name, target_body, tool)?
+            let tname = doc.bodies[idx].name.clone()
+            let res = try {
+                bc_brep.boolean_op(tname, doc.bodies[idx].solid, tool, bool_op)?
+            } catch {
+                e => fail DocError { code: e.code, message: e.message }
+            }
+            doc.bodies[idx].solid = move res
+            [tname]
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Construction Geometry Evaluation
+// ---------------------------------------------------------------------------
+
+priv fn eval_construct_geom_by_id(
+    mut doc: Document,
+    geom_id: u64,
+    env: Map<str, bc_expr.Quantity>,
+) fails { DocError } {
+    let idx: Option<u64> = .None
+    for i in 0..doc.construct_geoms.len() {
+        if doc.construct_geoms[i].id == geom_id {
+            idx = .Some(i)
+            break
+        }
+    }
+    let .Some(gi) = idx else {
+        fail DocError { code: "missing_construct", message: "construction geometry $geom_id not found" }
+    }
+    let kind = doc.construct_geoms[gi].kind.clone()
+    match kind {
+        .OffsetPlane { base_plane, offset_expr } => {
+            let .Some(base) = doc.resolve_plane(base_plane) else {
+                fail DocError { code: "missing_plane", message: "base plane `$base_plane` not found" }
+            }
+            let dist = eval_len_or_default(offset_expr, env, 0.0)?
+            doc.construct_geoms[gi].plane = base.offset(dist)
+        }
+        .AnglePlane { base_plane, axis, angle_expr } => {
+            let .Some(base) = doc.resolve_plane(base_plane) else {
+                fail DocError { code: "missing_plane", message: "base plane `$base_plane` not found" }
+            }
+            let .Some(ax) = axis.try_normalize() else {
+                fail DocError { code: "invalid_axis", message: "angle plane axis must be non-zero" }
+            }
+            let rad = eval_angle_to_rad(angle_expr, env, 0.0)?
+            let rot = bc_math.Mat3.rotation_axis_angle(ax, rad)
+            let new_n = rot.mul_vec(base.normal).normalize()
+            let new_x = rot.mul_vec(base.x_axis).normalize()
+            let new_y = new_n.cross(new_x).normalize()
+            doc.construct_geoms[gi].plane = bc_math.Plane {
+                origin: base.origin
+                normal: new_n
+                x_axis: new_x
+                y_axis: new_y
+            }
+        }
+        .ThreePointPlane { p0, p1, p2 } => {
+            let .Some(pl) = bc_math.Plane.from_three_points(p0, p1, p2) else {
+                fail DocError { code: "invalid_plane", message: "three-point plane points are collinear" }
+            }
+            doc.construct_geoms[gi].plane = pl
+        }
+        .MidPlane { p0, p1, normal } => {
+            let mid = p0.lerp(p1, 0.5)
+            let n_opt = normal.try_normalize()
+            let n = match n_opt {
+                .Some(u) => u
+                .None => {
+                    let .Some(d) = p1.sub(p0).try_normalize() else {
+                        fail DocError { code: "invalid_plane", message: "mid-plane points coincide with zero normal" }
+                    }
+                    d
+                }
+            }
+            doc.construct_geoms[gi].plane = bc_math.Plane.from_origin_normal(mid, n)
+        }
+        .AxisTwoPoints { p0, p1 } => {
+            let .Some(dir) = p1.sub(p0).try_normalize() else {
+                fail DocError { code: "invalid_axis", message: "axis endpoints coincide" }
+            }
+            doc.construct_geoms[gi].axis_origin = p0
+            doc.construct_geoms[gi].axis_dir = dir
+        }
+        .PointCoords { pos } => {
+            if !pos.is_finite() {
+                fail DocError { code: "invalid_point", message: "construction point coordinates must be finite" }
+            }
+            doc.construct_geoms[gi].point = pos
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sketch Profile Extraction Helper
+// ---------------------------------------------------------------------------
+
+priv fn extract_sketch_profile_2d(
+    doc: Document,
+    sketch_id: u64,
+    profile_index: u64,
+) -> (bc_math.Plane, bc_brep.Profile2D) fails { DocError } {
+    let .Some(sidx) = doc.find_sketch_index(sketch_id) else {
+        fail DocError { code: "missing_sketch", message: "sketch $sketch_id not found" }
+    }
+    let sk = doc.sketches[sidx]
+    let profiles = bc_sketch.extract_profiles(sk)
+    if profiles.is_empty() {
+        fail DocError { code: "no_profiles", message: "sketch $sketch_id has no closed profiles" }
+    }
+    if profile_index >= profiles.len() {
+        fail DocError {
+            code: "invalid_profile_index"
+            message: "profile index $profile_index out of range (sketch $sketch_id has ${profiles.len()} profiles)"
+        }
+    }
+    let prof = profiles[profile_index]
+    (sk.plane, bc_brep.Profile2D.new(prof.outer, prof.holes))
+}
+
+// ---------------------------------------------------------------------------
+// Hole Standard Resolution Helper
+// ---------------------------------------------------------------------------
+
+priv fn parse_hole_standard_spec(standard: str) -> (str, bc_standards.ClearanceFit, bool, bool) {
+    let raw = standard.trim_view().to_owned()
+    let fit: bc_standards.ClearanceFit = .Normal
+    let auto_cbore = false
+    let auto_csink = false
+    let base = raw.clone()
+
+    // Support optional colon modifiers such as "M6:close", "M6:cbore", "M6:csink"
+    let colon_pos: Option<u64> = .None
+    for i in 0..raw.len() {
+        if raw.byte(i) == ':' {
+            colon_pos = .Some(i)
+            break
+        }
+    }
+    if colon_pos is .Some(pos) {
+        let head: view str = raw[0..pos]
+        let tail: view str = raw[(pos + 1)..raw.len()]
+        base = head.trim_view().to_owned()
+        let mod_str = std.text.ascii_lower_str(tail.trim_view().to_owned())
+        if mod_str.contains("close") { fit = .Close }
+        else if mod_str.contains("loose") { fit = .Loose }
+        if mod_str.contains("cbore") { auto_cbore = true }
+        if mod_str.contains("csink") { auto_csink = true }
+    }
+    (base, fit, auto_cbore, auto_csink)
+}
+
+// ---------------------------------------------------------------------------
+// Single Feature Evaluator
+// ---------------------------------------------------------------------------
+
+priv fn eval_feature(
+    mut doc: Document,
+    feat: Feature,
+    env: Map<str, bc_expr.Quantity>,
+    sketch_errors: Map<u64, str>,
+    saved_meta: Map<str, BodyStyleMeta>,
+) -> Vec<str> fails { DocError } {
+    let bname = if feat.body_name.trim_view().is_empty() {
+        feat.name.clone()
+    } else {
+        feat.body_name.clone()
+    }
+
+    match feat.kind {
+        .Box { length_expr, width_expr, height_expr, origin, centered, op, target_body } => {
+            let l = eval_len(length_expr, env)?
+            let w = eval_len(width_expr, env)?
+            let h = eval_len(height_expr, env)?
+            let solid = try {
+                bc_brep.new_box(bname, l, w, h, origin, centered)?
+            } catch {
+                e => fail DocError { code: e.code, message: e.message }
+            }
+            apply_solid_op(mut doc, feat.id, bname, move solid, op, target_body, saved_meta)?
+        }
+        .Cylinder { radius_expr, height_expr, base_center, axis, op, target_body } => {
+            let r = eval_len(radius_expr, env)?
+            let h = eval_len(height_expr, env)?
+            let solid = try {
+                bc_brep.new_cylinder(bname, r, h, base_center, axis, 48)?
+            } catch {
+                e => fail DocError { code: e.code, message: e.message }
+            }
+            apply_solid_op(mut doc, feat.id, bname, move solid, op, target_body, saved_meta)?
+        }
+        .Sphere { radius_expr, center, op, target_body } => {
+            let r = eval_len(radius_expr, env)?
+            let solid = try {
+                bc_brep.new_sphere(bname, r, center, 48, 24)?
+            } catch {
+                e => fail DocError { code: e.code, message: e.message }
+            }
+            apply_solid_op(mut doc, feat.id, bname, move solid, op, target_body, saved_meta)?
+        }
+        .Cone { r_bottom_expr, r_top_expr, height_expr, base_center, axis, op, target_body } => {
+            let rb = eval_len_or_default(r_bottom_expr, env, 0.0)?
+            let rt = eval_len_or_default(r_top_expr, env, 0.0)?
+            let h = eval_len(height_expr, env)?
+            let solid = try {
+                bc_brep.new_cone(bname, rb, rt, h, base_center, axis, 48)?
+            } catch {
+                e => fail DocError { code: e.code, message: e.message }
+            }
+            apply_solid_op(mut doc, feat.id, bname, move solid, op, target_body, saved_meta)?
+        }
+        .Torus { major_r_expr, minor_r_expr, plane, op, target_body } => {
+            let rmaj = eval_len(major_r_expr, env)?
+            let rmin = eval_len(minor_r_expr, env)?
+            let solid = try {
+                bc_brep.new_torus(bname, rmaj, rmin, plane, 48, 24)?
+            } catch {
+                e => fail DocError { code: e.code, message: e.message }
+            }
+            apply_solid_op(mut doc, feat.id, bname, move solid, op, target_body, saved_meta)?
+        }
+        .Coil { major_r_expr, section_r_expr, pitch_expr, turns_expr, base_center, op } => {
+            let rmaj = eval_len(major_r_expr, env)?
+            let rsec = eval_len(section_r_expr, env)?
+            let pitch = eval_len(pitch_expr, env)?
+            let turns = eval_scalar_expr(turns_expr, env)?
+            let solid = try {
+                bc_brep.new_coil(bname, rmaj, rsec, pitch, turns, base_center, 24)?
+            } catch {
+                e => fail DocError { code: e.code, message: e.message }
+            }
+            apply_solid_op(mut doc, feat.id, bname, move solid, op, .None, saved_meta)?
+        }
+        .Pipe { outer_r_expr, inner_r_expr, height_expr, base_center, axis, op } => {
+            let ro = eval_len(outer_r_expr, env)?
+            let ri = eval_len(inner_r_expr, env)?
+            let h = eval_len(height_expr, env)?
+            let solid = try {
+                bc_brep.new_pipe(bname, ro, ri, h, base_center, axis, 48)?
+            } catch {
+                e => fail DocError { code: e.code, message: e.message }
+            }
+            apply_solid_op(mut doc, feat.id, bname, move solid, op, .None, saved_meta)?
+        }
+        .SketchRef { sketch_id } => {
+            if doc.find_sketch_index(sketch_id) is .None {
+                fail DocError { code: "missing_sketch", message: "sketch $sketch_id not found" }
+            }
+            if sketch_errors.get_view(sketch_id) is .Some(serr) {
+                fail DocError { code: "sketch_solve_failed", message: "sketch $sketch_id: $serr" }
+            }
+            []
+        }
+        .Extrude { sketch_id, profile_index, dist_pos_expr, dist_neg_expr, symmetric, taper_deg_expr, thin_wall_expr, op, target_body } => {
+            if sketch_errors.get_view(sketch_id) is .Some(serr) {
+                fail DocError { code: "sketch_solve_failed", message: "sketch $sketch_id: $serr" }
+            }
+            let (plane, prof) = extract_sketch_profile_2d(doc, sketch_id, profile_index)?
+            let d_pos = eval_len_or_default(dist_pos_expr, env, 0.0)?
+            let d_neg = if symmetric { d_pos } else { eval_len_or_default(dist_neg_expr, env, 0.0)? }
+            let taper_rad = eval_angle_to_rad(taper_deg_expr, env, 0.0)?
+            let thin_wall = eval_opt_pos_len(thin_wall_expr, env)?
+            let solid = try {
+                bc_brep.extrude_profile(bname, plane, prof, d_pos, d_neg, taper_rad, thin_wall)?
+            } catch {
+                e => fail DocError { code: e.code, message: e.message }
+            }
+            apply_solid_op(mut doc, feat.id, bname, move solid, op, target_body, saved_meta)?
+        }
+        .Revolve { sketch_id, profile_index, axis_origin, axis_dir, angle_deg_expr, op, target_body } => {
+            if sketch_errors.get_view(sketch_id) is .Some(serr) {
+                fail DocError { code: "sketch_solve_failed", message: "sketch $sketch_id: $serr" }
+            }
+            let (plane, prof) = extract_sketch_profile_2d(doc, sketch_id, profile_index)?
+            let ang_rad = eval_angle_to_rad(angle_deg_expr, env, 360.0)?
+            let solid = try {
+                bc_brep.revolve_profile(bname, plane, prof, axis_origin, axis_dir, ang_rad, 48)?
+            } catch {
+                e => fail DocError { code: e.code, message: e.message }
+            }
+            apply_solid_op(mut doc, feat.id, bname, move solid, op, target_body, saved_meta)?
+        }
+        .Sweep { sketch_id, profile_index, path_points, twist_deg_expr, op } => {
+            if sketch_errors.get_view(sketch_id) is .Some(serr) {
+                fail DocError { code: "sketch_solve_failed", message: "sketch $sketch_id: $serr" }
+            }
+            let (_, prof) = extract_sketch_profile_2d(doc, sketch_id, profile_index)?
+            if path_points.len() < 2 {
+                fail DocError { code: "invalid_sweep", message: "sweep requires at least 2 path points" }
+            }
+            let path: bc_geom.Curve3D = if path_points.len() == 2 {
+                .Line(bc_geom.Line3.new(path_points[0], path_points[1]))
+            } else {
+                let deg = if path_points.len() >= 4 { 3u64 } else { path_points.len() - 1 }
+                let nurbs = try {
+                    bc_geom.NurbsCurve3.from_points_fit(path_points.view_of(), deg)?
+                } catch {
+                    e => fail DocError { code: "invalid_sweep", message: e.message }
+                }
+                .Nurbs(move nurbs)
+            }
+            let twist_rad = eval_angle_to_rad(twist_deg_expr, env, 0.0)?
+            let solid = try {
+                bc_brep.sweep_profile(bname, prof, path, twist_rad, 1.0, 32)?
+            } catch {
+                e => fail DocError { code: e.code, message: e.message }
+            }
+            apply_solid_op(mut doc, feat.id, bname, move solid, op, .None, saved_meta)?
+        }
+        .Loft { sketch_ids, op } => {
+            if sketch_ids.len() < 2 {
+                fail DocError { code: "invalid_loft", message: "loft requires at least 2 sketches" }
+            }
+            let sections: Vec<(bc_math.Plane, Vec<bc_math.Vec2>)> = Vec.with_capacity(sketch_ids.len())
+            for i in 0..sketch_ids.len() {
+                let sid = sketch_ids[i]
+                if sketch_errors.get_view(sid) is .Some(serr) {
+                    fail DocError { code: "sketch_solve_failed", message: "sketch $sid: $serr" }
+                }
+                let (pl, prof) = extract_sketch_profile_2d(doc, sid, 0)?
+                sections.push((pl, prof.outer))
+            }
+            let solid = try {
+                bc_brep.loft_profiles(bname, sections, true, 1)?
+            } catch {
+                e => fail DocError { code: e.code, message: e.message }
+            }
+            apply_solid_op(mut doc, feat.id, bname, move solid, op, .None, saved_meta)?
+        }
+        .Combine { target_body, tool_bodies, op, keep_tools } => {
+            let .Some(t_idx) = doc.find_body_index(target_body) else {
+                fail DocError { code: "missing_body", message: "combine target body `$target_body` not found" }
+            }
+            if tool_bodies.is_empty() {
+                fail DocError { code: "invalid_combine", message: "combine requires at least one tool body" }
+            }
+            let cur = doc.bodies[t_idx].solid.clone()
+            let remove_names: Set<str> = Set.new()
+            for i in 0..tool_bodies.len() {
+                let tool_name = tool_bodies[i]
+                if tool_name == target_body {
+                    fail DocError { code: "invalid_combine", message: "cannot combine body `$target_body` with itself" }
+                }
+                let .Some(tool_idx) = doc.find_body_index(tool_name) else {
+                    fail DocError { code: "missing_body", message: "combine tool body `$tool_name` not found" }
+                }
+                cur = try {
+                    bc_brep.boolean_op(target_body, cur, doc.bodies[tool_idx].solid, op)?
+                } catch {
+                    e => fail DocError { code: e.code, message: e.message }
+                }
+                if !keep_tools {
+                    let _ = remove_names.insert(tool_name.clone())
+                }
+            }
+            doc.bodies[t_idx].solid = move cur
+            if !keep_tools && !remove_names.is_empty() {
+                let kept: Vec<BodyRecord> = Vec.with_capacity(doc.bodies.len())
+                for b in move std.mem.take(mut doc.bodies) {
+                    if !remove_names.contains(b.name) {
+                        kept.push(move b)
+                    }
+                }
+                doc.bodies = move kept
+            }
+            [target_body.clone()]
+        }
+        .SplitBody { target_body, plane } => {
+            let .Some(t_idx) = doc.find_body_index(target_body) else {
+                fail DocError { code: "missing_body", message: "split target body `$target_body` not found" }
+            }
+            let style = clone_body_style(doc.bodies[t_idx])
+            let (pos_opt, neg_opt) = try {
+                bc_brep.split_body(doc.bodies[t_idx].solid, plane)?
+            } catch {
+                e => fail DocError { code: e.code, message: e.message }
+            }
+            match (pos_opt, neg_opt) {
+                (.Some(pos_s), .Some(neg_s)) => {
+                    let pos_solid = pos_s
+                    pos_solid.name = target_body.clone()
+                    doc.bodies[t_idx].solid = move pos_solid
+                    let split_pref = if !feat.body_name.trim_view().is_empty() && feat.body_name != target_body {
+                        feat.body_name.clone()
+                    } else {
+                        "${target_body}_split"
+                    }
+                    let split_name = unique_body_name(doc, split_pref, feat.id)
+                    let rec = make_body_record(mut doc, split_name, move neg_s, feat.id, saved_meta, .Some(style))
+                    doc.bodies.push(move rec)
+                    [target_body.clone(), split_name]
+                }
+                (.Some(only_s), .None) => {
+                    let s = only_s
+                    s.name = target_body.clone()
+                    doc.bodies[t_idx].solid = move s
+                    [target_body.clone()]
+                }
+                (.None, .Some(only_s)) => {
+                    let s = only_s
+                    s.name = target_body.clone()
+                    doc.bodies[t_idx].solid = move s
+                    [target_body.clone()]
+                }
+                (.None, .None) => {
+                    fail DocError { code: "split_failed", message: "split body produced no geometry" }
+                }
+            }
+        }
+        .Fillet { target_body, edge_picks, radius_expr } => {
+            let .Some(t_idx) = doc.find_body_index(target_body) else {
+                fail DocError { code: "missing_body", message: "fillet target body `$target_body` not found" }
+            }
+            let r = eval_len(radius_expr, env)?
+            let res = try {
+                bc_brep.fillet_edges(doc.bodies[t_idx].solid, edge_picks, r, 8)?
+            } catch {
+                e => fail DocError { code: e.code, message: e.message }
+            }
+            doc.bodies[t_idx].solid = move res
+            [target_body.clone()]
+        }
+        .Chamfer { target_body, edge_picks, d1_expr, d2_expr } => {
+            let .Some(t_idx) = doc.find_body_index(target_body) else {
+                fail DocError { code: "missing_body", message: "chamfer target body `$target_body` not found" }
+            }
+            let d1 = eval_len(d1_expr, env)?
+            let d2 = if d2_expr.trim_view().is_empty() { d1 } else { eval_len(d2_expr, env)? }
+            let res = try {
+                bc_brep.chamfer_edges(doc.bodies[t_idx].solid, edge_picks, d1, d2)?
+            } catch {
+                e => fail DocError { code: e.code, message: e.message }
+            }
+            doc.bodies[t_idx].solid = move res
+            [target_body.clone()]
+        }
+        .Shell { target_body, open_face_picks, thickness_expr, outward } => {
+            let .Some(t_idx) = doc.find_body_index(target_body) else {
+                fail DocError { code: "missing_body", message: "shell target body `$target_body` not found" }
+            }
+            let th = eval_len(thickness_expr, env)?
+            let res = try {
+                bc_brep.shell_solid(doc.bodies[t_idx].solid, open_face_picks, th, outward)?
+            } catch {
+                e => fail DocError { code: e.code, message: e.message }
+            }
+            doc.bodies[t_idx].solid = move res
+            [target_body.clone()]
+        }
+        .Draft { target_body, face_picks, pull_dir, neutral_plane, angle_deg_expr } => {
+            let .Some(t_idx) = doc.find_body_index(target_body) else {
+                fail DocError { code: "missing_body", message: "draft target body `$target_body` not found" }
+            }
+            let ang_rad = eval_angle_to_rad(angle_deg_expr, env, 0.0)?
+            let res = try {
+                bc_brep.draft_faces(doc.bodies[t_idx].solid, face_picks, pull_dir, neutral_plane, ang_rad)?
+            } catch {
+                e => fail DocError { code: e.code, message: e.message }
+            }
+            doc.bodies[t_idx].solid = move res
+            [target_body.clone()]
+        }
+        .OffsetFace { target_body, face_picks, distance_expr } => {
+            let .Some(t_idx) = doc.find_body_index(target_body) else {
+                fail DocError { code: "missing_body", message: "offset target body `$target_body` not found" }
+            }
+            let dist = eval_len(distance_expr, env)?
+            let res = try {
+                bc_brep.offset_faces(doc.bodies[t_idx].solid, face_picks, dist)?
+            } catch {
+                e => fail DocError { code: e.code, message: e.message }
+            }
+            doc.bodies[t_idx].solid = move res
+            [target_body.clone()]
+        }
+        .Hole { target_body, origin, axis, dia_expr, depth_expr, through_all, standard, cbore_dia_expr, cbore_depth_expr, csink_dia_expr, csink_angle_deg } => {
+            let .Some(t_idx) = doc.find_body_index(target_body) else {
+                fail DocError { code: "missing_body", message: "hole target body `$target_body` not found" }
+            }
+            let depth = if through_all && depth_expr.trim_view().is_empty() {
+                0.0
+            } else {
+                eval_len_or_default(depth_expr, env, 0.0)?
+            }
+            let std_trim: view str = standard.trim_view()
+            let res: bc_brep.Solid = if !std_trim.is_empty() {
+                let (base_std, fit, mod_cbore, mod_csink) = parse_hole_standard_spec(standard)
+                let cb_key = std.text.ascii_lower_str(cbore_dia_expr.trim_view().to_owned())
+                let cs_key = std.text.ascii_lower_str(csink_dia_expr.trim_view().to_owned())
+                let auto_cb = mod_cbore || cb_key == "auto" || cb_key == "cbore"
+                let auto_cs = mod_csink || cs_key == "auto" || cs_key == "csink"
+                let has_custom_cb = !cb_key.is_empty() && cb_key != "auto" && cb_key != "cbore"
+                let has_custom_cs = !cs_key.is_empty() && cs_key != "auto" && cs_key != "csink"
+
+                if dia_expr.trim_view().is_empty() && !has_custom_cb && !has_custom_cs {
+                    try {
+                        bc_brep.drill_standard_hole(
+                            doc.bodies[t_idx].solid,
+                            origin,
+                            axis,
+                            base_std,
+                            fit,
+                            depth,
+                            through_all,
+                            auto_cb,
+                            auto_cs,
+                        )?
+                    } catch {
+                        e => fail DocError { code: e.code, message: e.message }
+                    }
+                } else {
+                    let .Some(spec) = bc_standards.lookup_thread(base_std) else {
+                        fail DocError { code: "unknown_thread", message: "unknown thread standard `$base_std`" }
+                    }
+                    let dia = if dia_expr.trim_view().is_empty() {
+                        bc_standards.clearance_hole_mm(base_std, fit) ?? spec.tap_drill_mm
+                    } else {
+                        eval_len(dia_expr, env)?
+                    }
+                    let cb_dia: Option<f64> = if auto_cb && spec.cbore_dia_mm > 0.0 {
+                        .Some(spec.cbore_dia_mm)
+                    } else if has_custom_cb {
+                        eval_opt_pos_len(cbore_dia_expr, env)?
+                    } else {
+                        .None
+                    }
+                    let cb_dep: Option<f64> = if auto_cb && spec.cbore_depth_mm > 0.0 {
+                        .Some(spec.cbore_depth_mm)
+                    } else if has_custom_cb {
+                        eval_opt_pos_len(cbore_depth_expr, env)?
+                    } else {
+                        .None
+                    }
+                    let cs_dia: Option<f64> = if auto_cs && spec.csink_dia_mm > 0.0 {
+                        .Some(spec.csink_dia_mm)
+                    } else if has_custom_cs {
+                        eval_opt_pos_len(csink_dia_expr, env)?
+                    } else {
+                        .None
+                    }
+                    let cs_ang: Option<f64> = if cs_dia.is_some() {
+                        let a = if csink_angle_deg > 0.0 { csink_angle_deg } else if spec.csink_angle_deg > 0.0 { spec.csink_angle_deg } else { 90.0 }
+                        .Some(a)
+                    } else {
+                        .None
+                    }
+                    try {
+                        bc_brep.drill_hole(
+                            doc.bodies[t_idx].solid,
+                            origin,
+                            axis,
+                            dia,
+                            depth,
+                            through_all,
+                            cb_dia,
+                            cb_dep,
+                            cs_dia,
+                            cs_ang,
+                        )?
+                    } catch {
+                        e => fail DocError { code: e.code, message: e.message }
+                    }
+                }
+            } else {
+                let dia = eval_len(dia_expr, env)?
+                let cb_dia = eval_opt_pos_len(cbore_dia_expr, env)?
+                let cb_dep = eval_opt_pos_len(cbore_depth_expr, env)?
+                let cs_dia = eval_opt_pos_len(csink_dia_expr, env)?
+                let cs_ang: Option<f64> = if cs_dia.is_some() {
+                    .Some(if csink_angle_deg > 0.0 { csink_angle_deg } else { 90.0 })
+                } else {
+                    .None
+                }
+                try {
+                    bc_brep.drill_hole(
+                        doc.bodies[t_idx].solid,
+                        origin,
+                        axis,
+                        dia,
+                        depth,
+                        through_all,
+                        cb_dia,
+                        cb_dep,
+                        cs_dia,
+                        cs_ang,
+                    )?
+                } catch {
+                    e => fail DocError { code: e.code, message: e.message }
+                }
+            }
+            doc.bodies[t_idx].solid = move res
+            [target_body.clone()]
+        }
+        .PatternRect { target_body, dir1, count1, spacing1_expr, dir2, count2, spacing2_expr } => {
+            let .Some(t_idx) = doc.find_body_index(target_body) else {
+                fail DocError { code: "missing_body", message: "pattern target body `$target_body` not found" }
+            }
+            if count1 == 0 || count2 == 0 {
+                fail DocError { code: "invalid_pattern", message: "rectangular pattern counts must be >= 1" }
+            }
+            let s1 = eval_len_or_default(spacing1_expr, env, 0.0)?
+            let s2 = eval_len_or_default(spacing2_expr, env, 0.0)?
+            let style = clone_body_style(doc.bodies[t_idx])
+            let copies = bc_brep.pattern_rectangular(doc.bodies[t_idx].solid, dir1, count1, s1, dir2, count2, s2)
+            let produced: Vec<str> = []
+            for k in 1..copies.len() {
+                let inst = copies[k].clone()
+                let cname = unique_body_name(doc, inst.name, feat.id)
+                let rec = make_body_record(mut doc, cname, move inst, feat.id, saved_meta, .Some(style.clone()))
+                doc.bodies.push(move rec)
+                produced.push(cname)
+            }
+            produced
+        }
+        .PatternCirc { target_body, axis_origin, axis_dir, count, total_angle_deg_expr } => {
+            let .Some(t_idx) = doc.find_body_index(target_body) else {
+                fail DocError { code: "missing_body", message: "pattern target body `$target_body` not found" }
+            }
+            if count == 0 {
+                fail DocError { code: "invalid_pattern", message: "circular pattern count must be >= 1" }
+            }
+            let total_rad = eval_angle_to_rad(total_angle_deg_expr, env, 360.0)?
+            let style = clone_body_style(doc.bodies[t_idx])
+            let copies = bc_brep.pattern_circular(doc.bodies[t_idx].solid, axis_origin, axis_dir, count, total_rad)
+            let produced: Vec<str> = []
+            for k in 1..copies.len() {
+                let inst = copies[k].clone()
+                let cname = unique_body_name(doc, inst.name, feat.id)
+                let rec = make_body_record(mut doc, cname, move inst, feat.id, saved_meta, .Some(style.clone()))
+                doc.bodies.push(move rec)
+                produced.push(cname)
+            }
+            produced
+        }
+        .Mirror { target_body, plane, join } => {
+            let .Some(t_idx) = doc.find_body_index(target_body) else {
+                fail DocError { code: "missing_body", message: "mirror target body `$target_body` not found" }
+            }
+            let style = clone_body_style(doc.bodies[t_idx])
+            let mirrored = doc.bodies[t_idx].solid.mirror(plane)
+            if join {
+                let joined = try {
+                    bc_brep.boolean_op(target_body, doc.bodies[t_idx].solid, mirrored, .Union)?
+                } catch {
+                    e => fail DocError { code: e.code, message: e.message }
+                }
+                doc.bodies[t_idx].solid = move joined
+                [target_body.clone()]
+            } else {
+                let pref = if !feat.body_name.trim_view().is_empty() && feat.body_name != target_body {
+                    feat.body_name.clone()
+                } else {
+                    "${target_body}_mirror"
+                }
+                let mname = unique_body_name(doc, pref, feat.id)
+                let rec = make_body_record(mut doc, mname, move mirrored, feat.id, saved_meta, .Some(style))
+                doc.bodies.push(move rec)
+                [mname]
+            }
+        }
+        .MoveCopy { target_body, translation, rotation_deg, copy } => {
+            let .Some(t_idx) = doc.find_body_index(target_body) else {
+                fail DocError { code: "missing_body", message: "move/copy target body `$target_body` not found" }
+            }
+            let style = clone_body_style(doc.bodies[t_idx])
+            let q = bc_math.Quat.from_euler_xyz(
+                bc_math.deg_to_rad(rotation_deg.x),
+                bc_math.deg_to_rad(rotation_deg.y),
+                bc_math.deg_to_rad(rotation_deg.z),
+            )
+            let xform = bc_math.Mat4.from_mat3_translation(q.to_mat3(), translation)
+            let moved = doc.bodies[t_idx].solid.transform(xform)
+            if copy {
+                let pref = if !feat.body_name.trim_view().is_empty() && feat.body_name != target_body {
+                    feat.body_name.clone()
+                } else {
+                    "${target_body}_copy"
+                }
+                let cname = unique_body_name(doc, pref, feat.id)
+                let rec = make_body_record(mut doc, cname, move moved, feat.id, saved_meta, .Some(style))
+                doc.bodies.push(move rec)
+                [cname]
+            } else {
+                moved.name = target_body.clone()
+                doc.bodies[t_idx].solid = move moved
+                [target_body.clone()]
+            }
+        }
+        .Scale { target_body, sx_expr, sy_expr, sz_expr, pivot } => {
+            let .Some(t_idx) = doc.find_body_index(target_body) else {
+                fail DocError { code: "missing_body", message: "scale target body `$target_body` not found" }
+            }
+            let sx = eval_scalar_expr(sx_expr, env)?
+            let sy = if sy_expr.trim_view().is_empty() { sx } else { eval_scalar_expr(sy_expr, env)? }
+            let sz = if sz_expr.trim_view().is_empty() { sx } else { eval_scalar_expr(sz_expr, env)? }
+            if !std.f64.is_finite(sx) || !std.f64.is_finite(sy) || !std.f64.is_finite(sz)
+                || sx <= bc_math.DIST_TOL || sy <= bc_math.DIST_TOL || sz <= bc_math.DIST_TOL
+            {
+                fail DocError { code: "invalid_scale", message: "scale factors must be finite and positive" }
+            }
+            let scaled = doc.bodies[t_idx].solid.scale(sx, sy, sz, pivot)
+            scaled.name = target_body.clone()
+            doc.bodies[t_idx].solid = move scaled
+            [target_body.clone()]
+        }
+        .Thicken { target_body, thickness_expr, symmetric } => {
+            let .Some(t_idx) = doc.find_body_index(target_body) else {
+                fail DocError { code: "missing_body", message: "thicken target body `$target_body` not found" }
+            }
+            let th = eval_len(thickness_expr, env)?
+            let res = try {
+                bc_brep.thicken_surface(doc.bodies[t_idx].solid, th, symmetric)?
+            } catch {
+                e => fail DocError { code: e.code, message: e.message }
+            }
+            res.name = target_body.clone()
+            doc.bodies[t_idx].solid = move res
+            [target_body.clone()]
+        }
+        .Construct { geom_id } => {
+            eval_construct_geom_by_id(mut doc, geom_id, env)?
+            []
+        }
+        .ImportedSolid { solid } => {
+            let pref = if !feat.body_name.trim_view().is_empty() {
+                feat.body_name.clone()
+            } else {
+                solid.name.clone()
+            }
+            let solid_copy = solid.clone()
+            apply_solid_op(mut doc, feat.id, pref, move solid_copy, .NewBody, .None, saved_meta)?
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Core Rebuild Engine
+// ---------------------------------------------------------------------------
+
+/// Rebuilds the entire parametric document cleanly up to `doc.rollback_index`:
+/// applies active configuration overrides & suppressions, solves all sketches against
+/// the working parameter table, evaluates timeline features in order, and preserves
+/// body materials, appearances, visibility, and component assignments across rebuilds.
+pub fn rebuild(mut doc: Document) -> RebuildReport {
+    // 1. Snapshot existing body metadata by name so appearances/materials survive rebuilds.
+    let saved_meta: Map<str, BodyStyleMeta> = Map.with_capacity(doc.bodies.len())
+    for i in 0..doc.bodies.len() {
+        let b = doc.bodies[i]
+        saved_meta.insert(b.name.clone(), clone_body_style(b))
+    }
+    doc.bodies.clear()
+
+    let errors: Vec<(u64, str)> = []
+
+    // 2. Build working parameter table & suppression set from active configuration.
+    let work_params = doc.params.clone()
+    let config_suppressed: Set<u64> = Set.new()
+    if !doc.active_config.trim_view().is_empty() {
+        let cfg_idx: Option<u64> = .None
+        for i in 0..doc.configs.len() {
+            if doc.configs[i].name == doc.active_config {
+                cfg_idx = .Some(i)
+                break
+            }
+        }
+        if cfg_idx is .Some(ci) {
+            let row = doc.configs[ci]
+            for j in 0..row.suppressed_features.len() {
+                let _ = config_suppressed.insert(row.suppressed_features[j])
+            }
+            let updates: Vec<(str, str)> = []
+            for j in 0..row.param_overrides.len() {
+                let (pname, pexpr) = row.param_overrides[j]
+                if work_params.contains(pname) {
+                    updates.push((pname.clone(), pexpr.clone()))
+                } else {
+                    let add_res = try work_params.add(pname, pexpr, .Scalar, "")
+                    if add_res is .Err(e) {
+                        errors.push((0u64, "config `${row.name}` override `$pname`: ${e.message}"))
+                    }
+                }
+            }
+            if !updates.is_empty() {
+                let batch_res = try work_params.set_batch(updates)
+                if batch_res is .Err(e) {
+                    errors.push((0u64, "config `${row.name}` parameter override failed: ${e.message}"))
+                }
+            }
+        }
+    }
+    let env: Map<str, bc_expr.Quantity> = work_params.to_env()
+
+    // 3. Evaluate any standalone construction geometry not driven by a timeline Construct feature.
+    let timeline_construct_ids: Set<u64> = Set.new()
+    for i in 0..doc.features.len() {
+        if doc.features[i].kind is .Construct { geom_id } {
+            let _ = timeline_construct_ids.insert(geom_id)
+        }
+    }
+    for i in 0..doc.construct_geoms.len() {
+        let gid = doc.construct_geoms[i].id
+        if !timeline_construct_ids.contains(gid) {
+            let cg_res = try eval_construct_geom_by_id(mut doc, gid, env)
+            if cg_res is .Err(e) {
+                errors.push((gid, e.message))
+            }
+        }
+    }
+
+    // 4. Solve all parametric sketches against the working parameter table.
+    let sketch_errors: Map<u64, str> = Map.new()
+    for sk in mut doc.sketches {
+        let rep = bc_sketch.evaluate_expressions_and_solve(mut sk, work_params)
+        if !rep.converged {
+            sketch_errors.insert(sk.id, rep.status)
+        }
+    }
+
+    // 5. Evaluate timeline features up to rollback_index.
+    let n_feats = doc.features.len()
+    let active_limit: u64 = match doc.rollback_index {
+        .Some(rb) => if rb < n_feats { rb } else { n_feats }
+        .None => n_feats
+    }
+
+    let evaluated: u64 = 0
+    let failed: u64 = 0
+
+    for i in 0..n_feats {
+        if i >= active_limit {
+            doc.features[i].status = .RolledBack
+            doc.features[i].error_msg = ""
+            doc.features[i].produced_bodies = []
+            continue
+        }
+
+        let feat_id = doc.features[i].id
+        if doc.features[i].suppressed || config_suppressed.contains(feat_id) {
+            doc.features[i].status = .Suppressed
+            doc.features[i].error_msg = ""
+            doc.features[i].produced_bodies = []
+            continue
+        }
+
+        let feat_copy = doc.features[i].clone()
+        evaluated += 1
+        let res = try eval_feature(mut doc, feat_copy, env, sketch_errors, saved_meta)
+        match res {
+            .Ok(produced) => {
+                doc.features[i].status = .Ok
+                doc.features[i].error_msg = ""
+                doc.features[i].produced_bodies = move produced
+            }
+            .Err(err) => {
+                failed += 1
+                doc.features[i].status = .Failed
+                doc.features[i].error_msg = err.message.clone()
+                doc.features[i].produced_bodies = []
+                errors.push((feat_id, err.message))
+            }
+        }
+    }
+
+    RebuildReport {
+        features_evaluated: evaluated
+        features_failed: failed
+        body_count: doc.bodies.len()
+        total_volume_mm3: doc.total_volume()
+        errors
+    }
+}
+
+// ---------------------------------------------------------------------------
+// History: Undo, Redo & Checkpoints
+// ---------------------------------------------------------------------------
+
+/// Pushes a pre-captured snapshot onto `doc.undo_stack` and clears `redo_stack`.
+priv fn push_undo_snapshot(mut doc: Document, move snap: DocSnapshot) {
+    if doc.undo_stack.len() >= MAX_UNDO_HISTORY {
+        let trimmed: Vec<DocSnapshot> = Vec.with_capacity(MAX_UNDO_HISTORY)
+        for i in 1..doc.undo_stack.len() {
+            trimmed.push(doc.undo_stack[i].clone())
+        }
+        doc.undo_stack = move trimmed
+    }
+    doc.undo_stack.push(move snap)
+    doc.redo_stack.clear()
+}
+
+/// Pushes a snapshot of the current document state onto `doc.undo_stack` and clears `redo_stack`.
+pub fn push_undo(mut doc: Document) {
+    let snap = doc.snapshot()
+    push_undo_snapshot(mut doc, move snap)
+}
+
+/// Undoes the most recent edit, pushing the current state to `redo_stack` and rebuilding.
+pub fn undo(mut doc: Document) -> RebuildReport fails { DocError } {
+    if doc.undo_stack.is_empty() {
+        fail DocError { code: "empty_undo", message: "nothing to undo" }
+    }
+    let current = doc.snapshot()
+    let prev = try {
+        doc.undo_stack.pop()?
+    } catch {
+        NotFound => fail DocError { code: "empty_undo", message: "nothing to undo" }
+    }
+    doc.redo_stack.push(move current)
+    doc.restore_snapshot(prev)
+    rebuild(mut doc)
+}
+
+/// Redoes the most recently undone edit, pushing the current state to `undo_stack` and rebuilding.
+pub fn redo(mut doc: Document) -> RebuildReport fails { DocError } {
+    if doc.redo_stack.is_empty() {
+        fail DocError { code: "empty_redo", message: "nothing to redo" }
+    }
+    let current = doc.snapshot()
+    let next = try {
+        doc.redo_stack.pop()?
+    } catch {
+        NotFound => fail DocError { code: "empty_redo", message: "nothing to redo" }
+    }
+    doc.undo_stack.push(move current)
+    doc.restore_snapshot(next)
+    rebuild(mut doc)
+}
+
+/// Saves or updates a named checkpoint snapshot of the current document state.
+pub fn save_checkpoint(mut doc: Document, name: str) {
+    let snap = doc.snapshot()
+    for i in 0..doc.checkpoints.len() {
+        if doc.checkpoints[i].0 == name {
+            doc.checkpoints[i] = (name.clone(), move snap)
+            return
+        }
+    }
+    doc.checkpoints.push((name.clone(), move snap))
+}
+
+/// Restores a named checkpoint (capturing an undo snapshot first) and rebuilds the document.
+pub fn restore_checkpoint(mut doc: Document, name: str) -> RebuildReport fails { DocError } {
+    let found: Option<DocSnapshot> = .None
+    for i in 0..doc.checkpoints.len() {
+        if doc.checkpoints[i].0 == name {
+            found = .Some(doc.checkpoints[i].1.clone())
+            break
+        }
+    }
+    let .Some(snap) = found else {
+        fail DocError { code: "missing_checkpoint", message: "checkpoint `$name` not found" }
+    }
+    push_undo(mut doc)
+    doc.restore_snapshot(snap)
+    rebuild(mut doc)
+}
+
+// ---------------------------------------------------------------------------
+// Timeline Operations & Configurations
+// ---------------------------------------------------------------------------
+
+/// Appends a new feature (or inserts it at `doc.rollback_index` when rolled back),
+/// captures undo history, and rebuilds. Returns `(feature_id, rebuild_report)`.
+pub fn add_feature(
+    mut doc: Document,
+    name: str,
+    kind: FeatureKind,
+    body_name: str,
+) -> (u64, RebuildReport) {
+    push_undo(mut doc)
+    let id = doc.alloc_id()
+    let feat = Feature {
+        id
+        name: name.clone()
+        kind: kind.clone()
+        body_name: body_name.clone()
+        suppressed: false
+        status: .Ok
+        error_msg: ""
+        produced_bodies: []
+    }
+
+    match doc.rollback_index {
+        .Some(rb) => {
+            if rb < doc.features.len() {
+                let next_feats: Vec<Feature> = Vec.with_capacity(doc.features.len() + 1)
+                for i in 0..rb {
+                    next_feats.push(doc.features[i].clone())
+                }
+                next_feats.push(move feat)
+                for i in rb..doc.features.len() {
+                    next_feats.push(doc.features[i].clone())
+                }
+                doc.features = move next_feats
+                doc.rollback_index = .Some(rb + 1)
+            } else {
+                doc.features.push(move feat)
+                doc.rollback_index = .Some(doc.features.len())
+            }
+        }
+        .None => {
+            doc.features.push(move feat)
+        }
+    }
+
+    doc.dirty = true
+    let report = rebuild(mut doc)
+    (id, report)
+}
+
+/// Suppresses a feature by ID string or name and rebuilds.
+pub fn suppress_feature(mut doc: Document, id_or_name: str) -> RebuildReport fails { DocError } {
+    let .Some(idx) = doc.find_feature_index(id_or_name) else {
+        fail DocError { code: "missing_feature", message: "feature `$id_or_name` not found" }
+    }
+    push_undo(mut doc)
+    doc.features[idx].suppressed = true
+    doc.dirty = true
+    rebuild(mut doc)
+}
+
+/// Unsuppresses a feature by ID string or name and rebuilds.
+pub fn unsuppress_feature(mut doc: Document, id_or_name: str) -> RebuildReport fails { DocError } {
+    let .Some(idx) = doc.find_feature_index(id_or_name) else {
+        fail DocError { code: "missing_feature", message: "feature `$id_or_name` not found" }
+    }
+    push_undo(mut doc)
+    doc.features[idx].suppressed = false
+    doc.dirty = true
+    rebuild(mut doc)
+}
+
+/// Deletes a feature by ID string or name, adjusts `rollback_index` if needed, and rebuilds.
+pub fn delete_feature(mut doc: Document, id_or_name: str) -> RebuildReport fails { DocError } {
+    let .Some(idx) = doc.find_feature_index(id_or_name) else {
+        fail DocError { code: "missing_feature", message: "feature `$id_or_name` not found" }
+    }
+    push_undo(mut doc)
+    let next: Vec<Feature> = Vec.with_capacity(doc.features.len() - 1)
+    for i in 0..doc.features.len() {
+        if i != idx {
+            next.push(doc.features[i].clone())
+        }
+    }
+    doc.features = move next
+    if doc.rollback_index is .Some(rb) {
+        if idx < rb && rb > 0 {
+            doc.rollback_index = .Some(rb - 1)
+        } else if rb > doc.features.len() {
+            doc.rollback_index = .Some(doc.features.len())
+        }
+    }
+    doc.dirty = true
+    rebuild(mut doc)
+}
+
+/// Moves a feature by ID string or name to `new_index` in the timeline and rebuilds.
+pub fn reorder_feature(
+    mut doc: Document,
+    id_or_name: str,
+    new_index: u64,
+) -> RebuildReport fails { DocError } {
+    let .Some(old_idx) = doc.find_feature_index(id_or_name) else {
+        fail DocError { code: "missing_feature", message: "feature `$id_or_name` not found" }
+    }
+    if new_index >= doc.features.len() {
+        fail DocError {
+            code: "invalid_index"
+            message: "reorder index $new_index out of range (timeline has ${doc.features.len()} features)"
+        }
+    }
+    if old_idx == new_index {
+        return rebuild(mut doc)
+    }
+    push_undo(mut doc)
+    let moved = doc.features[old_idx].clone()
+    let without: Vec<Feature> = Vec.with_capacity(doc.features.len() - 1)
+    for i in 0..doc.features.len() {
+        if i != old_idx {
+            without.push(doc.features[i].clone())
+        }
+    }
+    let reordered: Vec<Feature> = Vec.with_capacity(doc.features.len())
+    for i in 0..without.len() {
+        if i == new_index {
+            reordered.push(moved.clone())
+        }
+        reordered.push(without[i].clone())
+    }
+    if new_index >= without.len() {
+        reordered.push(move moved)
+    }
+    doc.features = move reordered
+    doc.dirty = true
+    rebuild(mut doc)
+}
+
+/// Sets the timeline rollback bar (`None` evaluates all features; `Some(n)` evaluates `0..n`)
+/// and rebuilds.
+pub fn set_rollback(mut doc: Document, index: Option<u64>) -> RebuildReport {
+    push_undo(mut doc)
+    doc.rollback_index = match index {
+        .Some(n) => if n > doc.features.len() { .Some(doc.features.len()) } else { .Some(n) }
+        .None => .None
+    }
+    doc.dirty = true
+    rebuild(mut doc)
+}
+
+/// Activates a named configuration row (or clears the active configuration when `config_name` is `""`)
+/// and rebuilds.
+pub fn activate_configuration(mut doc: Document, config_name: str) -> RebuildReport fails { DocError } {
+    let trimmed = config_name.trim_view().to_owned()
+    if !trimmed.is_empty() {
+        let found = for i in 0..doc.configs.len() {
+            if doc.configs[i].name == trimmed {
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            fail DocError { code: "missing_config", message: "configuration `$trimmed` not found" }
+        }
+    }
+    push_undo(mut doc)
+    doc.active_config = move trimmed
+    doc.dirty = true
+    rebuild(mut doc)
+}
+
+/// Inspects a timeline feature by ID string or name (matching SolidCraft's `timeline.inspect`).
+pub fn inspect_timeline_feature(
+    doc: Document,
+    feature_id_or_name: str,
+) -> Vec<(str, str)> fails { DocError } {
+    let .Some(idx) = doc.find_feature_index(feature_id_or_name) else {
+        fail DocError { code: "missing_feature", message: "feature `$feature_id_or_name` not found" }
+    }
+    inspect_feature(doc.features[idx])
+}
+
+priv fn parse_u64_field(key: str, val_str: str) -> u64 fails { DocError } {
+    try {
+        std.num.parse_u64(val_str.trim_view().to_owned())?
+    } catch {
+        _ => fail DocError { code: "invalid_value", message: "field `$key` expects non-negative integer, got `$val_str`" }
+    }
+}
+
+priv fn parse_f64_field(key: str, val_str: str) -> f64 fails { DocError } {
+    try {
+        std.num.parse_f64(val_str.trim_view().to_owned())?
+    } catch {
+        _ => fail DocError { code: "invalid_value", message: "field `$key` expects number, got `$val_str`" }
+    }
+}
+
+priv fn parse_bool_field(key: str, val_str: str) -> bool fails { DocError } {
+    let .Some(b) = parse_bool_str(val_str) else {
+        fail DocError { code: "invalid_value", message: "field `$key` expects boolean, got `$val_str`" }
+    }
+    b
+}
+
+priv fn parse_op_field(key: str, val_str: str) -> SolidOperation fails { DocError } {
+    let .Some(op) = parse_solid_operation(val_str) else {
+        fail DocError { code: "invalid_value", message: "field `$key` expects solid operation (new_body/join/cut/intersect), got `$val_str`" }
+    }
+    op
+}
+
+/// Edits a single field of a timeline feature in place (matching SolidCraft's `timeline.edit`),
+/// captures undo history, and rebuilds.
+pub fn edit_feature_field(
+    mut doc: Document,
+    feature_id_or_name: str,
+    key: str,
+    val_str: str,
+) -> RebuildReport fails { DocError } {
+    let .Some(idx) = doc.find_feature_index(feature_id_or_name) else {
+        fail DocError { code: "missing_feature", message: "feature `$feature_id_or_name` not found" }
+    }
+    let feat = doc.features[idx].clone()
+    let k = std.text.ascii_lower_str(key.trim_view().to_owned())
+
+    if k == "name" {
+        feat.name = val_str.clone()
+    } else if k == "body_name" {
+        feat.body_name = val_str.clone()
+    } else if k == "suppressed" {
+        feat.suppressed = parse_bool_field(key, val_str)?
+    } else {
+        feat.kind = apply_kind_field_edit(move feat.kind, k, val_str)?
+    }
+
+    push_undo(mut doc)
+    doc.features[idx] = move feat
+    doc.dirty = true
+    rebuild(mut doc)
+}
+
+priv fn apply_kind_field_edit(move kind: FeatureKind, k: str, val_str: str) -> FeatureKind fails { DocError } {
+    let v = val_str.clone()
+    match move kind {
+        .Box { length_expr, width_expr, height_expr, origin, centered, op, target_body } => {
+            match k {
+                "length" | "length_expr" => .Box { length_expr: v, width_expr, height_expr, origin, centered, op, target_body }
+                "width" | "width_expr" => .Box { length_expr, width_expr: v, height_expr, origin, centered, op, target_body }
+                "height" | "height_expr" => .Box { length_expr, width_expr, height_expr: v, origin, centered, op, target_body }
+                "centered" => .Box { length_expr, width_expr, height_expr, origin, centered: parse_bool_field(k, v)?, op, target_body }
+                "op" | "operation" => .Box { length_expr, width_expr, height_expr, origin, centered, op: parse_op_field(k, v)?, target_body }
+                "target" | "target_body" => .Box { length_expr, width_expr, height_expr, origin, centered, op, target_body: parse_opt_target_str(v) }
+                _ => fail DocError { code: "unknown_field", message: "unknown field `$k` for box feature" }
+            }
+        }
+        .Cylinder { radius_expr, height_expr, base_center, axis, op, target_body } => {
+            match k {
+                "radius" | "radius_expr" => .Cylinder { radius_expr: v, height_expr, base_center, axis, op, target_body }
+                "height" | "height_expr" => .Cylinder { radius_expr, height_expr: v, base_center, axis, op, target_body }
+                "op" | "operation" => .Cylinder { radius_expr, height_expr, base_center, axis, op: parse_op_field(k, v)?, target_body }
+                "target" | "target_body" => .Cylinder { radius_expr, height_expr, base_center, axis, op, target_body: parse_opt_target_str(v) }
+                _ => fail DocError { code: "unknown_field", message: "unknown field `$k` for cylinder feature" }
+            }
+        }
+        .Sphere { radius_expr, center, op, target_body } => {
+            match k {
+                "radius" | "radius_expr" => .Sphere { radius_expr: v, center, op, target_body }
+                "op" | "operation" => .Sphere { radius_expr, center, op: parse_op_field(k, v)?, target_body }
+                "target" | "target_body" => .Sphere { radius_expr, center, op, target_body: parse_opt_target_str(v) }
+                _ => fail DocError { code: "unknown_field", message: "unknown field `$k` for sphere feature" }
+            }
+        }
+        .Cone { r_bottom_expr, r_top_expr, height_expr, base_center, axis, op, target_body } => {
+            match k {
+                "r_bottom" | "r_bottom_expr" => .Cone { r_bottom_expr: v, r_top_expr, height_expr, base_center, axis, op, target_body }
+                "r_top" | "r_top_expr" => .Cone { r_bottom_expr, r_top_expr: v, height_expr, base_center, axis, op, target_body }
+                "height" | "height_expr" => .Cone { r_bottom_expr, r_top_expr, height_expr: v, base_center, axis, op, target_body }
+                "op" | "operation" => .Cone { r_bottom_expr, r_top_expr, height_expr, base_center, axis, op: parse_op_field(k, v)?, target_body }
+                "target" | "target_body" => .Cone { r_bottom_expr, r_top_expr, height_expr, base_center, axis, op, target_body: parse_opt_target_str(v) }
+                _ => fail DocError { code: "unknown_field", message: "unknown field `$k` for cone feature" }
+            }
+        }
+        .Torus { major_r_expr, minor_r_expr, plane, op, target_body } => {
+            match k {
+                "major_r" | "major_r_expr" => .Torus { major_r_expr: v, minor_r_expr, plane, op, target_body }
+                "minor_r" | "minor_r_expr" => .Torus { major_r_expr, minor_r_expr: v, plane, op, target_body }
+                "op" | "operation" => .Torus { major_r_expr, minor_r_expr, plane, op: parse_op_field(k, v)?, target_body }
+                "target" | "target_body" => .Torus { major_r_expr, minor_r_expr, plane, op, target_body: parse_opt_target_str(v) }
+                _ => fail DocError { code: "unknown_field", message: "unknown field `$k` for torus feature" }
+            }
+        }
+        .Coil { major_r_expr, section_r_expr, pitch_expr, turns_expr, base_center, op } => {
+            match k {
+                "major_r" | "major_r_expr" => .Coil { major_r_expr: v, section_r_expr, pitch_expr, turns_expr, base_center, op }
+                "section_r" | "section_r_expr" => .Coil { major_r_expr, section_r_expr: v, pitch_expr, turns_expr, base_center, op }
+                "pitch" | "pitch_expr" => .Coil { major_r_expr, section_r_expr, pitch_expr: v, turns_expr, base_center, op }
+                "turns" | "turns_expr" => .Coil { major_r_expr, section_r_expr, pitch_expr, turns_expr: v, base_center, op }
+                "op" | "operation" => .Coil { major_r_expr, section_r_expr, pitch_expr, turns_expr, base_center, op: parse_op_field(k, v)? }
+                _ => fail DocError { code: "unknown_field", message: "unknown field `$k` for coil feature" }
+            }
+        }
+        .Pipe { outer_r_expr, inner_r_expr, height_expr, base_center, axis, op } => {
+            match k {
+                "outer_r" | "outer_r_expr" => .Pipe { outer_r_expr: v, inner_r_expr, height_expr, base_center, axis, op }
+                "inner_r" | "inner_r_expr" => .Pipe { outer_r_expr, inner_r_expr: v, height_expr, base_center, axis, op }
+                "height" | "height_expr" => .Pipe { outer_r_expr, inner_r_expr, height_expr: v, base_center, axis, op }
+                "op" | "operation" => .Pipe { outer_r_expr, inner_r_expr, height_expr, base_center, axis, op: parse_op_field(k, v)? }
+                _ => fail DocError { code: "unknown_field", message: "unknown field `$k` for pipe feature" }
+            }
+        }
+        .SketchRef { .. } => {
+            match k {
+                "sketch_id" => .SketchRef { sketch_id: parse_u64_field(k, v)? }
+                _ => fail DocError { code: "unknown_field", message: "unknown field `$k` for sketch_ref feature" }
+            }
+        }
+        .Extrude { sketch_id, profile_index, dist_pos_expr, dist_neg_expr, symmetric, taper_deg_expr, thin_wall_expr, op, target_body } => {
+            match k {
+                "sketch_id" => .Extrude { sketch_id: parse_u64_field(k, v)?, profile_index, dist_pos_expr, dist_neg_expr, symmetric, taper_deg_expr, thin_wall_expr, op, target_body }
+                "profile_index" => .Extrude { sketch_id, profile_index: parse_u64_field(k, v)?, dist_pos_expr, dist_neg_expr, symmetric, taper_deg_expr, thin_wall_expr, op, target_body }
+                "dist_pos" | "dist_pos_expr" | "distance" => .Extrude { sketch_id, profile_index, dist_pos_expr: v, dist_neg_expr, symmetric, taper_deg_expr, thin_wall_expr, op, target_body }
+                "dist_neg" | "dist_neg_expr" | "distance2" => .Extrude { sketch_id, profile_index, dist_pos_expr, dist_neg_expr: v, symmetric, taper_deg_expr, thin_wall_expr, op, target_body }
+                "symmetric" => .Extrude { sketch_id, profile_index, dist_pos_expr, dist_neg_expr, symmetric: parse_bool_field(k, v)?, taper_deg_expr, thin_wall_expr, op, target_body }
+                "taper" | "taper_deg" | "taper_deg_expr" => .Extrude { sketch_id, profile_index, dist_pos_expr, dist_neg_expr, symmetric, taper_deg_expr: v, thin_wall_expr, op, target_body }
+                "thin_wall" | "thin_wall_expr" => .Extrude { sketch_id, profile_index, dist_pos_expr, dist_neg_expr, symmetric, taper_deg_expr, thin_wall_expr: v, op, target_body }
+                "op" | "operation" => .Extrude { sketch_id, profile_index, dist_pos_expr, dist_neg_expr, symmetric, taper_deg_expr, thin_wall_expr, op: parse_op_field(k, v)?, target_body }
+                "target" | "target_body" => .Extrude { sketch_id, profile_index, dist_pos_expr, dist_neg_expr, symmetric, taper_deg_expr, thin_wall_expr, op, target_body: parse_opt_target_str(v) }
+                _ => fail DocError { code: "unknown_field", message: "unknown field `$k` for extrude feature" }
+            }
+        }
+        .Revolve { sketch_id, profile_index, axis_origin, axis_dir, angle_deg_expr, op, target_body } => {
+            match k {
+                "sketch_id" => .Revolve { sketch_id: parse_u64_field(k, v)?, profile_index, axis_origin, axis_dir, angle_deg_expr, op, target_body }
+                "profile_index" => .Revolve { sketch_id, profile_index: parse_u64_field(k, v)?, axis_origin, axis_dir, angle_deg_expr, op, target_body }
+                "angle" | "angle_deg" | "angle_deg_expr" => .Revolve { sketch_id, profile_index, axis_origin, axis_dir, angle_deg_expr: v, op, target_body }
+                "op" | "operation" => .Revolve { sketch_id, profile_index, axis_origin, axis_dir, angle_deg_expr, op: parse_op_field(k, v)?, target_body }
+                "target" | "target_body" => .Revolve { sketch_id, profile_index, axis_origin, axis_dir, angle_deg_expr, op, target_body: parse_opt_target_str(v) }
+                _ => fail DocError { code: "unknown_field", message: "unknown field `$k` for revolve feature" }
+            }
+        }
+        .Sweep { sketch_id, profile_index, path_points, twist_deg_expr, op } => {
+            match k {
+                "sketch_id" => .Sweep { sketch_id: parse_u64_field(k, v)?, profile_index, path_points, twist_deg_expr, op }
+                "profile_index" => .Sweep { sketch_id, profile_index: parse_u64_field(k, v)?, path_points, twist_deg_expr, op }
+                "twist" | "twist_deg" | "twist_deg_expr" => .Sweep { sketch_id, profile_index, path_points, twist_deg_expr: v, op }
+                "op" | "operation" => .Sweep { sketch_id, profile_index, path_points, twist_deg_expr, op: parse_op_field(k, v)? }
+                _ => fail DocError { code: "unknown_field", message: "unknown field `$k` for sweep feature" }
+            }
+        }
+        .Loft { sketch_ids, op } => {
+            match k {
+                "op" | "operation" => .Loft { sketch_ids, op: parse_op_field(k, v)? }
+                _ => fail DocError { code: "unknown_field", message: "unknown field `$k` for loft feature" }
+            }
+        }
+        .Combine { target_body, tool_bodies, op, keep_tools } => {
+            match k {
+                "target" | "target_body" => .Combine { target_body: v, tool_bodies, op, keep_tools }
+                "op" | "operation" => {
+                    let .Some(bop) = parse_bool_op_str(v) else {
+                        fail DocError { code: "invalid_value", message: "unknown boolean op `$v`" }
+                    }
+                    .Combine { target_body, tool_bodies, op: bop, keep_tools }
+                }
+                "keep_tools" => .Combine { target_body, tool_bodies, op, keep_tools: parse_bool_field(k, v)? }
+                _ => fail DocError { code: "unknown_field", message: "unknown field `$k` for combine feature" }
+            }
+        }
+        .SplitBody { target_body, plane } => {
+            match k {
+                "target" | "target_body" => .SplitBody { target_body: v, plane }
+                _ => fail DocError { code: "unknown_field", message: "unknown field `$k` for split_body feature" }
+            }
+        }
+        .Fillet { target_body, edge_picks, radius_expr } => {
+            match k {
+                "target" | "target_body" => .Fillet { target_body: v, edge_picks, radius_expr }
+                "radius" | "radius_expr" => .Fillet { target_body, edge_picks, radius_expr: v }
+                _ => fail DocError { code: "unknown_field", message: "unknown field `$k` for fillet feature" }
+            }
+        }
+        .Chamfer { target_body, edge_picks, d1_expr, d2_expr } => {
+            match k {
+                "target" | "target_body" => .Chamfer { target_body: v, edge_picks, d1_expr, d2_expr }
+                "d1" | "d1_expr" => .Chamfer { target_body, edge_picks, d1_expr: v, d2_expr }
+                "d2" | "d2_expr" => .Chamfer { target_body, edge_picks, d1_expr, d2_expr: v }
+                _ => fail DocError { code: "unknown_field", message: "unknown field `$k` for chamfer feature" }
+            }
+        }
+        .Shell { target_body, open_face_picks, thickness_expr, outward } => {
+            match k {
+                "target" | "target_body" => .Shell { target_body: v, open_face_picks, thickness_expr, outward }
+                "thickness" | "thickness_expr" => .Shell { target_body, open_face_picks, thickness_expr: v, outward }
+                "outward" => .Shell { target_body, open_face_picks, thickness_expr, outward: parse_bool_field(k, v)? }
+                _ => fail DocError { code: "unknown_field", message: "unknown field `$k` for shell feature" }
+            }
+        }
+        .Draft { target_body, face_picks, pull_dir, neutral_plane, angle_deg_expr } => {
+            match k {
+                "target" | "target_body" => .Draft { target_body: v, face_picks, pull_dir, neutral_plane, angle_deg_expr }
+                "angle" | "angle_deg" | "angle_deg_expr" => .Draft { target_body, face_picks, pull_dir, neutral_plane, angle_deg_expr: v }
+                _ => fail DocError { code: "unknown_field", message: "unknown field `$k` for draft feature" }
+            }
+        }
+        .OffsetFace { target_body, face_picks, distance_expr } => {
+            match k {
+                "target" | "target_body" => .OffsetFace { target_body: v, face_picks, distance_expr }
+                "distance" | "distance_expr" => .OffsetFace { target_body, face_picks, distance_expr: v }
+                _ => fail DocError { code: "unknown_field", message: "unknown field `$k` for offset_face feature" }
+            }
+        }
+        .Hole { target_body, origin, axis, dia_expr, depth_expr, through_all, standard, cbore_dia_expr, cbore_depth_expr, csink_dia_expr, csink_angle_deg } => {
+            match k {
+                "target" | "target_body" => .Hole { target_body: v, origin, axis, dia_expr, depth_expr, through_all, standard, cbore_dia_expr, cbore_depth_expr, csink_dia_expr, csink_angle_deg }
+                "dia" | "dia_expr" | "diameter" => .Hole { target_body, origin, axis, dia_expr: v, depth_expr, through_all, standard, cbore_dia_expr, cbore_depth_expr, csink_dia_expr, csink_angle_deg }
+                "depth" | "depth_expr" => .Hole { target_body, origin, axis, dia_expr, depth_expr: v, through_all, standard, cbore_dia_expr, cbore_depth_expr, csink_dia_expr, csink_angle_deg }
+                "through_all" => .Hole { target_body, origin, axis, dia_expr, depth_expr, through_all: parse_bool_field(k, v)?, standard, cbore_dia_expr, cbore_depth_expr, csink_dia_expr, csink_angle_deg }
+                "standard" => .Hole { target_body, origin, axis, dia_expr, depth_expr, through_all, standard: v, cbore_dia_expr, cbore_depth_expr, csink_dia_expr, csink_angle_deg }
+                "cbore_dia" | "cbore_dia_expr" => .Hole { target_body, origin, axis, dia_expr, depth_expr, through_all, standard, cbore_dia_expr: v, cbore_depth_expr, csink_dia_expr, csink_angle_deg }
+                "cbore_depth" | "cbore_depth_expr" => .Hole { target_body, origin, axis, dia_expr, depth_expr, through_all, standard, cbore_dia_expr, cbore_depth_expr: v, csink_dia_expr, csink_angle_deg }
+                "csink_dia" | "csink_dia_expr" => .Hole { target_body, origin, axis, dia_expr, depth_expr, through_all, standard, cbore_dia_expr, cbore_depth_expr, csink_dia_expr: v, csink_angle_deg }
+                "csink_angle_deg" => .Hole { target_body, origin, axis, dia_expr, depth_expr, through_all, standard, cbore_dia_expr, cbore_depth_expr, csink_dia_expr, csink_angle_deg: parse_f64_field(k, v)? }
+                _ => fail DocError { code: "unknown_field", message: "unknown field `$k` for hole feature" }
+            }
+        }
+        .PatternRect { target_body, dir1, count1, spacing1_expr, dir2, count2, spacing2_expr } => {
+            match k {
+                "target" | "target_body" => .PatternRect { target_body: v, dir1, count1, spacing1_expr, dir2, count2, spacing2_expr }
+                "count1" => .PatternRect { target_body, dir1, count1: parse_u64_field(k, v)?, spacing1_expr, dir2, count2, spacing2_expr }
+                "spacing1" | "spacing1_expr" => .PatternRect { target_body, dir1, count1, spacing1_expr: v, dir2, count2, spacing2_expr }
+                "count2" => .PatternRect { target_body, dir1, count1, spacing1_expr, dir2, count2: parse_u64_field(k, v)?, spacing2_expr }
+                "spacing2" | "spacing2_expr" => .PatternRect { target_body, dir1, count1, spacing1_expr, dir2, count2, spacing2_expr: v }
+                _ => fail DocError { code: "unknown_field", message: "unknown field `$k` for pattern_rect feature" }
+            }
+        }
+        .PatternCirc { target_body, axis_origin, axis_dir, count, total_angle_deg_expr } => {
+            match k {
+                "target" | "target_body" => .PatternCirc { target_body: v, axis_origin, axis_dir, count, total_angle_deg_expr }
+                "count" => .PatternCirc { target_body, axis_origin, axis_dir, count: parse_u64_field(k, v)?, total_angle_deg_expr }
+                "angle" | "total_angle_deg" | "total_angle_deg_expr" => .PatternCirc { target_body, axis_origin, axis_dir, count, total_angle_deg_expr: v }
+                _ => fail DocError { code: "unknown_field", message: "unknown field `$k` for pattern_circ feature" }
+            }
+        }
+        .Mirror { target_body, plane, join } => {
+            match k {
+                "target" | "target_body" => .Mirror { target_body: v, plane, join }
+                "join" => .Mirror { target_body, plane, join: parse_bool_field(k, v)? }
+                _ => fail DocError { code: "unknown_field", message: "unknown field `$k` for mirror feature" }
+            }
+        }
+        .MoveCopy { target_body, translation, rotation_deg, copy } => {
+            match k {
+                "target" | "target_body" => .MoveCopy { target_body: v, translation, rotation_deg, copy }
+                "copy" => .MoveCopy { target_body, translation, rotation_deg, copy: parse_bool_field(k, v)? }
+                "tx" => .MoveCopy { target_body, translation: bc_math.Vec3.new(parse_f64_field(k, v)?, translation.y, translation.z), rotation_deg, copy }
+                "ty" => .MoveCopy { target_body, translation: bc_math.Vec3.new(translation.x, parse_f64_field(k, v)?, translation.z), rotation_deg, copy }
+                "tz" => .MoveCopy { target_body, translation: bc_math.Vec3.new(translation.x, translation.y, parse_f64_field(k, v)?), rotation_deg, copy }
+                "rx" => .MoveCopy { target_body, translation, rotation_deg: bc_math.Vec3.new(parse_f64_field(k, v)?, rotation_deg.y, rotation_deg.z), copy }
+                "ry" => .MoveCopy { target_body, translation, rotation_deg: bc_math.Vec3.new(rotation_deg.x, parse_f64_field(k, v)?, rotation_deg.z), copy }
+                "rz" => .MoveCopy { target_body, translation, rotation_deg: bc_math.Vec3.new(rotation_deg.x, rotation_deg.y, parse_f64_field(k, v)?), copy }
+                _ => fail DocError { code: "unknown_field", message: "unknown field `$k` for move_copy feature" }
+            }
+        }
+        .Scale { target_body, sx_expr, sy_expr, sz_expr, pivot } => {
+            match k {
+                "target" | "target_body" => .Scale { target_body: v, sx_expr, sy_expr, sz_expr, pivot }
+                "sx" | "sx_expr" => .Scale { target_body, sx_expr: v, sy_expr, sz_expr, pivot }
+                "sy" | "sy_expr" => .Scale { target_body, sx_expr, sy_expr: v, sz_expr, pivot }
+                "sz" | "sz_expr" => .Scale { target_body, sx_expr, sy_expr, sz_expr: v, pivot }
+                _ => fail DocError { code: "unknown_field", message: "unknown field `$k` for scale feature" }
+            }
+        }
+        .Thicken { target_body, thickness_expr, symmetric } => {
+            match k {
+                "target" | "target_body" => .Thicken { target_body: v, thickness_expr, symmetric }
+                "thickness" | "thickness_expr" => .Thicken { target_body, thickness_expr: v, symmetric }
+                "symmetric" => .Thicken { target_body, thickness_expr, symmetric: parse_bool_field(k, v)? }
+                _ => fail DocError { code: "unknown_field", message: "unknown field `$k` for thicken feature" }
+            }
+        }
+        .Construct { .. } => {
+            match k {
+                "geom_id" => .Construct { geom_id: parse_u64_field(k, v)? }
+                _ => fail DocError { code: "unknown_field", message: "unknown field `$k` for construct feature" }
+            }
+        }
+        .ImportedSolid { .. } => {
+            fail DocError { code: "unknown_field", message: "field `$k` is not editable on imported_solid feature" }
+        }
+    }
+}

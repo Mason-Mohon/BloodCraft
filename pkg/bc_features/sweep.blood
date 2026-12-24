@@ -1,0 +1,75 @@
+namespace bc_features
+
+priv const SIDES: u64 = 48
+
+priv fn radial(pl: bc_math.Plane, r: f64, i: u64) -> bc_math.Vec3 {
+    let angle = std.f64.TAU * (i % SIDES).to_f64() / SIDES.to_f64()
+    pl.unproject_2d(bc_math.Vec2.new(r, 0.0).rotate(angle))
+}
+
+priv fn bridge_rings(mut mesh: bc_geom.TriMesh, id: u32, start: bc_math.Plane,
+    end: bc_math.Plane, radius: f64, inward: bool) {
+    let a = radial(start, radius, 0)
+    let b = radial(end, radius, 0)
+    for i in 1..=SIDES {
+        let c = radial(start, radius, i)
+        let d = radial(end, radius, i)
+        if inward { mesh.push_quad(a, b, d, c, id) } else { mesh.push_quad(a, c, d, b, id) }
+        a = c
+        b = d
+    }
+}
+
+priv fn tube_cap(mut s: Shell, pl: bc_math.Plane, outer: f64, inner: f64, at_end: bool) {
+    let cap = if at_end { pl } else { pl.flip() }
+    let id = face(mut s, .Planar, .Planar(cap), cap.normal, [])
+    let hole: Vec<bc_math.Vec3> = []
+    for i in 0..SIDES {
+        let a = radial(cap, outer, i)
+        let b = radial(cap, outer, i + 1)
+        let c = radial(cap, inner, i + 1)
+        let d = radial(cap, inner, i)
+        s.mesh.push_quad(a, b, c, d, id)
+        s.faces[id.to_u64()].outer.push(a)
+        hole.push(radial(cap, inner, SIDES - i))
+    }
+    s.faces[id.to_u64()].holes.push(move hole)
+}
+
+priv fn round_shaft(mut s: Shell, pl: bc_math.Plane, height: f64, radius: f64) {
+    let cyl = bc_geom.CylinderSurf.new(pl, radius, height)
+    let id = face(mut s, .Cylindrical, .Cylinder(cyl), pl.x_axis, [])
+    bridge_rings(mut s.mesh, id, pl, pl.offset(height), radius, false)
+}
+
+priv fn hex_walls(mut s: Shell, from: bc_math.Plane, to: bc_math.Plane, r: f64) {
+    for i in 0..6 {
+        let a = i * (SIDES / 6)
+        let b = (i + 1) * (SIDES / 6)
+        panel(mut s, radial(from, r, a), radial(from, r, b), radial(to, r, b), radial(to, r, a))
+    }
+}
+
+// A shared ring at each change of section avoids cutting coincident end
+// faces. A six-sided loop uses the same angular origin as the round walls.
+priv fn screw_cap(mut s: Shell, pl: bc_math.Plane, r: f64, sides: u64, bore: f64, bore_sides: u64) {
+    let profile = bc_brep.Profile2D.circle(0.0, 0.0, r, sides)
+    let rim: Vec<bc_math.Vec3> = []
+    for p in profile.outer { rim.push(pl.unproject_2d(p)) }
+    let id = face(mut s, .Planar, .Planar(pl), pl.normal, rim.clone())
+    if bore_sides > 0 {
+        let inner: Vec<bc_math.Vec2> = []
+        let hole: Vec<bc_math.Vec3> = []
+        for i in 0..bore_sides {
+            let q = bc_math.Vec2.new(bore, 0.0).rotate(-std.f64.TAU * i.to_f64() / bore_sides.to_f64())
+            inner.push(q)
+            let p = pl.unproject_2d(q)
+            rim.push(p)
+            hole.push(p)
+        }
+        profile.holes.push(move inner)
+        s.faces[id.to_u64()].holes.push(move hole)
+    }
+    let tris = bc_geom.triangulate_polygon_2d(profile.outer.view_of(), profile.holes)
+    for (a, b, c) in tris { s.mesh.push_tri(rim[a.to_u64()], rim[b.to_u64()], rim[c.to_u64()], id) }
+}

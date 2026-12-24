@@ -1,0 +1,832 @@
+/// Shared binary, text, XML, PKZIP, and B-Rep helpers for `bc_io_cad`.
+namespace bc_io_cad
+
+// ---------------------------------------------------------------------------
+// Error Construction
+// ---------------------------------------------------------------------------
+
+/// Builds a `CadIoError` for `format` with `message`.
+priv fn cad_err(format: str, message: str) -> CadIoError {
+    CadIoError { format: format.clone(), message: message.clone() }
+}
+
+// ---------------------------------------------------------------------------
+// Binary Little-Endian Helpers
+// ---------------------------------------------------------------------------
+
+/// Appends a little-endian IEEE 754 `f32` to `b`.
+priv fn push_f32_le(mut b: std.bytes.Bytes, v: f64) {
+    let f = if std.f64.is_finite(v) { v.to_f32() } else { 0.0f32 }
+    b.push_u32_le(f.to_bits())
+}
+
+/// Appends a little-endian IEEE 754 `f64` to `b`.
+priv fn push_f64_le(mut b: std.bytes.Bytes, v: f64) {
+    let clean = if std.f64.is_finite(v) { v } else { 0.0 }
+    b.push_u64_le(clean.to_bits())
+}
+
+/// Reads a little-endian IEEE 754 `f32` at byte offset `at`.
+priv fn load_f32_le(bytes: [u8], at: u64) -> f64 {
+    std.f32.from_bits(std.bytes.load_u32_le(bytes, at)).to_f64()
+}
+
+/// Reads a little-endian IEEE 754 `f64` at byte offset `at`.
+priv fn load_f64_le(bytes: [u8], at: u64) -> f64 {
+    std.f64.from_bits(std.bytes.load_u64_le(bytes, at))
+}
+
+/// Reads a little-endian signed 32-bit integer at byte offset `at`.
+priv fn load_i32_le(bytes: [u8], at: u64) -> i32 {
+    let u = std.bytes.load_u32_le(bytes, at)
+    if u >= 0x8000_0000u32 {
+        (u.to_i64() - 4294967296i64).to_i32()
+    } else {
+        u.to_i32()
+    }
+}
+
+/// Reads a little-endian signed 64-bit integer at byte offset `at`.
+priv fn load_i64_le(bytes: [u8], at: u64) -> i64 {
+    let lo = std.bytes.load_u32_le(bytes, at).to_u64()
+    let hi = std.bytes.load_u32_le(bytes, at + 4).to_u64()
+    if hi >= 0x8000_0000u64 {
+        let hi_signed = hi.to_i64() - 4294967296i64
+        (hi_signed << 32) | lo.to_i64()
+    } else {
+        ((hi << 32) | lo).to_i64()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Text & Number Helpers
+// ---------------------------------------------------------------------------
+
+/// Returns `true` when `c` is an ASCII whitespace byte.
+priv fn is_ascii_ws(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x0bu8 || c == 0x0cu8
+}
+
+/// Returns `true` when `c` is an ASCII digit.
+priv fn is_ascii_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+/// Returns `true` when `c` is an ASCII letter.
+priv fn is_ascii_alpha(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+/// Appends a finite decimal representation of `v` to `b`.
+priv fn bytes_push_f64(mut b: std.bytes.Bytes, v: f64) {
+    let clean = if !std.f64.is_finite(v) || v == 0.0 { 0.0 } else { v }
+    let s = ""
+    std.text.push_f64_shortest_compact(mut s, clean)
+    b.push_str(s)
+}
+
+/// Appends a finite STEP real number with a decimal point to `b`.
+priv fn bytes_push_step_real(mut b: std.bytes.Bytes, v: f64) {
+    let clean = if !std.f64.is_finite(v) || std.f64.abs(v) < 1.0e-15 { 0.0 } else { v }
+    let s = ""
+    std.text.push_f64_shortest_compact(mut s, clean)
+    let has_dot = for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '.' || c == 'e' || c == 'E' {
+            break true
+        }
+    } else {
+        false
+    }
+    b.push_str(s)
+    if !has_dot {
+        b.push_str(".0")
+    }
+}
+
+/// Converts a `Bytes` buffer to UTF-8 text.
+priv fn bytes_into_string(move b: std.bytes.Bytes) -> str {
+    b.into_str_lossy()
+}
+
+/// Decodes raw bytes to UTF-8 text or fails with `CadIoError`.
+priv fn bytes_to_str_cad(bytes: [u8], format: str) -> str fails { CadIoError } {
+    try { std.bytes.to_str(bytes)? } catch {
+        std.Malformed { .. } => fail cad_err(format, "Input is not valid UTF-8")
+    }
+}
+
+/// Parses `s` as `f64` and returns `fallback` on invalid input.
+priv fn parse_f64_or(s: str, fallback: f64) -> f64 {
+    let trimmed: view str = s.trim_view()
+    if trimmed.is_empty() { return fallback }
+    let parsed: Option<f64> = try std.num.parse_f64(trimmed.to_owned())
+    match parsed {
+        .Some(v) => if std.f64.is_finite(v) { v } else { fallback }
+        .None => fallback
+    }
+}
+
+/// Parses `s` as `f64` or fails with `CadIoError`.
+priv fn parse_f64_cad(s: str, format: str) -> f64 fails { CadIoError } {
+    let trimmed: view str = s.trim_view()
+    if trimmed.is_empty() {
+        fail cad_err(format, "Expected floating-point number")
+    }
+    let val = try { std.num.parse_f64(trimmed.to_owned())? } catch {
+        std.Malformed { .. } => fail cad_err(format, "Invalid floating-point number: $trimmed")
+    }
+    if !std.f64.is_finite(val) {
+        fail cad_err(format, "Non-finite floating-point number: $trimmed")
+    }
+    val
+}
+
+/// Parses `s` as `i64` or fails with `CadIoError`.
+priv fn parse_i64_cad(s: str, format: str) -> i64 fails { CadIoError } {
+    let trimmed: view str = s.trim_view()
+    if trimmed.is_empty() {
+        fail cad_err(format, "Expected integer")
+    }
+    try { std.num.parse_i64(trimmed.to_owned())? } catch {
+        std.Malformed { .. } => fail cad_err(format, "Invalid integer: $trimmed")
+        std.Overflow { .. } => fail cad_err(format, "Integer overflow: $trimmed")
+    }
+}
+
+/// Parses `s` as `u64` or fails with `CadIoError`.
+priv fn parse_u64_cad(s: str, format: str) -> u64 fails { CadIoError } {
+    let trimmed: view str = s.trim_view()
+    if trimmed.is_empty() {
+        fail cad_err(format, "Expected unsigned integer")
+    }
+    try { std.num.parse_u64(trimmed.to_owned())? } catch {
+        std.Malformed { .. } => fail cad_err(format, "Invalid unsigned integer: $trimmed")
+        std.Overflow { .. } => fail cad_err(format, "Unsigned integer overflow: $trimmed")
+    }
+}
+
+/// Splits `s` into line spans `(start, end)` without trailing CR or LF.
+priv fn split_line_spans(s: str) -> Vec<(u64, u64)> {
+    let spans: Vec<(u64, u64)> = []
+    let n = s.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if s.byte(i) == '\n' {
+            let end = if i > start && s.byte(i - 1) == '\r' { i - 1 } else { i }
+            spans.push((start, end))
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < n {
+        let end = if n > start && s.byte(n - 1) == '\r' { n - 1 } else { n }
+        spans.push((start, end))
+    }
+    spans
+}
+
+/// Finds the first occurrence of ASCII `needle` in `hay` starting at `from`.
+priv fn find_substr_from(hay: str, needle: str, from: u64) -> Option<u64> {
+    let n = hay.len()
+    let m = needle.len()
+    if m == 0 { return .Some(from) }
+    if from + m > n { return .None }
+    let first = needle.byte(0)
+    let limit = n - m
+    let i = from
+    while i <= limit {
+        if hay.byte(i) == first {
+            let ok = for j in 1..m {
+                if hay.byte(i + j) != needle.byte(j) { break false }
+            } else {
+                true
+            }
+            if ok { return .Some(i) }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Extracts an XML attribute value by name from the interior of an XML tag.
+priv fn xml_attr_value(tag_body: str, attr_name: str) -> Option<str> {
+    let n = tag_body.len()
+    let m = attr_name.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && is_ascii_ws(tag_body.byte(i)) { i += 1 }
+        if i >= n { break }
+        let name_start = i
+        while i < n
+            && !is_ascii_ws(tag_body.byte(i))
+            && tag_body.byte(i) != '='
+            && tag_body.byte(i) != '/'
+            && tag_body.byte(i) != '>'
+        {
+            i += 1
+        }
+        let name_end = i
+        while i < n && is_ascii_ws(tag_body.byte(i)) { i += 1 }
+        if i < n && tag_body.byte(i) == '=' {
+            i += 1
+            while i < n && is_ascii_ws(tag_body.byte(i)) { i += 1 }
+            if i < n && (tag_body.byte(i) == '"' || tag_body.byte(i) == '\'') {
+                let q = tag_body.byte(i)
+                i += 1
+                let val_start = i
+                while i < n && tag_body.byte(i) != q { i += 1 }
+                let val_end = i
+                if i < n { i += 1 }
+                if name_end - name_start == m {
+                    let k: view str = tag_body[name_start..name_end]
+                    if std.text.eq_ignore_ascii_case(k.to_owned(), attr_name) {
+                        let v: view str = tag_body[val_start..val_end]
+                        return .Some(v.to_owned())
+                    }
+                }
+            }
+        } else {
+            if i == name_start { i += 1 }
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Blood PKZIP Writer & Reader (Store + RFC 1951 Deflate)
+// ---------------------------------------------------------------------------
+
+/// One file entry inside a ZIP archive.
+priv struct ZipEntry {
+    priv path: str
+    priv data: Vec<u8>
+}
+
+/// Writes `entries` into a PKZIP archive using Deflate or Store compression.
+priv fn zip_write(entries: [ZipEntry]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let offsets = Vec.with_capacity<u32>(entries.len())
+    let crcs = Vec.with_capacity<u32>(entries.len())
+    let comp_sizes = Vec.with_capacity<u32>(entries.len())
+    let methods = Vec.with_capacity<u16>(entries.len())
+
+    for i in 0..entries.len() {
+        let name = entries[i].path
+        let raw = entries[i].data.view_of()
+        let crc = std.hash.crc32(raw)
+        let deflated = std.compress.deflate.deflate(raw)
+        let use_deflate = deflated.len() < raw.len()
+        let method: u16 = if use_deflate { 8u16 } else { 0u16 }
+        let payload = if use_deflate { deflated.view_of() } else { raw }
+
+        offsets.push(out.len().to_u32())
+        crcs.push(crc)
+        comp_sizes.push(payload.len().to_u32())
+        methods.push(method)
+
+        out.push_u32_le(0x0403_4b50u32)
+        out.push_u16_le(20u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(method)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u32_le(crc)
+        out.push_u32_le(payload.len().to_u32())
+        out.push_u32_le(raw.len().to_u32())
+        out.push_u16_le(name.len().to_u16())
+        out.push_u16_le(0u16)
+        out.push_str(name)
+        out.push_bytes(payload)
+    }
+
+    let cd_offset = out.len().to_u32()
+    for i in 0..entries.len() {
+        let name = entries[i].path
+        let raw_len = entries[i].data.len().to_u32()
+        out.push_u32_le(0x0201_4b50u32)
+        out.push_u16_le(20u16)
+        out.push_u16_le(20u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(methods[i])
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u32_le(crcs[i])
+        out.push_u32_le(comp_sizes[i])
+        out.push_u32_le(raw_len)
+        out.push_u16_le(name.len().to_u16())
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u32_le(0u32)
+        out.push_u32_le(offsets[i])
+        out.push_str(name)
+    }
+
+    let cd_size = out.len().to_u32() - cd_offset
+    let count = entries.len().to_u16()
+    out.push_u32_le(0x0605_4b50u32)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(count)
+    out.push_u16_le(count)
+    out.push_u32_le(cd_size)
+    out.push_u32_le(cd_offset)
+    out.push_u16_le(0u16)
+
+    out.into_vec()
+}
+
+/// Reads all entries from a PKZIP archive and checks CRC-32 checksums.
+priv fn zip_read(bytes: [u8], format: str) -> Vec<ZipEntry> fails { CadIoError } {
+    let n = bytes.len()
+    if n < 22 {
+        fail cad_err(format, "ZIP archive is too short")
+    }
+    let max_back = if n > 65557 { n - 65557 } else { 0 }
+    let eocd_opt: Option<u64> = .None
+    let pos = n - 22
+    while true {
+        if std.bytes.load_u32_le(bytes, pos) == 0x0605_4b50u32 {
+            eocd_opt = .Some(pos)
+            break
+        }
+        if pos == max_back { break }
+        pos -= 1
+    }
+    let .Some(eocd) = eocd_opt else {
+        fail cad_err(format, "Missing ZIP end-of-central-directory record")
+    }
+
+    let entry_count = std.bytes.load_u16_le(bytes, eocd + 10).to_u64()
+    let cd_size = std.bytes.load_u32_le(bytes, eocd + 12).to_u64()
+    let cd_off = std.bytes.load_u32_le(bytes, eocd + 16).to_u64()
+    if cd_off > n || cd_size > n - cd_off {
+        fail cad_err(format, "ZIP central directory out of bounds")
+    }
+
+    let out = Vec.with_capacity<ZipEntry>(entry_count)
+    let cur = cd_off
+    let cd_end = cd_off + cd_size
+    let max_entry_bytes: u64 = 64 * 1024 * 1024
+
+    for _ in 0..entry_count {
+        if cur + 46 > cd_end {
+            fail cad_err(format, "Truncated ZIP central directory entry")
+        }
+        if std.bytes.load_u32_le(bytes, cur) != 0x0201_4b50u32 {
+            fail cad_err(format, "Invalid ZIP central directory signature")
+        }
+        let method = std.bytes.load_u16_le(bytes, cur + 10)
+        let crc = std.bytes.load_u32_le(bytes, cur + 16)
+        let comp_size = std.bytes.load_u32_le(bytes, cur + 20).to_u64()
+        let uncomp_size = std.bytes.load_u32_le(bytes, cur + 24).to_u64()
+        let name_len = std.bytes.load_u16_le(bytes, cur + 28).to_u64()
+        let extra_len = std.bytes.load_u16_le(bytes, cur + 30).to_u64()
+        let comment_len = std.bytes.load_u16_le(bytes, cur + 32).to_u64()
+        let local_off = std.bytes.load_u32_le(bytes, cur + 42).to_u64()
+        if cur + 46 + name_len + extra_len + comment_len > cd_end {
+            fail cad_err(format, "ZIP central directory entry exceeds bounds")
+        }
+        let name = bytes_to_str_cad(bytes[(cur + 46)..(cur + 46 + name_len)], format)?
+        cur = cur + 46 + name_len + extra_len + comment_len
+
+        if local_off + 30 > n {
+            fail cad_err(format, "ZIP local header out of bounds")
+        }
+        if std.bytes.load_u32_le(bytes, local_off) != 0x0403_4b50u32 {
+            fail cad_err(format, "Invalid ZIP local file header signature")
+        }
+        let l_name_len = std.bytes.load_u16_le(bytes, local_off + 26).to_u64()
+        let l_extra_len = std.bytes.load_u16_le(bytes, local_off + 28).to_u64()
+        let data_off = local_off + 30 + l_name_len + l_extra_len
+        if data_off > n || comp_size > n - data_off {
+            fail cad_err(format, "ZIP entry payload out of bounds")
+        }
+        if l_name_len != name_len {
+            fail cad_err(format, "ZIP local header filename length mismatch")
+        }
+        let l_name = bytes_to_str_cad(bytes[(local_off + 30)..(local_off + 30 + l_name_len)], format)?
+        if l_name != name {
+            fail cad_err(format, "ZIP local header filename mismatch")
+        }
+        if uncomp_size > max_entry_bytes {
+            fail cad_err(format, "ZIP entry exceeds size limit")
+        }
+        let payload = bytes[data_off..(data_off + comp_size)]
+        let data: Vec<u8> = if method == 0u16 {
+            let v = Vec.with_capacity<u8>(comp_size)
+            for k in 0..comp_size { v.push(payload[k]) }
+            v
+        } else if method == 8u16 {
+            let cap = if uncomp_size > 0 { uncomp_size } else { max_entry_bytes }
+            try { std.compress.deflate.inflate_raw(payload, cap)? } catch {
+                _ => fail cad_err(format, "Failed to inflate ZIP entry: $name")
+            }
+        } else {
+            fail cad_err(format, "Unsupported ZIP compression method: $method")
+        }
+        if std.hash.crc32(data.view_of()) != crc {
+            fail cad_err(format, "ZIP CRC-32 mismatch for entry: $name")
+        }
+        out.push(ZipEntry { path: move name, data: move data })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// B-Rep Geometry & Reconstruction Helpers
+// ---------------------------------------------------------------------------
+
+/// Reverses a `Vec<bc_math.Vec3>` in place.
+priv fn reverse_vec3_loop(mut pts: Vec<bc_math.Vec3>) {
+    let n = pts.len()
+    let i: u64 = 0
+    while i * 2 < n {
+        let j = n - 1 - i
+        let tmp = pts[i]
+        pts[i] = pts[j]
+        pts[j] = tmp
+        i += 1
+    }
+}
+
+/// Computes area, centroid, and Newell unit normal of a 3D polygon loop.
+priv fn polygon_3d_props(pts: [bc_math.Vec3]) -> (f64, bc_math.Vec3, bc_math.Vec3) {
+    let n = pts.len()
+    if n < 3 {
+        return (0.0, bc_math.Vec3.zero(), bc_math.Vec3.unit_z())
+    }
+    let nx: f64 = 0.0
+    let ny: f64 = 0.0
+    let nz: f64 = 0.0
+    let sum = bc_math.Vec3.zero()
+    for i in 0..n {
+        let p0 = pts[i]
+        let p1 = pts[(i + 1) % n]
+        nx += (p0.y - p1.y) * (p0.z + p1.z)
+        ny += (p0.z - p1.z) * (p0.x + p1.x)
+        nz += (p0.x - p1.x) * (p0.y + p1.y)
+        sum = sum.add(p0)
+    }
+    let n_vec = bc_math.Vec3.new(nx, ny, nz)
+    let area = 0.5 * n_vec.len()
+    let unit_n = n_vec.try_normalize() ?? bc_math.Vec3.unit_z()
+    let center = sum.scale(1.0 / n.to_f64())
+    (area, center, unit_n)
+}
+
+/// Removes consecutive duplicate points and trailing wraparound duplicate from a loop.
+priv fn clean_polygon_loop(pts: [bc_math.Vec3], tol: f64) -> Vec<bc_math.Vec3> {
+    let out: Vec<bc_math.Vec3> = []
+    let tol_sq = tol * tol
+    for i in 0..pts.len() {
+        let p = pts[i]
+        if out.is_empty() || out[out.len() - 1].dist_sq(p) > tol_sq {
+            out.push(p)
+        }
+    }
+    while out.len() > 1 && out[0].dist_sq(out[out.len() - 1]) <= tol_sq {
+        out.truncate(out.len() - 1)
+    }
+    out
+}
+
+/// Builds a planar `bc_brep.BRepFace` oriented to `hint_normal`.
+priv fn make_planar_brep_face(
+    id: u32,
+    name: str,
+    outer_in: Vec<bc_math.Vec3>,
+    holes_in: Vec<Vec<bc_math.Vec3>>,
+    hint_normal: Option<bc_math.Vec3>,
+) -> bc_brep.BRepFace {
+    let outer = clean_polygon_loop(outer_in.view_of(), 1.0e-7)
+    let (outer_area, outer_center, computed_n) = polygon_3d_props(outer.view_of())
+    let normal = match hint_normal {
+        .Some(hn) => hn.try_normalize() ?? computed_n
+        .None => computed_n
+    }
+    if computed_n.dot(normal) < 0.0 {
+        reverse_vec3_loop(mut outer)
+    }
+
+    let holes: Vec<Vec<bc_math.Vec3>> = []
+    let total_area = outer_area
+    for h in 0..holes_in.len() {
+        let hl = clean_polygon_loop(holes_in[h].view_of(), 1.0e-7)
+        if hl.len() < 3 { continue }
+        let (ha, _, hn) = polygon_3d_props(hl.view_of())
+        if hn.dot(normal) > 0.0 {
+            reverse_vec3_loop(mut hl)
+        }
+        total_area -= ha
+        holes.push(move hl)
+    }
+    if total_area < 0.0 { total_area = 0.0 }
+
+    let origin = if !outer.is_empty() { outer[0] } else { outer_center }
+    let pl = bc_math.Plane.from_origin_normal(origin, normal)
+    bc_brep.BRepFace {
+        id
+        name: name.clone()
+        kind: .Planar
+        surface: .Planar(pl)
+        outer
+        holes
+        normal
+        area: total_area
+        center: outer_center
+        cyl_origin: .None
+        cyl_axis: .None
+        cyl_radius: .None
+    }
+}
+
+/// Builds a `bc_brep.Solid` from imported faces with watertight cylindrical and conical stitching.
+priv fn build_imported_solid(name: str, move faces: Vec<bc_brep.BRepFace>, is_sheet: bool) -> bc_brep.Solid {
+    let has_curved = for i in 0..faces.len() {
+        if faces[i].kind != .Planar {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_curved {
+        return bc_brep.build_solid_from_faces(name, faces, is_sheet)
+    }
+
+    let mesh = bc_geom.TriMesh.new()
+    for i in 0..faces.len() {
+        let f = faces[i]
+        match f.surface {
+            .Planar(pl) => {
+                if f.outer.len() >= 3 {
+                    let base_pl = if pl.normal.dot(f.normal) < 0.0 { pl.flip() } else { pl }
+                    let outer_2d = Vec.with_capacity<bc_math.Vec2>(f.outer.len())
+                    let flat_3d = Vec.with_capacity<bc_math.Vec3>(f.outer.len())
+                    for k in 0..f.outer.len() {
+                        outer_2d.push(base_pl.project_to_2d(f.outer[k]))
+                        flat_3d.push(f.outer[k])
+                    }
+                    let holes_2d = Vec.with_capacity<Vec<bc_math.Vec2>>(f.holes.len())
+                    for h in 0..f.holes.len() {
+                        let h2 = Vec.with_capacity<bc_math.Vec2>(f.holes[h].len())
+                        for j in 0..f.holes[h].len() {
+                            h2.push(base_pl.project_to_2d(f.holes[h][j]))
+                            flat_3d.push(f.holes[h][j])
+                        }
+                        holes_2d.push(move h2)
+                    }
+                    let tris = bc_geom.triangulate_polygon_2d(outer_2d.view_of(), holes_2d)
+                    let nv = flat_3d.len()
+                    for k in 0..tris.len() {
+                        let (i0, i1, i2) = tris[k]
+                        let u0 = i0.to_u64()
+                        let u1 = i1.to_u64()
+                        let u2 = i2.to_u64()
+                        if u0 < nv && u1 < nv && u2 < nv {
+                            let a = flat_3d[u0]
+                            let b = flat_3d[u1]
+                            let c = flat_3d[u2]
+                            let tn = b.sub(a).cross(c.sub(a))
+                            if tn.dot(base_pl.normal) >= 0.0 {
+                                mesh.push_tri(a, b, c, f.id)
+                            } else {
+                                mesh.push_tri(a, c, b, f.id)
+                            }
+                        }
+                    }
+                }
+            }
+            .Cylinder(cyl) => {
+                // Stitch to an adjacent cap ring when one exists at z = 0.
+                let ring_opt = find_matching_cyl_ring(faces.view_of(), cyl)
+                let flip = cyl.radius < 0.0
+                let ax_off = cyl.plane.normal.scale(cyl.height)
+                match ring_opt {
+                    .Some(ring) => {
+                        let n = ring.len()
+                        for k in 0..n {
+                            let kn = (k + 1) % n
+                            let b0 = ring[k]
+                            let b1 = ring[kn]
+                            let t1 = b1.add(ax_off)
+                            let t0 = b0.add(ax_off)
+                            if flip {
+                                mesh.push_quad(b0, t0, t1, b1, f.id)
+                            } else {
+                                mesh.push_quad(b0, b1, t1, t0, f.id)
+                            }
+                        }
+                    }
+                    .None => {
+                        let segs: u64 = 48
+                        for k in 0..segs {
+                            let u0 = std.f64.TAU * (k.to_f64() / segs.to_f64())
+                            let u1 = std.f64.TAU * (((k + 1) % segs).to_f64() / segs.to_f64())
+                            let p00 = cyl.eval(u0, 0.0)
+                            let p10 = cyl.eval(u1, 0.0)
+                            let p11 = cyl.eval(u1, cyl.height)
+                            let p01 = cyl.eval(u0, cyl.height)
+                            if flip {
+                                mesh.push_quad(p00, p01, p11, p10, f.id)
+                            } else {
+                                mesh.push_quad(p00, p10, p11, p01, f.id)
+                            }
+                        }
+                    }
+                }
+            }
+            .Cone(cone) => {
+                let segs: u64 = 48
+                let h = cone.height
+                for k in 0..segs {
+                    let u0 = std.f64.TAU * (k.to_f64() / segs.to_f64())
+                    let u1 = std.f64.TAU * (((k + 1) % segs).to_f64() / segs.to_f64())
+                    let b0 = cone.eval(u0, 0.0)
+                    let b1 = cone.eval(u1, 0.0)
+                    let t0 = cone.eval(u0, h)
+                    let t1 = cone.eval(u1, h)
+                    if cone.radius_top <= bc_math.DIST_TOL {
+                        mesh.push_tri(b0, b1, t0, f.id)
+                    } else if cone.radius_bottom <= bc_math.DIST_TOL {
+                        mesh.push_tri(b0, t1, t0, f.id)
+                    } else {
+                        mesh.push_quad(b0, b1, t1, t0, f.id)
+                    }
+                }
+            }
+            .Sphere(sp) => {
+                let sm = bc_geom.TriMesh.uv_sphere(sp.center, std.f64.abs(sp.radius), 24, 48)
+                mesh.append_mesh(sm, f.id)
+            }
+            .Torus(tor) => {
+                let nu: u64 = 48
+                let nv: u64 = 24
+                for ii in 0..nu {
+                    let u0 = std.f64.TAU * (ii.to_f64() / nu.to_f64())
+                    let u1 = std.f64.TAU * (((ii + 1) % nu).to_f64() / nu.to_f64())
+                    for jj in 0..nv {
+                        let v0 = std.f64.TAU * (jj.to_f64() / nv.to_f64())
+                        let v1 = std.f64.TAU * (((jj + 1) % nv).to_f64() / nv.to_f64())
+                        mesh.push_quad(
+                            tor.eval(u0, v0),
+                            tor.eval(u1, v0),
+                            tor.eval(u1, v1),
+                            tor.eval(u0, v1),
+                            f.id,
+                        )
+                    }
+                }
+            }
+            .Nurbs(ns) => {
+                let (u_min, u_max) = ns.domain_u()
+                let (v_min, v_max) = ns.domain_v()
+                let gu = if ns.nu * 3 > 12 { ns.nu * 3 } else { 12 }
+                let gv = if ns.nv * 3 > 12 { ns.nv * 3 } else { 12 }
+                for ii in 0..gu {
+                    let u0 = u_min + (u_max - u_min) * (ii.to_f64() / gu.to_f64())
+                    let u1 = u_min + (u_max - u_min) * ((ii + 1).to_f64() / gu.to_f64())
+                    for jj in 0..gv {
+                        let v0 = v_min + (v_max - v_min) * (jj.to_f64() / gv.to_f64())
+                        let v1 = v_min + (v_max - v_min) * ((jj + 1).to_f64() / gv.to_f64())
+                        mesh.push_quad(
+                            ns.eval(u0, v0),
+                            ns.eval(u1, v0),
+                            ns.eval(u1, v1),
+                            ns.eval(u0, v1),
+                            f.id,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    let s = bc_brep.Solid {
+        id: 1u64
+        name: name.clone()
+        faces
+        edges: []
+        mesh
+        is_sheet
+        is_valid: false
+    }
+    bc_brep.rebuild_edges_and_mesh(mut s, 0.05)
+    s
+}
+
+/// Finds a planar cap boundary loop matching the `z = 0` rim of `cyl`, oriented CCW around `cyl.plane.normal`.
+priv fn find_matching_cyl_ring(faces: [bc_brep.BRepFace], cyl: bc_geom.CylinderSurf) -> Option<Vec<bc_math.Vec3>> {
+    let r_abs = std.f64.abs(cyl.radius)
+    let tol = std.f64.max(1.0e-3, r_abs * 1.0e-3)
+    for i in 0..faces.len() {
+        let f = faces[i]
+        if f.kind != .Planar { continue }
+        // Check outer loop and holes for a ring at z = 0 with radius r_abs.
+        let candidates: Vec<Vec<bc_math.Vec3>> = []
+        if f.outer.len() >= 8 { candidates.push(f.outer.clone()) }
+        for h in 0..f.holes.len() {
+            if f.holes[h].len() >= 8 { candidates.push(f.holes[h].clone()) }
+        }
+        for c in 0..candidates.len() {
+            let pts = candidates[c].clone()
+            let ok = for k in 0..pts.len() {
+                let rel = pts[k].sub(cyl.plane.origin)
+                let z = rel.dot(cyl.plane.normal)
+                let rad_v = rel.sub(cyl.plane.normal.scale(z))
+                if std.f64.abs(z) > tol || std.f64.abs(rad_v.len() - r_abs) > tol {
+                    break false
+                }
+            } else {
+                true
+            }
+            if ok {
+                let (_, _, n) = polygon_3d_props(pts.view_of())
+                if n.dot(cyl.plane.normal) < 0.0 {
+                    reverse_vec3_loop(mut pts)
+                }
+                return .Some(pts)
+            }
+        }
+    }
+    .None
+}
+
+/// Builds a `bc_brep.Solid` directly from an arbitrary triangle mesh.
+priv fn solid_from_trimesh(name: str, mesh_in: bc_geom.TriMesh) -> bc_brep.Solid {
+    let welded = mesh_in.weld_vertices(1.0e-6)
+    let nt = welded.tri_count()
+    let nv = welded.positions.len()
+
+    // Group triangles by face_id when face_ids exist, else use one face per triangle normal cluster.
+    let fids: Vec<u32> = []
+    let fid_seen: Set<u32> = Set.new()
+    for t in 0..nt {
+        let fid = if t < welded.face_ids.len() { welded.face_ids[t] } else { 0u32 }
+        if !fid_seen.contains(fid) {
+            let _ = fid_seen.insert(fid)
+            fids.push(fid)
+        }
+    }
+
+    let faces: Vec<bc_brep.BRepFace> = []
+    for fi in 0..fids.len() {
+        let fid = fids[fi]
+        let area_acc: f64 = 0.0
+        let c_acc = bc_math.Vec3.zero()
+        let n_acc = bc_math.Vec3.zero()
+        let first_tri: Vec<bc_math.Vec3> = []
+        for t in 0..nt {
+            let tfid = if t < welded.face_ids.len() { welded.face_ids[t] } else { 0u32 }
+            if tfid != fid { continue }
+            let i0 = welded.indices[t * 3].to_u64()
+            let i1 = welded.indices[t * 3 + 1].to_u64()
+            let i2 = welded.indices[t * 3 + 2].to_u64()
+            if i0 >= nv || i1 >= nv || i2 >= nv { continue }
+            let a = welded.positions[i0]
+            let b = welded.positions[i1]
+            let c = welded.positions[i2]
+            if first_tri.is_empty() {
+                first_tri = [a, b, c]
+            }
+            let cr = b.sub(a).cross(c.sub(a))
+            let ta = 0.5 * cr.len()
+            area_acc += ta
+            c_acc = c_acc.add(a.add(b).add(c).scale(ta / 3.0))
+            n_acc = n_acc.add(cr)
+        }
+        let n = n_acc.try_normalize() ?? bc_math.Vec3.unit_z()
+        let center = if area_acc > 1.0e-12 { c_acc.scale(1.0 / area_acc) } else { bc_math.Vec3.zero() }
+        let pl = bc_math.Plane.from_origin_normal(center, n)
+        faces.push(bc_brep.BRepFace {
+            id: fid
+            name: "face_$fid"
+            kind: .Freeform
+            surface: .Planar(pl)
+            outer: first_tri
+            holes: []
+            normal: n
+            area: area_acc
+            center
+            cyl_origin: .None
+            cyl_axis: .None
+            cyl_radius: .None
+        })
+    }
+
+    let is_sheet = !welded.is_watertight()
+    let s = bc_brep.Solid {
+        id: 1u64
+        name: name.clone()
+        faces
+        edges: []
+        mesh: welded
+        is_sheet
+        is_valid: false
+    }
+    bc_brep.rebuild_edges_and_mesh(mut s, 0.05)
+    s
+}

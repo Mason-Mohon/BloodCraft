@@ -1,0 +1,1484 @@
+/// Native CAD importers (FreeCAD `.FCStd`, Rhino `.3dm`) and SolidCraft `CADIR` JSON v1 exchange snapshot codec.
+namespace bc_io_cad
+
+// ---------------------------------------------------------------------------
+// 1. FreeCAD `.FCStd` Importer
+// ---------------------------------------------------------------------------
+
+/// FreeCAD `Document.xml` object property record.
+priv struct FcObject {
+    priv name: str
+    priv kind: str
+    priv label: str
+    priv length: f64
+    priv width: f64
+    priv height: f64
+    priv radius: f64
+    priv radius1: f64
+    priv radius2: f64
+    priv placement: bc_math.Mat4
+    priv shape_file: str
+}
+
+/// Checks whether `path` ends with ASCII suffix `ext` ignoring case.
+priv fn path_ends_with_ci(path: str, ext: str) -> bool {
+    if path.len() < ext.len() { return false }
+    let tail: view str = path[(path.len() - ext.len())..path.len()]
+    std.text.eq_ignore_ascii_case(tail.to_owned(), ext)
+}
+
+/// Parses `<Objects>...</Objects>` in FreeCAD `Document.xml` to map object names to types.
+priv fn fc_parse_object_types(xml: str) -> (Map<str, str>, Vec<str>) {
+    let types: Map<str, str> = Map.new()
+    let order: Vec<str> = []
+    let .Some(s_pos) = find_substr_from(xml, "<Objects", 0) else { return (types, order) }
+    let e_pos = find_substr_from(xml, "</Objects>", s_pos) ?? xml.len()
+
+    let cur = s_pos
+    while cur < e_pos {
+        let .Some(tag_s) = find_substr_from(xml, "<Object ", cur) else { break }
+        if tag_s >= e_pos { break }
+        let .Some(tag_e) = find_substr_from(xml, ">", tag_s) else { break }
+        let body: view str = xml[(tag_s + 1)..tag_e]
+        let bs = body.to_owned()
+        if xml_attr_value(bs, "name") is .Some(oname) {
+            if xml_attr_value(bs, "type") is .Some(otype) {
+                let _ = types.insert(oname.clone(), move otype)
+                order.push(move oname)
+            }
+        }
+        cur = tag_e + 1
+    }
+    (types, order)
+}
+
+/// Extracts a `Float` value attribute from inside a `<Property>...</Property>` XML slice.
+priv fn fc_prop_float(prop_xml: str, fallback: f64) -> f64 {
+    if find_substr_from(prop_xml, "<Float", 0) is .Some(fs) {
+        if find_substr_from(prop_xml, ">", fs) is .Some(fe) {
+            let body: view str = prop_xml[(fs + 1)..fe]
+            if xml_attr_value(body.to_owned(), "value") is .Some(vs) {
+                return parse_f64_or(vs, fallback)
+            }
+        }
+    }
+    if find_substr_from(prop_xml, "<PropertyFloat", 0) is .Some(fs) {
+        if find_substr_from(prop_xml, ">", fs) is .Some(fe) {
+            let body: view str = prop_xml[(fs + 1)..fe]
+            if xml_attr_value(body.to_owned(), "value") is .Some(vs) {
+                return parse_f64_or(vs, fallback)
+            }
+        }
+    }
+    fallback
+}
+
+/// Extracts a `String` value attribute from inside a `<Property>...</Property>` XML slice.
+priv fn fc_prop_string(prop_xml: str) -> Option<str> {
+    if find_substr_from(prop_xml, "<String", 0) is .Some(ss) {
+        if find_substr_from(prop_xml, ">", ss) is .Some(se) {
+            let body: view str = prop_xml[(ss + 1)..se]
+            return xml_attr_value(body.to_owned(), "value")
+        }
+    }
+    .None
+}
+
+/// Parses a FreeCAD `<PropertyPlacement Px="..." Py="..." Pz="..." Q0="..." Q1="..." Q2="..." Q3="..."/>`.
+priv fn fc_prop_placement(prop_xml: str) -> bc_math.Mat4 {
+    let .Some(ps) = find_substr_from(prop_xml, "<PropertyPlacement", 0) else {
+        return bc_math.Mat4.identity()
+    }
+    let .Some(pe) = find_substr_from(prop_xml, ">", ps) else {
+        return bc_math.Mat4.identity()
+    }
+    let body: view str = prop_xml[(ps + 1)..pe]
+    let bs = body.to_owned()
+    let px = parse_f64_or(xml_attr_value(bs, "Px") ?? "0", 0.0)
+    let py = parse_f64_or(xml_attr_value(bs, "Py") ?? "0", 0.0)
+    let pz = parse_f64_or(xml_attr_value(bs, "Pz") ?? "0", 0.0)
+    let q0 = parse_f64_or(xml_attr_value(bs, "Q0") ?? "0", 0.0)
+    let q1 = parse_f64_or(xml_attr_value(bs, "Q1") ?? "0", 0.0)
+    let q2 = parse_f64_or(xml_attr_value(bs, "Q2") ?? "0", 0.0)
+    let q3 = parse_f64_or(xml_attr_value(bs, "Q3") ?? "1", 1.0)
+    let q = bc_math.Quat { x: q0, y: q1, z: q2, w: q3 }.normalize()
+    bc_math.Mat4.from_mat3_translation(q.to_mat3(), bc_math.Vec3.new(px, py, pz))
+}
+
+/// Parses `<ObjectData>...</ObjectData>` blocks in FreeCAD `Document.xml`.
+priv fn fc_parse_objects(xml: str) -> Vec<FcObject> {
+    let (types, _order) = fc_parse_object_types(xml)
+    let objs: Vec<FcObject> = []
+    let .Some(od_s) = find_substr_from(xml, "<ObjectData", 0) else { return objs }
+    let od_e = find_substr_from(xml, "</ObjectData>", od_s) ?? xml.len()
+
+    let cur = od_s
+    while cur < od_e {
+        let .Some(os) = find_substr_from(xml, "<Object ", cur) else { break }
+        if os >= od_e { break }
+        let .Some(tag_e) = find_substr_from(xml, ">", os) else { break }
+        let oe = find_substr_from(xml, "</Object>", tag_e) ?? od_e
+        let hdr_v: view str = xml[(os + 1)..tag_e]
+        let oname = xml_attr_value(hdr_v.to_owned(), "name") ?? ""
+        let kind = types.get_cloned(oname) ?? ""
+
+        let obj = FcObject {
+            name: oname.clone()
+            kind
+            label: oname.clone()
+            length: 10.0
+            width: 10.0
+            height: 10.0
+            radius: 5.0
+            radius1: 5.0
+            radius2: 2.0
+            placement: bc_math.Mat4.identity()
+            shape_file: ""
+        }
+
+        // Scan <Property name="...">...</Property> inside this object block.
+        let pcur = tag_e + 1
+        while pcur < oe {
+            let .Some(ps) = find_substr_from(xml, "<Property ", pcur) else { break }
+            if ps >= oe { break }
+            let .Some(ptag_e) = find_substr_from(xml, ">", ps) else { break }
+            let pe = find_substr_from(xml, "</Property>", ptag_e) ?? oe
+            let phdr: view str = xml[(ps + 1)..ptag_e]
+            let pname = xml_attr_value(phdr.to_owned(), "name") ?? ""
+            let pbody_v: view str = xml[(ptag_e + 1)..pe]
+            let pbody = pbody_v.to_owned()
+
+            if pname == "Label" {
+                if fc_prop_string(pbody) is .Some(lbl) {
+                    if !lbl.is_empty() { obj.label = lbl }
+                }
+            } else if pname == "Length" {
+                obj.length = fc_prop_float(pbody, obj.length)
+            } else if pname == "Width" {
+                obj.width = fc_prop_float(pbody, obj.width)
+            } else if pname == "Height" {
+                obj.height = fc_prop_float(pbody, obj.height)
+            } else if pname == "Radius" {
+                obj.radius = fc_prop_float(pbody, obj.radius)
+            } else if pname == "Radius1" {
+                obj.radius1 = fc_prop_float(pbody, obj.radius1)
+            } else if pname == "Radius2" {
+                obj.radius2 = fc_prop_float(pbody, obj.radius2)
+            } else if pname == "Placement" {
+                obj.placement = fc_prop_placement(pbody)
+            } else if pname == "Shape" {
+                if find_substr_from(pbody, "<Part", 0) is .Some(pts) {
+                    if find_substr_from(pbody, ">", pts) is .Some(pte) {
+                        let pb: view str = pbody[(pts + 1)..pte]
+                        if xml_attr_value(pb.to_owned(), "file") is .Some(sf) {
+                            obj.shape_file = sf
+                        }
+                    }
+                }
+            }
+            pcur = pe + 11
+        }
+
+        objs.push(move obj)
+        cur = oe + 9
+    }
+    objs
+}
+
+/// Parses an embedded OpenCASCADE ASCII `.brp` triangulation block when present.
+priv fn parse_occt_brp_triangulation(text: str, name: str) -> Option<bc_brep.Solid> {
+    let .Some(pos) = find_substr_from(text, "Triangulations", 0) else { return .None }
+    let spans = split_line_spans(text)
+    let start_line: u64 = 0
+    for i in 0..spans.len() {
+        let (a, b) = spans[i]
+        if a >= pos && a < b {
+            start_line = i + 1
+            break
+        }
+    }
+    if start_line >= spans.len() { return .None }
+
+    // Look for a line with `<nb_nodes> <nb_tris> <has_uv>`.
+    let mesh = bc_geom.TriMesh.new()
+    let li = start_line
+    while li < spans.len() {
+        let (a, b) = spans[li]
+        let lv: view str = text[a..b]
+        let toks = split_ws_cad(lv.trim_view().to_owned())
+        if toks.len() >= 3 {
+            let n_nodes_opt: Option<u64> = try std.num.parse_u64(toks[0])
+            let n_tris_opt: Option<u64> = try std.num.parse_u64(toks[1])
+            if n_nodes_opt is .Some(n_nodes) {
+                if n_tris_opt is .Some(n_tris) {
+                    if n_nodes >= 3 && n_tris >= 1 && li + 1 < spans.len() {
+                        // Collect remaining whitespace-separated numbers from subsequent lines.
+                        let nums: Vec<str> = []
+                        let k = li + 1
+                        let need = n_nodes * 3 + n_tris * 3
+                        while k < spans.len() && nums.len() < need {
+                            let (ka, kb) = spans[k]
+                            let klv: view str = text[ka..kb]
+                            let ktoks = split_ws_cad(klv.trim_view().to_owned())
+                            for t in 0..ktoks.len() { nums.push(ktoks[t].clone()) }
+                            k += 1
+                        }
+                        if nums.len() >= need {
+                            let verts = Vec.with_capacity<bc_math.Vec3>(n_nodes)
+                            for vi in 0..n_nodes {
+                                verts.push(bc_math.Vec3.new(
+                                    parse_f64_or(nums[vi * 3], 0.0),
+                                    parse_f64_or(nums[vi * 3 + 1], 0.0),
+                                    parse_f64_or(nums[vi * 3 + 2], 0.0),
+                                ))
+                            }
+                            let t_base = n_nodes * 3
+                            for ti in 0..n_tris {
+                                let i0_o: Option<u64> = try std.num.parse_u64(nums[t_base + ti * 3])
+                                let i1_o: Option<u64> = try std.num.parse_u64(nums[t_base + ti * 3 + 1])
+                                let i2_o: Option<u64> = try std.num.parse_u64(nums[t_base + ti * 3 + 2])
+                                let i0 = i0_o ?? 0
+                                let i1 = i1_o ?? 0
+                                let i2 = i2_o ?? 0
+                                if i0 >= 1 && i1 >= 1 && i2 >= 1 && i0 <= n_nodes && i1 <= n_nodes && i2 <= n_nodes {
+                                    mesh.push_tri(verts[i0 - 1], verts[i1 - 1], verts[i2 - 1], 0u32)
+                                }
+                            }
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        li += 1
+    }
+    if mesh.tri_count() == 0 { return .None }
+    .Some(solid_from_trimesh(name, mesh))
+}
+
+/// Splits `s` on ASCII whitespace into owned tokens.
+priv fn split_ws_cad(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && is_ascii_ws(s.byte(i)) { i += 1 }
+        let start = i
+        while i < n && !is_ascii_ws(s.byte(i)) { i += 1 }
+        if i > start {
+            let v: view str = s[start..i]
+            out.push(v.to_owned())
+        }
+    }
+    out
+}
+
+/// Imports a FreeCAD `.FCStd` archive into exact `bc_brep.Solid` bodies.
+pub fn import_freecad_fcstd(bytes: [u8]) -> Vec<StepBody> fails { CadIoError } {
+    let entries = zip_read(bytes, "FCStd")?
+    let entry_map: Map<str, u64> = Map.new()
+    let doc_xml: Option<str> = .None
+    for i in 0..entries.len() {
+        let p = entries[i].path
+        let _ = entry_map.insert(p.clone(), i)
+        if std.text.eq_ignore_ascii_case(p, "Document.xml") {
+            doc_xml = .Some(bytes_to_str_cad(entries[i].data.view_of(), "FCStd")?)
+        }
+    }
+
+    let bodies: Vec<StepBody> = []
+    let consumed_files: Set<str> = Set.new()
+
+    if doc_xml is .Some(xml) {
+        let fc_objs = fc_parse_objects(xml)
+        for i in 0..fc_objs.len() {
+            let obj = fc_objs[i]
+            let solid_opt: Option<bc_brep.Solid> = if obj.kind == "Part::Box" {
+                try {
+                    .Some(bc_brep.new_box(obj.label, obj.length, obj.width, obj.height, bc_math.Vec3.zero(), false)?)
+                } catch { bc_brep.KernelError { .. } => .None }
+            } else if obj.kind == "Part::Cylinder" {
+                try {
+                    .Some(bc_brep.new_cylinder(obj.label, obj.radius, obj.height, bc_math.Vec3.zero(), bc_math.Vec3.unit_z(), 48)?)
+                } catch { bc_brep.KernelError { .. } => .None }
+            } else if obj.kind == "Part::Sphere" {
+                try {
+                    .Some(bc_brep.new_sphere(obj.label, obj.radius, bc_math.Vec3.zero(), 48, 24)?)
+                } catch { bc_brep.KernelError { .. } => .None }
+            } else if obj.kind == "Part::Cone" {
+                try {
+                    .Some(bc_brep.new_cone(obj.label, obj.radius1, obj.radius2, obj.height, bc_math.Vec3.zero(), bc_math.Vec3.unit_z(), 48)?)
+                } catch { bc_brep.KernelError { .. } => .None }
+            } else if obj.kind == "Part::Torus" {
+                try {
+                    .Some(bc_brep.new_torus(obj.label, obj.radius1, obj.radius2, bc_math.Plane.xy(), 48, 24)?)
+                } catch { bc_brep.KernelError { .. } => .None }
+            } else if obj.kind == "Part::Feature" && !obj.shape_file.is_empty() {
+                if entry_map.get_cloned(obj.shape_file) is .Some(eidx) {
+                    let _ = consumed_files.insert(obj.shape_file.clone())
+                    if path_ends_with_ci(obj.shape_file, ".stl") {
+                        try {
+                            let m = bc_io_mesh.import_stl(entries[eidx].data.view_of())?
+                            .Some(solid_from_trimesh(obj.label, m))
+                        } catch { bc_io_mesh.IoError { .. } => .None }
+                    } else if path_ends_with_ci(obj.shape_file, ".obj") {
+                        let txt = bytes_to_str_cad(entries[eidx].data.view_of(), "FCStd")?
+                        try {
+                            let ms = bc_io_mesh.import_obj(txt)?
+                            if !ms.is_empty() { .Some(solid_from_trimesh(obj.label, ms[0].mesh)) } else { .None }
+                        } catch { bc_io_mesh.IoError { .. } => .None }
+                    } else {
+                        let txt_opt: Option<str> = try std.bytes.to_str(entries[eidx].data.view_of())
+                        match txt_opt {
+                            .Some(txt) => parse_occt_brp_triangulation(txt, obj.label)
+                            .None => .None
+                        }
+                    }
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+
+            if solid_opt is .Some(s) {
+                let placed = if !obj.placement.approx_eq(bc_math.Mat4.identity(), 1.0e-12) {
+                    s.transform(obj.placement)
+                } else {
+                    s
+                }
+                bodies.push(StepBody { name: obj.label.clone(), solid: placed, color: .None })
+            }
+        }
+    }
+
+    // Import any remaining embedded `.stl`, `.obj`, or `.brp` files in the archive.
+    for i in 0..entries.len() {
+        let p = entries[i].path
+        if consumed_files.contains(p) { continue }
+        if path_ends_with_ci(p, ".stl") {
+            let m = try { bc_io_mesh.import_stl(entries[i].data.view_of())? } catch {
+                bc_io_mesh.IoError { message, .. } => fail cad_err("FCStd", "Embedded STL error in $p: $message")
+            }
+            let s = solid_from_trimesh(p, m)
+            bodies.push(StepBody { name: p.clone(), solid: s, color: .None })
+        } else if path_ends_with_ci(p, ".obj") {
+            let txt = bytes_to_str_cad(entries[i].data.view_of(), "FCStd")?
+            let ms = try { bc_io_mesh.import_obj(txt)? } catch {
+                bc_io_mesh.IoError { message, .. } => fail cad_err("FCStd", "Embedded OBJ error in $p: $message")
+            }
+            for k in 0..ms.len() {
+                let nm = ms[k]
+                let bname = if nm.name.is_empty() { p.clone() } else { nm.name.clone() }
+                let s = solid_from_trimesh(bname, nm.mesh)
+                bodies.push(StepBody { name: bname, solid: s, color: .Some(nm.appearance.color) })
+            }
+        } else if path_ends_with_ci(p, ".brp") || path_ends_with_ci(p, ".brep") {
+            let txt_opt: Option<str> = try std.bytes.to_str(entries[i].data.view_of())
+            if txt_opt is .Some(txt) {
+                if parse_occt_brp_triangulation(txt, p) is .Some(s) {
+                    bodies.push(StepBody { name: p.clone(), solid: s, color: .None })
+                }
+            }
+        }
+    }
+
+    if bodies.is_empty() {
+        fail cad_err("FCStd", "No supported CAD bodies found in FreeCAD archive")
+    }
+    bodies
+}
+
+// ---------------------------------------------------------------------------
+// 2. Rhino `.3dm` (OpenNURBS) Reader
+// ---------------------------------------------------------------------------
+
+// OpenNURBS typecode constants.
+priv const TCODE_SHORT: u32 = 0x8000_0000u32
+priv const TCODE_ENDOFFILE: u32 = 0x7FFF_FFFFu32
+priv const TCODE_ENDOFFILE_OLD: u32 = 0x0000_7FFFu32
+priv const TCODE_SETTINGS_TABLE: u32 = 0x0020_0000u32
+priv const TCODE_SETTINGS_MODEL_UNITS: u32 = 0x0020_0002u32
+priv const TCODE_OBJECT_TABLE: u32 = 0x0070_0000u32
+priv const TCODE_OBJECT_RECORD: u32 = 0x0070_0001u32
+priv const TCODE_OBJECT_RECORD_ATTRIBUTES: u32 = 0x0070_0002u32
+priv const TCODE_OPENNURBS_CLASS: u32 = 0x2000_0000u32
+priv const TCODE_OPENNURBS_CLASS_UUID: u32 = 0x2000_0001u32
+priv const TCODE_OPENNURBS_CLASS_DATA: u32 = 0x2000_0002u32
+priv const TCODE_MESH_OBJECT: u32 = 0x0001_0002u32
+priv const TCODE_ANONYMOUS_CHUNK: u32 = 0x2000_0010u32
+
+/// Converts an OpenNURBS unit system enum code to a millimeter scale factor.
+priv fn rhino_unit_scale(code: i32) -> f64 {
+    if code == 1 { 0.001 }
+    else if code == 2 { 1.0 }
+    else if code == 3 { 10.0 }
+    else if code == 4 { 1000.0 }
+    else if code == 8 { 25.4 }
+    else if code == 9 { 304.8 }
+    else { 1.0 }
+}
+
+/// Reads one OpenNURBS chunk header at `pos` and advances `pos` past the header.
+/// Returns `(typecode, is_short, short_val, payload_start, payload_end)`.
+priv fn rhino_read_chunk_hdr(
+    bytes: [u8],
+    end_limit: u64,
+    is_64bit: bool,
+    mut pos: u64,
+) -> (u32, bool, u32, u64, u64) fails { CadIoError } {
+    if pos + 4 > end_limit {
+        fail cad_err("3DM", "Truncated 3DM chunk typecode")
+    }
+    let tcode = std.bytes.load_u32_le(bytes, pos)
+    pos += 4
+
+    if (tcode & TCODE_SHORT) != 0u32 {
+        if pos + 4 > end_limit {
+            fail cad_err("3DM", "Truncated 3DM short chunk value")
+        }
+        let sval = std.bytes.load_u32_le(bytes, pos)
+        pos += 4
+        return (tcode, true, sval, pos, pos)
+    }
+
+    let clen: u64 = if is_64bit {
+        if pos + 8 > end_limit {
+            fail cad_err("3DM", "Truncated 3DM 64-bit chunk length")
+        }
+        let signed_len = load_i64_le(bytes, pos)
+        pos += 8
+        if signed_len < 0 {
+            fail cad_err("3DM", "Negative 3DM chunk length")
+        }
+        signed_len.to_u64()
+    } else {
+        if pos + 4 > end_limit {
+            fail cad_err("3DM", "Truncated 3DM 32-bit chunk length")
+        }
+        let ulen = std.bytes.load_u32_le(bytes, pos).to_u64()
+        pos += 4
+        ulen
+    }
+
+    if clen > end_limit - pos {
+        fail cad_err("3DM", "3DM chunk length exceeds buffer bounds")
+    }
+    let p_start = pos
+    let p_end = pos + clen
+    pos = p_end
+    (tcode, false, 0u32, p_start, p_end)
+}
+
+/// Checks whether a 16-byte OpenNURBS UUID slice equals the target `ON_Mesh` UUID.
+/// `ON_Mesh` UUID: `376944E9-5F5E-44AC-80EB-58A93797506F` (little-endian mixed GUID layout).
+priv fn is_on_mesh_uuid(u: [u8]) -> bool {
+    if u.len() < 16 { return false }
+    let expect: [u8; 16] = [
+        0xE9u8, 0x44u8, 0x69u8, 0x37u8,
+        0x5Eu8, 0x5Fu8,
+        0xACu8, 0x44u8,
+        0x80u8, 0xEBu8,
+        0x58u8, 0xA9u8, 0x37u8, 0x97u8, 0x50u8, 0x6Fu8,
+    ]
+    for i in 0..16u64 {
+        if u[i] != expect[i] { return false }
+    }
+    true
+}
+
+/// Checks whether a 16-byte OpenNURBS UUID slice equals `ON_Box` / custom box chunk UUID.
+/// UUID: `4F8F2A10-1B2C-4D5E-9A0B-112233445566`.
+priv fn is_on_box_uuid(u: [u8]) -> bool {
+    if u.len() < 16 { return false }
+    let expect: [u8; 16] = [
+        0x10u8, 0x2Au8, 0x8Fu8, 0x4Fu8,
+        0x2Cu8, 0x1Bu8,
+        0x5Eu8, 0x4Du8,
+        0x9Au8, 0x0Bu8,
+        0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8,
+    ]
+    for i in 0..16u64 {
+        if u[i] != expect[i] { return false }
+    }
+    true
+}
+
+/// Checks whether a 16-byte OpenNURBS UUID slice equals `ON_NurbsSurface` UUID.
+/// `ON_NurbsSurface` UUID: `4ED7D4E2-E947-11D3-BFE5-0010830122F0`.
+priv fn is_on_nurbs_surf_uuid(u: [u8]) -> bool {
+    if u.len() < 16 { return false }
+    let expect: [u8; 16] = [
+        0xE2u8, 0xD4u8, 0xD7u8, 0x4Eu8,
+        0x47u8, 0xE9u8,
+        0xD3u8, 0x11u8,
+        0xBFu8, 0xE5u8,
+        0x00u8, 0x10u8, 0x83u8, 0x01u8, 0x22u8, 0xF0u8,
+    ]
+    for i in 0..16u64 {
+        if u[i] != expect[i] { return false }
+    }
+    true
+}
+
+/// Decodes a standard OpenNURBS `ON_Mesh` binary payload into a `bc_geom.TriMesh`.
+/// Layout: `major: u8, minor: u8, v_count: u32, v_count * (3*f32), f_count: u32, f_count * (4*i32)`.
+priv fn rhino_decode_mesh_payload(
+    bytes: [u8],
+    p_start: u64,
+    p_end: u64,
+    is_64bit: bool,
+    scale: f64,
+) -> Option<bc_geom.TriMesh> {
+    let cur = p_start
+    if cur + 2 > p_end { return .None }
+
+    // Unwrap an optional TCODE_ANONYMOUS_CHUNK wrapper if present.
+    if cur + 4 <= p_end && std.bytes.load_u32_le(bytes, cur) == TCODE_ANONYMOUS_CHUNK {
+        let hdr = try rhino_read_chunk_hdr(bytes, p_end, is_64bit, mut cur)
+        if hdr is .Ok((_, _, _, sub_s, sub_e)) {
+            return rhino_decode_mesh_payload(bytes, sub_s, sub_e, is_64bit, scale)
+        }
+    }
+
+    // Read major_ver, minor_ver (2 bytes), then vertex count + f32 vertices + face count + quad indices.
+    let major = bytes[cur]
+    let _minor = bytes[cur + 1]
+    if major == 0u8 || major > 10u8 { return .None }
+    cur += 2
+
+    if cur + 4 > p_end { return .None }
+    let v_count = std.bytes.load_u32_le(bytes, cur).to_u64()
+    cur += 4
+    if v_count < 3 || v_count > 10_000_000 || v_count * 12 > p_end - cur { return .None }
+
+    let verts = Vec.with_capacity<bc_math.Vec3>(v_count)
+    for _ in 0..v_count {
+        let x = load_f32_le(bytes, cur) * scale
+        let y = load_f32_le(bytes, cur + 4) * scale
+        let z = load_f32_le(bytes, cur + 8) * scale
+        verts.push(bc_math.Vec3.new(x, y, z))
+        cur += 12
+    }
+
+    if cur + 4 > p_end { return .None }
+    let f_count = std.bytes.load_u32_le(bytes, cur).to_u64()
+    cur += 4
+    if f_count == 0 || f_count > 10_000_000 || f_count * 16 > p_end - cur { return .None }
+
+    let mesh = bc_geom.TriMesh.new()
+    for fi in 0..f_count {
+        let a = load_i32_le(bytes, cur)
+        let b = load_i32_le(bytes, cur + 4)
+        let c = load_i32_le(bytes, cur + 8)
+        let d = load_i32_le(bytes, cur + 12)
+        cur += 16
+        if a < 0 || b < 0 || c < 0 || d < 0 { continue }
+        let ua = a.to_u64()
+        let ub = b.to_u64()
+        let uc = c.to_u64()
+        let ud = d.to_u64()
+        if ua >= v_count || ub >= v_count || uc >= v_count || ud >= v_count { continue }
+        let fid = fi.to_u32()
+        if uc == ud {
+            mesh.push_tri(verts[ua], verts[ub], verts[uc], fid)
+        } else {
+            mesh.push_quad(verts[ua], verts[ub], verts[uc], verts[ud], fid)
+        }
+    }
+    if mesh.tri_count() == 0 { return .None }
+    .Some(mesh)
+}
+
+/// Decodes an OpenNURBS `ON_Box` payload: origin (3*f64) + sizes (dx, dy, dz: 3*f64).
+priv fn rhino_decode_box_payload(
+    bytes: [u8],
+    p_start: u64,
+    p_end: u64,
+    scale: f64,
+    name: str,
+) -> Option<bc_brep.Solid> {
+    if p_end - p_start < 50 { return .None }
+    let cur = p_start + 2
+    let ox = load_f64_le(bytes, cur) * scale
+    let oy = load_f64_le(bytes, cur + 8) * scale
+    let oz = load_f64_le(bytes, cur + 16) * scale
+    let dx = load_f64_le(bytes, cur + 24) * scale
+    let dy = load_f64_le(bytes, cur + 32) * scale
+    let dz = load_f64_le(bytes, cur + 40) * scale
+    try {
+        .Some(bc_brep.new_box(name, dx, dy, dz, bc_math.Vec3.new(ox, oy, oz), false)?)
+    } catch { bc_brep.KernelError { .. } => .None }
+}
+
+/// Decodes an OpenNURBS `ON_NurbsSurface` binary payload into a sheet `bc_brep.Solid`.
+priv fn rhino_decode_nurbs_payload(
+    bytes: [u8],
+    p_start: u64,
+    p_end: u64,
+    scale: f64,
+    name: str,
+) -> Option<bc_brep.Solid> {
+    if p_end - p_start < 26 { return .None }
+    let cur = p_start + 2
+    let dim = load_i32_le(bytes, cur)
+    let is_rat = load_i32_le(bytes, cur + 4)
+    let order_u = load_i32_le(bytes, cur + 8)
+    let order_v = load_i32_le(bytes, cur + 12)
+    let cv_u = load_i32_le(bytes, cur + 16)
+    let cv_v = load_i32_le(bytes, cur + 20)
+    cur += 24
+    if dim != 3 || order_u < 2 || order_v < 2 || cv_u < order_u || cv_v < order_v {
+        return .None
+    }
+    let nu = cv_u.to_u64()
+    let nv = cv_v.to_u64()
+    let du = (order_u - 1).to_u64()
+    let dv = (order_v - 1).to_u64()
+    let n_ku = nu + du + 1
+    let n_kv = nv + dv + 1
+    let stride: u64 = if is_rat != 0 { 4 } else { 3 }
+    let need_bytes = (n_ku + n_kv + nu * nv * stride) * 8
+    if need_bytes > p_end - cur { return .None }
+
+    let knots_u = Vec.with_capacity<f64>(n_ku)
+    for _ in 0..n_ku {
+        knots_u.push(load_f64_le(bytes, cur))
+        cur += 8
+    }
+    let knots_v = Vec.with_capacity<f64>(n_kv)
+    for _ in 0..n_kv {
+        knots_v.push(load_f64_le(bytes, cur))
+        cur += 8
+    }
+    let ctrl = Vec.with_capacity<bc_math.Vec3>(nu * nv)
+    let weights = Vec.with_capacity<f64>(nu * nv)
+    for _ in 0..(nu * nv) {
+        let x = load_f64_le(bytes, cur) * scale
+        let y = load_f64_le(bytes, cur + 8) * scale
+        let z = load_f64_le(bytes, cur + 16) * scale
+        cur += 24
+        let w = if is_rat != 0 {
+            let wv = load_f64_le(bytes, cur)
+            cur += 8
+            if std.f64.abs(wv) > bc_math.EPS { wv } else { 1.0 }
+        } else {
+            1.0
+        }
+        let inv_w = if is_rat != 0 { 1.0 / w } else { 1.0 }
+        ctrl.push(bc_math.Vec3.new(x * inv_w, y * inv_w, z * inv_w))
+        weights.push(w)
+    }
+
+    let ns = bc_geom.NurbsSurface { deg_u: du, deg_v: dv, knots_u, knots_v, nu, nv, ctrl, weights }
+    let (u0, u1) = ns.domain_u()
+    let (v0, v1) = ns.domain_v()
+    let n_mid = ns.normal(0.5 * (u0 + u1), 0.5 * (v0 + v1))
+    let c_mid = ns.eval(0.5 * (u0 + u1), 0.5 * (v0 + v1))
+    let face = bc_brep.BRepFace {
+        id: 0u32
+        name: "nurbs_0"
+        kind: .Freeform
+        surface: .Nurbs(ns)
+        outer: []
+        holes: []
+        normal: n_mid
+        area: 0.0
+        center: c_mid
+        cyl_origin: .None
+        cyl_axis: .None
+        cyl_radius: .None
+    }
+    .Some(build_imported_solid(name, move [move face], true))
+}
+
+/// Imports a Rhino OpenNURBS `.3dm` binary buffer into `bc_brep.Solid` bodies.
+pub fn import_rhino_3dm(bytes: [u8]) -> Vec<StepBody> fails { CadIoError } {
+    if bytes.len() < 32 {
+        fail cad_err("3DM", "Rhino 3DM file is shorter than the 32-byte header")
+    }
+    let magic = bytes_to_str_cad(bytes[0..24], "3DM")?
+    if magic != "3D Geometry File Format " {
+        fail cad_err("3DM", "Invalid Rhino 3DM magic header")
+    }
+    let ver_str = bytes_to_str_cad(bytes[24..32], "3DM")?
+    let ver_trim: view str = ver_str.trim_view()
+    let version = parse_u64_cad(ver_trim.to_owned(), "3DM")?
+    if version < 1 {
+        fail cad_err("3DM", "Unsupported Rhino 3DM version: $version")
+    }
+    let is_64bit = version >= 50
+
+    let scale: f64 = 1.0
+    let bodies: Vec<StepBody> = []
+    let pos: u64 = 32
+    let n = bytes.len()
+
+    while pos < n {
+        let (tcode, is_short, _sval, p_start, p_end) = rhino_read_chunk_hdr(bytes, n, is_64bit, mut pos)?
+        if tcode == TCODE_ENDOFFILE || tcode == TCODE_ENDOFFILE_OLD {
+            break
+        }
+        if is_short { continue }
+
+        if tcode == TCODE_SETTINGS_TABLE {
+            let sp = p_start
+            while sp < p_end {
+                let (st, s_short, s_val, ss, se) = rhino_read_chunk_hdr(bytes, p_end, is_64bit, mut sp)?
+                if (st & 0x7FFF_FFFFu32) == TCODE_SETTINGS_MODEL_UNITS {
+                    if s_short {
+                        scale = rhino_unit_scale(s_val.to_i32())
+                    } else if se - ss >= 4 {
+                        scale = rhino_unit_scale(load_i32_le(bytes, ss))
+                    }
+                }
+            }
+        } else if tcode == TCODE_MESH_OBJECT {
+            if rhino_decode_mesh_payload(bytes, p_start, p_end, is_64bit, scale) is .Some(m) {
+                let bname = "rhino_mesh_${bodies.len()}"
+                let s = solid_from_trimesh(bname, m)
+                bodies.push(StepBody { name: bname, solid: s, color: .None })
+            }
+        } else if tcode == TCODE_OBJECT_TABLE {
+            let op = p_start
+            while op < p_end {
+                let (ot, o_short, _, os, oe) = rhino_read_chunk_hdr(bytes, p_end, is_64bit, mut op)?
+                if o_short { continue }
+                if ot == TCODE_OBJECT_RECORD {
+                    let obj_name = "rhino_body_${bodies.len()}"
+                    let rp = os
+                    while rp < oe {
+                        let (rt, r_short, _, rs, re) = rhino_read_chunk_hdr(bytes, oe, is_64bit, mut rp)?
+                        if r_short { continue }
+                        if rt == TCODE_OBJECT_RECORD_ATTRIBUTES && re > rs + 2 {
+                            // Optional simple ASCII name length + text inside attributes chunk.
+                            let name_len = std.bytes.load_u16_le(bytes, rs).to_u64()
+                            if name_len > 0 && rs + 2 + name_len <= re {
+                                let nm_opt: Option<str> = try std.bytes.to_str(bytes[(rs + 2)..(rs + 2 + name_len)])
+                                if nm_opt is .Some(nm) {
+                                    if !nm.is_empty() { obj_name = nm }
+                                }
+                            }
+                        } else if rt == TCODE_OPENNURBS_CLASS {
+                            let uuid: Vec<u8> = []
+                            let cp = rs
+                            while cp < re {
+                                let (ct, c_short, _, cs, ce) = rhino_read_chunk_hdr(bytes, re, is_64bit, mut cp)?
+                                if c_short { continue }
+                                if ct == TCODE_OPENNURBS_CLASS_UUID && ce - cs >= 16 {
+                                    uuid.clear()
+                                    for k in 0..16u64 { uuid.push(bytes[cs + k]) }
+                                } else if ct == TCODE_OPENNURBS_CLASS_DATA {
+                                    if is_on_mesh_uuid(uuid.view_of()) {
+                                        if rhino_decode_mesh_payload(bytes, cs, ce, is_64bit, scale) is .Some(m) {
+                                            let s = solid_from_trimesh(obj_name, m)
+                                            bodies.push(StepBody { name: obj_name.clone(), solid: s, color: .None })
+                                        }
+                                    } else if is_on_box_uuid(uuid.view_of()) {
+                                        if rhino_decode_box_payload(bytes, cs, ce, scale, obj_name) is .Some(s) {
+                                            bodies.push(StepBody { name: obj_name.clone(), solid: s, color: .None })
+                                        }
+                                    } else if is_on_nurbs_surf_uuid(uuid.view_of()) {
+                                        if rhino_decode_nurbs_payload(bytes, cs, ce, scale, obj_name) is .Some(s) {
+                                            bodies.push(StepBody { name: obj_name.clone(), solid: s, color: .None })
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if bodies.is_empty() {
+        fail cad_err("3DM", "No decodable geometry objects found in Rhino 3DM file")
+    }
+    bodies
+}
+
+// ---------------------------------------------------------------------------
+// 3. SolidCraft Exchange Snapshot (`CADIR` JSON v1)
+// ---------------------------------------------------------------------------
+
+/// One parametric model variable stored inside an `ExchangeSnapshot`.
+pub struct ExchangeParam {
+    pub name: str
+    pub expr: str
+    pub value: f64
+    pub unit: str
+}
+
+/// Complete deterministic CADIR exchange snapshot matching SolidCraft `crates/exchange`.
+pub struct ExchangeSnapshot {
+    pub schema_version: u32
+    pub generator: str
+    pub parameters: Vec<ExchangeParam>
+    pub bodies: Vec<StepBody>
+}
+
+/// Appends a deterministic finite JSON float to `b` (maps `-0.0` to `0.0`).
+priv fn json_push_f64(mut b: std.bytes.Bytes, v: f64) {
+    let clean = if !std.f64.is_finite(v) || std.f64.abs(v) < 1.0e-15 { 0.0 } else { v }
+    let scratch: [u8; 32] = [0u8; 32]
+    let at: u64 = 0
+    std.json.put_f64(mut scratch, mut at, clean)
+    let n = if at <= 32 { at } else { 32 }
+    b.push_bytes(scratch[0..n])
+}
+
+/// Appends a JSON `[x,y,z]` array for `v` to `b`.
+priv fn json_push_vec3(mut b: std.bytes.Bytes, v: bc_math.Vec3) {
+    b.push_byte('[')
+    json_push_f64(mut b, v.x)
+    b.push_byte(',')
+    json_push_f64(mut b, v.y)
+    b.push_byte(',')
+    json_push_f64(mut b, v.z)
+    b.push_byte(']')
+}
+
+/// Appends a JSON plane object `{origin,normal,x_axis,y_axis}` to `b`.
+priv fn json_push_plane(mut b: std.bytes.Bytes, pl: bc_math.Plane) {
+    b.push_str("{\"origin\":")
+    json_push_vec3(mut b, pl.origin)
+    b.push_str(",\"normal\":")
+    json_push_vec3(mut b, pl.normal)
+    b.push_str(",\"x_axis\":")
+    json_push_vec3(mut b, pl.x_axis)
+    b.push_str(",\"y_axis\":")
+    json_push_vec3(mut b, pl.y_axis)
+    b.push_byte('}')
+}
+
+/// Appends a JSON surface descriptor for `surf` to `b`.
+priv fn json_push_surface(mut b: std.bytes.Bytes, surf: bc_geom.Surface3D) {
+    match surf {
+        .Planar(pl) => {
+            b.push_str("{\"type\":\"planar\",\"plane\":")
+            json_push_plane(mut b, pl)
+            b.push_byte('}')
+        }
+        .Cylinder(cyl) => {
+            b.push_str("{\"type\":\"cylinder\",\"plane\":")
+            json_push_plane(mut b, cyl.plane)
+            b.push_str(",\"radius\":")
+            json_push_f64(mut b, cyl.radius)
+            b.push_str(",\"height\":")
+            json_push_f64(mut b, cyl.height)
+            b.push_byte('}')
+        }
+        .Cone(cone) => {
+            b.push_str("{\"type\":\"cone\",\"plane\":")
+            json_push_plane(mut b, cone.plane)
+            b.push_str(",\"radius_bottom\":")
+            json_push_f64(mut b, cone.radius_bottom)
+            b.push_str(",\"radius_top\":")
+            json_push_f64(mut b, cone.radius_top)
+            b.push_str(",\"height\":")
+            json_push_f64(mut b, cone.height)
+            b.push_byte('}')
+        }
+        .Sphere(sp) => {
+            b.push_str("{\"type\":\"sphere\",\"center\":")
+            json_push_vec3(mut b, sp.center)
+            b.push_str(",\"radius\":")
+            json_push_f64(mut b, sp.radius)
+            b.push_byte('}')
+        }
+        .Torus(tor) => {
+            b.push_str("{\"type\":\"torus\",\"plane\":")
+            json_push_plane(mut b, tor.plane)
+            b.push_str(",\"major_radius\":")
+            json_push_f64(mut b, tor.major_radius)
+            b.push_str(",\"minor_radius\":")
+            json_push_f64(mut b, tor.minor_radius)
+            b.push_byte('}')
+        }
+        .Nurbs(ns) => {
+            b.push_str("{\"type\":\"nurbs\",\"deg_u\":")
+            b.push_u64(ns.deg_u)
+            b.push_str(",\"deg_v\":")
+            b.push_u64(ns.deg_v)
+            b.push_str(",\"nu\":")
+            b.push_u64(ns.nu)
+            b.push_str(",\"nv\":")
+            b.push_u64(ns.nv)
+            b.push_str(",\"knots_u\":[")
+            for i in 0..ns.knots_u.len() {
+                if i > 0 { b.push_byte(',') }
+                json_push_f64(mut b, ns.knots_u[i])
+            }
+            b.push_str("],\"knots_v\":[")
+            for i in 0..ns.knots_v.len() {
+                if i > 0 { b.push_byte(',') }
+                json_push_f64(mut b, ns.knots_v[i])
+            }
+            b.push_str("],\"ctrl\":[")
+            for i in 0..ns.ctrl.len() {
+                if i > 0 { b.push_byte(',') }
+                json_push_vec3(mut b, ns.ctrl[i])
+            }
+            b.push_str("],\"weights\":[")
+            for i in 0..ns.weights.len() {
+                if i > 0 { b.push_byte(',') }
+                json_push_f64(mut b, ns.weights[i])
+            }
+            b.push_str("]}")
+        }
+    }
+}
+
+/// Returns the canonical lowercase string tag for `kind`.
+priv fn face_kind_str(kind: bc_brep.FaceKind) -> str {
+    match kind {
+        .Planar => "planar"
+        .Cylindrical => "cylindrical"
+        .Conical => "conical"
+        .Spherical => "spherical"
+        .Toroidal => "toroidal"
+        .Freeform => "freeform"
+    }
+}
+
+/// Exports `snap` to canonical deterministic `CADIR` JSON v1 text.
+pub fn export_exchange_snapshot_json(snap: ExchangeSnapshot, include_brep_faces: bool) -> str {
+    let b = std.bytes.Bytes.with_capacity(4096)
+    let sv = if snap.schema_version == 0u32 { 1u32 } else { snap.schema_version }
+    let gen = if snap.generator.is_empty() { "BloodCraft" } else { snap.generator }
+
+    b.push_str("{\"format\":\"CADIR\",\"schema_version\":")
+    b.push_u64(sv.to_u64())
+    b.push_str(",\"generator\":")
+    std.json.push_str(mut b, gen)
+    b.push_str(",\"units\":\"mm\",\"parameters\":[")
+
+    for i in 0..snap.parameters.len() {
+        if i > 0 { b.push_byte(',') }
+        let p = snap.parameters[i]
+        b.push_str("{\"name\":")
+        std.json.push_str(mut b, p.name)
+        b.push_str(",\"expr\":")
+        std.json.push_str(mut b, p.expr)
+        b.push_str(",\"value\":")
+        json_push_f64(mut b, p.value)
+        b.push_str(",\"unit\":")
+        std.json.push_str(mut b, p.unit)
+        b.push_byte('}')
+    }
+
+    b.push_str("],\"bodies\":[")
+    for bi in 0..snap.bodies.len() {
+        if bi > 0 { b.push_byte(',') }
+        let body = snap.bodies[bi]
+        let bname = if body.name.is_empty() { body.solid.name } else { body.name }
+        let mp = body.solid.mass_properties()
+        let welded = body.solid.mesh.weld_vertices(1.0e-6)
+
+        b.push_str("{\"name\":")
+        std.json.push_str(mut b, bname)
+        b.push_str(",\"is_sheet\":")
+        if body.solid.is_sheet { b.push_str("true") } else { b.push_str("false") }
+        b.push_str(",\"color\":")
+        match body.color {
+            .Some(c) => {
+                b.push_byte('[')
+                json_push_f64(mut b, c.r.to_f64())
+                b.push_byte(',')
+                json_push_f64(mut b, c.g.to_f64())
+                b.push_byte(',')
+                json_push_f64(mut b, c.b.to_f64())
+                b.push_byte(',')
+                json_push_f64(mut b, c.a.to_f64())
+                b.push_byte(']')
+            }
+            .None => b.push_str("null")
+        }
+
+        // Mass properties.
+        b.push_str(",\"mass_properties\":{\"volume\":")
+        json_push_f64(mut b, mp.volume)
+        b.push_str(",\"surface_area\":")
+        json_push_f64(mut b, mp.surface_area)
+        b.push_str(",\"centroid\":")
+        json_push_vec3(mut b, mp.centroid)
+        b.push_str(",\"aabb_min\":")
+        json_push_vec3(mut b, mp.aabb.min)
+        b.push_str(",\"aabb_max\":")
+        json_push_vec3(mut b, mp.aabb.max)
+        b.push_str(",\"is_watertight\":")
+        if mp.is_watertight { b.push_str("true") } else { b.push_str("false") }
+        b.push_byte('}')
+
+        // Welded triangle mesh.
+        b.push_str(",\"mesh\":{\"vertices\":[")
+        for vi in 0..welded.positions.len() {
+            if vi > 0 { b.push_byte(',') }
+            json_push_vec3(mut b, welded.positions[vi])
+        }
+        b.push_str("],\"triangles\":[")
+        let nt = welded.tri_count()
+        for ti in 0..nt {
+            if ti > 0 { b.push_byte(',') }
+            b.push_byte('[')
+            b.push_u64(welded.indices[ti * 3].to_u64())
+            b.push_byte(',')
+            b.push_u64(welded.indices[ti * 3 + 1].to_u64())
+            b.push_byte(',')
+            b.push_u64(welded.indices[ti * 3 + 2].to_u64())
+            b.push_byte(']')
+        }
+        b.push_str("],\"face_ids\":[")
+        for ti in 0..nt {
+            if ti > 0 { b.push_byte(',') }
+            let fid = if ti < welded.face_ids.len() { welded.face_ids[ti] } else { 0u32 }
+            b.push_u64(fid.to_u64())
+        }
+        b.push_str("]}")
+
+        // Topological edges.
+        b.push_str(",\"edges\":[")
+        for ei in 0..body.solid.edges.len() {
+            if ei > 0 { b.push_byte(',') }
+            let e = body.solid.edges[ei]
+            b.push_str("{\"id\":")
+            b.push_u64(e.id.to_u64())
+            b.push_str(",\"name\":")
+            std.json.push_str(mut b, e.name)
+            b.push_str(",\"start\":")
+            json_push_vec3(mut b, e.start)
+            b.push_str(",\"end\":")
+            json_push_vec3(mut b, e.end)
+            b.push_str(",\"midpoint\":")
+            json_push_vec3(mut b, e.midpoint)
+            b.push_str(",\"length\":")
+            json_push_f64(mut b, e.length)
+            b.push_str(",\"face_a\":")
+            b.push_u64(e.face_a.to_u64())
+            b.push_str(",\"face_b\":")
+            b.push_u64(e.face_b.to_u64())
+            b.push_str(",\"is_curved\":")
+            if e.is_curved { b.push_str("true") } else { b.push_str("false") }
+            b.push_str(",\"radius\":")
+            match e.radius {
+                .Some(r) => json_push_f64(mut b, r)
+                .None => b.push_str("null")
+            }
+            b.push_byte('}')
+        }
+        b.push_byte(']')
+
+        // Optional exact typed B-Rep faces.
+        if include_brep_faces {
+            b.push_str(",\"faces\":[")
+            for fi in 0..body.solid.faces.len() {
+                if fi > 0 { b.push_byte(',') }
+                let f = body.solid.faces[fi]
+                b.push_str("{\"id\":")
+                b.push_u64(f.id.to_u64())
+                b.push_str(",\"name\":")
+                std.json.push_str(mut b, f.name)
+                b.push_str(",\"kind\":")
+                std.json.push_str(mut b, face_kind_str(f.kind))
+                b.push_str(",\"normal\":")
+                json_push_vec3(mut b, f.normal)
+                b.push_str(",\"area\":")
+                json_push_f64(mut b, f.area)
+                b.push_str(",\"center\":")
+                json_push_vec3(mut b, f.center)
+                b.push_str(",\"surface\":")
+                json_push_surface(mut b, f.surface)
+                b.push_str(",\"outer\":[")
+                for k in 0..f.outer.len() {
+                    if k > 0 { b.push_byte(',') }
+                    json_push_vec3(mut b, f.outer[k])
+                }
+                b.push_str("],\"holes\":[")
+                for h in 0..f.holes.len() {
+                    if h > 0 { b.push_byte(',') }
+                    b.push_byte('[')
+                    for k in 0..f.holes[h].len() {
+                        if k > 0 { b.push_byte(',') }
+                        json_push_vec3(mut b, f.holes[h][k])
+                    }
+                    b.push_byte(']')
+                }
+                b.push_str("],\"cyl_origin\":")
+                match f.cyl_origin {
+                    .Some(co) => json_push_vec3(mut b, co)
+                    .None => b.push_str("null")
+                }
+                b.push_str(",\"cyl_axis\":")
+                match f.cyl_axis {
+                    .Some(ca) => json_push_vec3(mut b, ca)
+                    .None => b.push_str("null")
+                }
+                b.push_str(",\"cyl_radius\":")
+                match f.cyl_radius {
+                    .Some(cr) => json_push_f64(mut b, cr)
+                    .None => b.push_str("null")
+                }
+                b.push_byte('}')
+            }
+            b.push_byte(']')
+        }
+
+        b.push_byte('}')
+    }
+
+    b.push_str("]}")
+    bytes_into_string(move b)
+}
+
+// ---------------------------------------------------------------------------
+// CADIR JSON Deserialization Helpers
+// ---------------------------------------------------------------------------
+
+priv fn j_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if (try v.get(key)) is .Ok(val) { .Some(val) } else { .None }
+}
+
+priv fn j_at(v: std.json.Value, idx: u64) -> Option<std.json.Value> {
+    if (try v.at(idx)) is .Ok(val) { .Some(val) } else { .None }
+}
+
+priv fn j_len(v: std.json.Value) -> u64 {
+    match v {
+        .List { items } => items.len()
+        _ => 0
+    }
+}
+
+priv fn j_str(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some(value.clone())
+        _ => .None
+    }
+}
+
+priv fn j_bool(v: std.json.Value) -> Option<bool> {
+    match v {
+        .Bool { value } => .Some(value)
+        _ => .None
+    }
+}
+
+priv fn j_f64(v: std.json.Value) -> Option<f64> {
+    match v {
+        .Number { value } => {
+            if (try std.num.parse_f64(value.text)) is .Ok(f) { .Some(f) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+priv fn j_u64(v: std.json.Value) -> Option<u64> {
+    match v {
+        .Number { value } => {
+            let u_opt: Option<u64> = try std.num.parse_u64(value.text)
+            if u_opt is .Some(u) { return .Some(u) }
+            let f_opt: Option<f64> = try std.num.parse_f64(value.text)
+            match f_opt {
+                .Some(f) => if f >= 0.0 { .Some(f.to_u64()) } else { .None }
+                .None => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn j_vec3(v: std.json.Value) -> Option<bc_math.Vec3> {
+    if j_len(v) < 3 { return .None }
+    let x = j_f64(j_at(v, 0)?)?
+    let y = j_f64(j_at(v, 1)?)?
+    let z = j_f64(j_at(v, 2)?)?
+    .Some(bc_math.Vec3.new(x, y, z))
+}
+
+priv fn j_plane(v: std.json.Value) -> Option<bc_math.Plane> {
+    let origin = j_vec3(j_get(v, "origin")?)?
+    let normal = j_vec3(j_get(v, "normal")?)?.normalize()
+    let x_axis = match j_get(v, "x_axis") {
+        .Some(xv) => j_vec3(xv) ?? bc_math.Plane.from_origin_normal(origin, normal).x_axis
+        .None => bc_math.Plane.from_origin_normal(origin, normal).x_axis
+    }
+    let y_axis = match j_get(v, "y_axis") {
+        .Some(yv) => j_vec3(yv) ?? normal.cross(x_axis).normalize()
+        .None => normal.cross(x_axis).normalize()
+    }
+    .Some(bc_math.Plane { origin, normal, x_axis, y_axis })
+}
+
+priv fn j_face_kind(s: str) -> bc_brep.FaceKind {
+    if s == "planar" { .Planar }
+    else if s == "cylindrical" { .Cylindrical }
+    else if s == "conical" { .Conical }
+    else if s == "spherical" { .Spherical }
+    else if s == "toroidal" { .Toroidal }
+    else { .Freeform }
+}
+
+priv fn j_surface(v: std.json.Value, fallback_n: bc_math.Vec3, fallback_c: bc_math.Vec3) -> bc_geom.Surface3D {
+    let t = match j_get(v, "type") {
+        .Some(tv) => j_str(tv) ?? "planar"
+        .None => "planar"
+    }
+    if t == "planar" {
+        let pl = match j_get(v, "plane") {
+            .Some(pv) => j_plane(pv) ?? bc_math.Plane.from_origin_normal(fallback_c, fallback_n)
+            .None => bc_math.Plane.from_origin_normal(fallback_c, fallback_n)
+        }
+        return .Planar(pl)
+    }
+    if t == "cylinder" {
+        let pl = match j_get(v, "plane") {
+            .Some(pv) => j_plane(pv) ?? bc_math.Plane.xy()
+            .None => bc_math.Plane.xy()
+        }
+        let r = match j_get(v, "radius") { .Some(rv) => j_f64(rv) ?? 1.0, .None => 1.0 }
+        let h = match j_get(v, "height") { .Some(hv) => j_f64(hv) ?? 1.0, .None => 1.0 }
+        return .Cylinder(bc_geom.CylinderSurf.new(pl, r, h))
+    }
+    if t == "cone" {
+        let pl = match j_get(v, "plane") {
+            .Some(pv) => j_plane(pv) ?? bc_math.Plane.xy()
+            .None => bc_math.Plane.xy()
+        }
+        let rb = match j_get(v, "radius_bottom") { .Some(rv) => j_f64(rv) ?? 1.0, .None => 1.0 }
+        let rt = match j_get(v, "radius_top") { .Some(rv) => j_f64(rv) ?? 0.0, .None => 0.0 }
+        let h = match j_get(v, "height") { .Some(hv) => j_f64(hv) ?? 1.0, .None => 1.0 }
+        return .Cone(bc_geom.ConeSurf.new(pl, rb, rt, h))
+    }
+    if t == "sphere" {
+        let c = match j_get(v, "center") { .Some(cv) => j_vec3(cv) ?? fallback_c, .None => fallback_c }
+        let r = match j_get(v, "radius") { .Some(rv) => j_f64(rv) ?? 1.0, .None => 1.0 }
+        return .Sphere(bc_geom.SphereSurf.new(c, r))
+    }
+    if t == "torus" {
+        let pl = match j_get(v, "plane") {
+            .Some(pv) => j_plane(pv) ?? bc_math.Plane.xy()
+            .None => bc_math.Plane.xy()
+        }
+        let r_maj = match j_get(v, "major_radius") { .Some(rv) => j_f64(rv) ?? 2.0, .None => 2.0 }
+        let r_min = match j_get(v, "minor_radius") { .Some(rv) => j_f64(rv) ?? 1.0, .None => 1.0 }
+        return .Torus(bc_geom.TorusSurf.new(pl, r_maj, r_min))
+    }
+    if t == "nurbs" {
+        let deg_u = match j_get(v, "deg_u") { .Some(x) => j_u64(x) ?? 1, .None => 1 }
+        let deg_v = match j_get(v, "deg_v") { .Some(x) => j_u64(x) ?? 1, .None => 1 }
+        let nu = match j_get(v, "nu") { .Some(x) => j_u64(x) ?? 2, .None => 2 }
+        let nv = match j_get(v, "nv") { .Some(x) => j_u64(x) ?? 2, .None => 2 }
+        let knots_u: Vec<f64> = []
+        if j_get(v, "knots_u") is .Some(ka) {
+            for i in 0..j_len(ka) {
+                if j_at(ka, i) is .Some(kv) { knots_u.push(j_f64(kv) ?? 0.0) }
+            }
+        }
+        let knots_v: Vec<f64> = []
+        if j_get(v, "knots_v") is .Some(ka) {
+            for i in 0..j_len(ka) {
+                if j_at(ka, i) is .Some(kv) { knots_v.push(j_f64(kv) ?? 0.0) }
+            }
+        }
+        let ctrl: Vec<bc_math.Vec3> = []
+        if j_get(v, "ctrl") is .Some(ca) {
+            for i in 0..j_len(ca) {
+                if j_at(ca, i) is .Some(cv) { ctrl.push(j_vec3(cv) ?? bc_math.Vec3.zero()) }
+            }
+        }
+        let weights: Vec<f64> = []
+        if j_get(v, "weights") is .Some(wa) {
+            for i in 0..j_len(wa) {
+                if j_at(wa, i) is .Some(wv) { weights.push(j_f64(wv) ?? 1.0) }
+            }
+        }
+        return .Nurbs(bc_geom.NurbsSurface { deg_u, deg_v, knots_u, knots_v, nu, nv, ctrl, weights })
+    }
+    .Planar(bc_math.Plane.from_origin_normal(fallback_c, fallback_n))
+}
+
+/// Parses a `CADIR` JSON v1 string into an `ExchangeSnapshot`.
+pub fn import_exchange_snapshot_json(json_text: str) -> ExchangeSnapshot fails { CadIoError } {
+    let raw = std.bytes.Bytes.with_capacity(json_text.len())
+    raw.push_str(json_text)
+    let root = try {
+        std.json.decode_value_bytes(raw.view_of(), 64)?
+    } catch {
+        _ => fail cad_err("CADIR", "Malformed CADIR JSON payload")
+    }
+
+    if j_get(root, "format") is .Some(fv) {
+        if j_str(fv) is .Some(fs) {
+            if fs != "CADIR" {
+                fail cad_err("CADIR", "Unexpected snapshot format: $fs")
+            }
+        }
+    }
+
+    let schema_version = match j_get(root, "schema_version") {
+        .Some(v) => (j_u64(v) ?? 1).to_u32()
+        .None => fail cad_err("CADIR", "Missing schema_version field")
+    }
+    let generator = match j_get(root, "generator") {
+        .Some(v) => j_str(v) ?? "BloodCraft"
+        .None => "BloodCraft"
+    }
+
+    let parameters: Vec<ExchangeParam> = []
+    if j_get(root, "parameters") is .Some(parr) {
+        for i in 0..j_len(parr) {
+            let .Some(item) = j_at(parr, i) else { continue }
+            let pname = match j_get(item, "name") { .Some(v) => j_str(v) ?? "", .None => "" }
+            let pexpr = match j_get(item, "expr") { .Some(v) => j_str(v) ?? "", .None => "" }
+            let pval = match j_get(item, "value") { .Some(v) => j_f64(v) ?? 0.0, .None => 0.0 }
+            let punit = match j_get(item, "unit") { .Some(v) => j_str(v) ?? "mm", .None => "mm" }
+            parameters.push(ExchangeParam { name: pname, expr: pexpr, value: pval, unit: punit })
+        }
+    }
+
+    let .Some(barr) = j_get(root, "bodies") else {
+        fail cad_err("CADIR", "Missing bodies array in CADIR snapshot")
+    }
+    let bodies: Vec<StepBody> = []
+    for bi in 0..j_len(barr) {
+        let .Some(bobj) = j_at(barr, bi) else { continue }
+        let bname = match j_get(bobj, "name") {
+            .Some(v) => j_str(v) ?? "body_$bi"
+            .None => "body_$bi"
+        }
+        let is_sheet = match j_get(bobj, "is_sheet") {
+            .Some(v) => j_bool(v) ?? false
+            .None => false
+        }
+        let color: Option<bc_color.Rgba> = match j_get(bobj, "color") {
+            .Some(cv) => {
+                if j_len(cv) >= 4 {
+                    let r = (j_f64(j_at(cv, 0) ?? cv) ?? 0.5).to_f32()
+                    let g = (j_f64(j_at(cv, 1) ?? cv) ?? 0.5).to_f32()
+                    let bl = (j_f64(j_at(cv, 2) ?? cv) ?? 0.5).to_f32()
+                    let a = (j_f64(j_at(cv, 3) ?? cv) ?? 1.0).to_f32()
+                    .Some(bc_color.from_rgba(r, g, bl, a))
+                } else {
+                    .None
+                }
+            }
+            .None => .None
+        }
+
+        // Parse mesh payload.
+        let mesh = bc_geom.TriMesh.new()
+        if j_get(bobj, "mesh") is .Some(mobj) {
+            let verts: Vec<bc_math.Vec3> = []
+            if j_get(mobj, "vertices") is .Some(varr) {
+                for vi in 0..j_len(varr) {
+                    if j_at(varr, vi) is .Some(vv) {
+                        verts.push(j_vec3(vv) ?? bc_math.Vec3.zero())
+                    }
+                }
+            }
+            let fids: Vec<u32> = []
+            if j_get(mobj, "face_ids") is .Some(farr) {
+                for fi in 0..j_len(farr) {
+                    if j_at(farr, fi) is .Some(fv) {
+                        fids.push((j_u64(fv) ?? 0).to_u32())
+                    }
+                }
+            }
+            if j_get(mobj, "triangles") is .Some(tarr) {
+                for ti in 0..j_len(tarr) {
+                    let .Some(tri) = j_at(tarr, ti) else { continue }
+                    if j_len(tri) < 3 { continue }
+                    let i0 = j_u64(j_at(tri, 0) ?? tri) ?? 0
+                    let i1 = j_u64(j_at(tri, 1) ?? tri) ?? 0
+                    let i2 = j_u64(j_at(tri, 2) ?? tri) ?? 0
+                    if i0 < verts.len() && i1 < verts.len() && i2 < verts.len() {
+                        let fid = if ti < fids.len() { fids[ti] } else { 0u32 }
+                        mesh.push_tri(verts[i0], verts[i1], verts[i2], fid)
+                    }
+                }
+            }
+        }
+
+        // Parse optional exact B-Rep faces.
+        let faces: Vec<bc_brep.BRepFace> = []
+        if j_get(bobj, "faces") is .Some(farr) {
+            for fi in 0..j_len(farr) {
+                let .Some(fobj) = j_at(farr, fi) else { continue }
+                let fid = match j_get(fobj, "id") { .Some(v) => (j_u64(v) ?? fi).to_u32(), .None => fi.to_u32() }
+                let fname = match j_get(fobj, "name") { .Some(v) => j_str(v) ?? "face_$fid", .None => "face_$fid" }
+                let fkind: bc_brep.FaceKind = match j_get(fobj, "kind") { .Some(v) => j_face_kind(j_str(v) ?? "planar"), .None => .Planar }
+                let fnorm = match j_get(fobj, "normal") { .Some(v) => j_vec3(v) ?? bc_math.Vec3.unit_z(), .None => bc_math.Vec3.unit_z() }
+                let farea = match j_get(fobj, "area") { .Some(v) => j_f64(v) ?? 0.0, .None => 0.0 }
+                let fcenter = match j_get(fobj, "center") { .Some(v) => j_vec3(v) ?? bc_math.Vec3.zero(), .None => bc_math.Vec3.zero() }
+                let fsurf: bc_geom.Surface3D = match j_get(fobj, "surface") {
+                    .Some(sv) => j_surface(sv, fnorm, fcenter)
+                    .None => .Planar(bc_math.Plane.from_origin_normal(fcenter, fnorm))
+                }
+                let outer: Vec<bc_math.Vec3> = []
+                if j_get(fobj, "outer") is .Some(oarr) {
+                    for k in 0..j_len(oarr) {
+                        if j_at(oarr, k) is .Some(pv) {
+                            outer.push(j_vec3(pv) ?? bc_math.Vec3.zero())
+                        }
+                    }
+                }
+                let holes: Vec<Vec<bc_math.Vec3>> = []
+                if j_get(fobj, "holes") is .Some(harr) {
+                    for h in 0..j_len(harr) {
+                        let .Some(hloop) = j_at(harr, h) else { continue }
+                        let pts: Vec<bc_math.Vec3> = []
+                        for k in 0..j_len(hloop) {
+                            if j_at(hloop, k) is .Some(pv) {
+                                pts.push(j_vec3(pv) ?? bc_math.Vec3.zero())
+                            }
+                        }
+                        if pts.len() >= 3 { holes.push(move pts) }
+                    }
+                }
+                let cyl_origin: Option<bc_math.Vec3> = match j_get(fobj, "cyl_origin") { .Some(v) => j_vec3(v), .None => .None }
+                let cyl_axis: Option<bc_math.Vec3> = match j_get(fobj, "cyl_axis") { .Some(v) => j_vec3(v), .None => .None }
+                let cyl_radius: Option<f64> = match j_get(fobj, "cyl_radius") { .Some(v) => j_f64(v), .None => .None }
+                faces.push(bc_brep.BRepFace {
+                    id: fid
+                    name: fname
+                    kind: fkind
+                    surface: fsurf
+                    outer
+                    holes
+                    normal: fnorm
+                    area: farea
+                    center: fcenter
+                    cyl_origin
+                    cyl_axis
+                    cyl_radius
+                })
+            }
+        }
+
+        let solid = if !faces.is_empty() {
+            let s = bc_brep.Solid {
+                id: 1u64
+                name: bname.clone()
+                faces
+                edges: []
+                mesh
+                is_sheet
+                is_valid: false
+            }
+            bc_brep.rebuild_edges_and_mesh(mut s, 0.05)
+            s
+        } else {
+            solid_from_trimesh(bname, mesh)
+        }
+
+        bodies.push(StepBody { name: bname, solid, color })
+    }
+
+    ExchangeSnapshot {
+        schema_version
+        generator
+        parameters
+        bodies
+    }
+}

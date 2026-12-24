@@ -1,0 +1,1226 @@
+/// IGES 5.3 80-column fixed-width CAD exporter and importer.
+namespace bc_io_cad
+
+// ---------------------------------------------------------------------------
+// IGES 80-Column Formatting Helpers
+// ---------------------------------------------------------------------------
+
+/// Appends `s` right-aligned in a field of `width` ASCII characters.
+priv fn iges_push_right(mut b: std.bytes.Bytes, s: str, width: u64) {
+    let n = s.len()
+    if n >= width {
+        for i in (n - width)..n { b.push_byte(s.byte(i)) }
+    } else {
+        for _ in 0..(width - n) { b.push_byte(' ') }
+        b.push_str(s)
+    }
+}
+
+/// Appends unsigned integer `v` right-aligned in a field of `width` ASCII characters.
+priv fn iges_push_u64_right(mut b: std.bytes.Bytes, v: u64, width: u64) {
+    let tmp = std.bytes.Bytes.new()
+    tmp.push_u64(v)
+    iges_push_right(mut b, bytes_into_string(move tmp), width)
+}
+
+/// Appends `s` left-aligned and padded or truncated to `width` ASCII characters.
+priv fn iges_push_left(mut b: std.bytes.Bytes, s: str, width: u64) {
+    let n = s.len()
+    let take = if n < width { n } else { width }
+    for i in 0..take { b.push_byte(s.byte(i)) }
+    for _ in take..width { b.push_byte(' ') }
+}
+
+/// Formats `s` as an IGES Hollerith string `<len>H<sanitized>`.
+priv fn iges_hollerith(s: str) -> str {
+    let clean = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 32u8 && c <= 126u8 {
+            clean.push_byte(c)
+        } else {
+            clean.push_byte('_')
+        }
+    }
+    let cs = bytes_into_string(move clean)
+    let b = std.bytes.Bytes.new()
+    b.push_u64(cs.len())
+    b.push_byte('H')
+    b.push_str(cs)
+    bytes_into_string(move b)
+}
+
+/// Formats a finite `f64` for IGES parameter records.
+priv fn iges_fmt_f64(v: f64) -> str {
+    let clean = if !std.f64.is_finite(v) || std.f64.abs(v) < 1.0e-15 { 0.0 } else { v }
+    let s = ""
+    std.text.push_f64_shortest_compact(mut s, clean)
+    s
+}
+
+/// Formats a `u64` as decimal ASCII.
+priv fn iges_fmt_u64(v: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_u64(v)
+    bytes_into_string(move b)
+}
+
+/// Wraps a sequence of comma-delimited tokens into lines of at most `max_cols` characters ending with `;`.
+priv fn iges_wrap_tokens(tokens: [str], max_cols: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let n = tokens.len()
+    for i in 0..n {
+        let tok = tokens[i]
+        let delim: u8 = if i + 1 == n { ';' } else { ',' }
+        let need = tok.len() + 1
+        if !cur.is_empty() && cur.len() + need > max_cols {
+            lines.push(bytes_into_string(move cur))
+            cur = std.bytes.Bytes.new()
+        }
+        cur.push_str(tok)
+        cur.push_byte(delim)
+    }
+    if !cur.is_empty() || lines.is_empty() {
+        lines.push(bytes_into_string(move cur))
+    }
+    lines
+}
+
+/// Builder accumulating IGES Directory Entry and Parameter Data sections.
+priv struct IgesWriter {
+    priv d_lines: Vec<str>
+    priv p_lines: Vec<str>
+}
+
+/// Appends one IGES entity (2 DE lines and N parameter lines) and returns its odd DE sequence number.
+priv fn iw_add_entity(
+    mut w: IgesWriter,
+    etype: u64,
+    form: u64,
+    subordinate: bool,
+    label: str,
+    params: [str],
+) -> u64 {
+    let de_num = w.d_lines.len() + 1
+    let p_start = w.p_lines.len() + 1
+
+    let all_toks = Vec.with_capacity<str>(params.len() + 1)
+    all_toks.push(iges_fmt_u64(etype))
+    for i in 0..params.len() {
+        all_toks.push(params[i].clone())
+    }
+    let wrapped = iges_wrap_tokens(all_toks.view_of(), 64)
+    let p_count = wrapped.len()
+
+    for i in 0..p_count {
+        let p_seq = w.p_lines.len() + 1
+        let lb = std.bytes.Bytes.with_capacity(80)
+        iges_push_left(mut lb, wrapped[i], 64)
+        lb.push_byte(' ')
+        iges_push_u64_right(mut lb, de_num, 7)
+        lb.push_byte('P')
+        iges_push_u64_right(mut lb, p_seq, 7)
+        w.p_lines.push(bytes_into_string(move lb))
+    }
+
+    let status = if subordinate { "00010000" } else { "00000000" }
+    let d1 = std.bytes.Bytes.with_capacity(80)
+    iges_push_u64_right(mut d1, etype, 8)
+    iges_push_u64_right(mut d1, p_start, 8)
+    iges_push_u64_right(mut d1, 0, 8)
+    iges_push_u64_right(mut d1, 1, 8)
+    iges_push_u64_right(mut d1, 0, 8)
+    iges_push_u64_right(mut d1, 0, 8)
+    iges_push_u64_right(mut d1, 0, 8)
+    iges_push_u64_right(mut d1, 0, 8)
+    d1.push_str(status)
+    d1.push_byte('D')
+    iges_push_u64_right(mut d1, de_num, 7)
+    w.d_lines.push(bytes_into_string(move d1))
+
+    let d2 = std.bytes.Bytes.with_capacity(80)
+    iges_push_u64_right(mut d2, etype, 8)
+    iges_push_u64_right(mut d2, 0, 8)
+    iges_push_u64_right(mut d2, 0, 8)
+    iges_push_u64_right(mut d2, p_count, 8)
+    iges_push_u64_right(mut d2, form, 8)
+    d2.push_str("        ")
+    d2.push_str("        ")
+    iges_push_right(mut d2, label, 8)
+    iges_push_u64_right(mut d2, 0, 8)
+    d2.push_byte('D')
+    iges_push_u64_right(mut d2, de_num + 1, 7)
+    w.d_lines.push(bytes_into_string(move d2))
+
+    de_num
+}
+
+/// Emits IGES Type 110 (Line) from `p0` to `p1`.
+priv fn iw_line(mut w: IgesWriter, p0: bc_math.Vec3, p1: bc_math.Vec3, sub: bool) -> u64 {
+    let params: Vec<str> = [
+        iges_fmt_f64(p0.x), iges_fmt_f64(p0.y), iges_fmt_f64(p0.z),
+        iges_fmt_f64(p1.x), iges_fmt_f64(p1.y), iges_fmt_f64(p1.z),
+    ]
+    iw_add_entity(mut w, 110, 0, sub, "LINE", params.view_of())
+}
+
+/// Emits IGES Type 126 (Rational B-Spline Curve) for an exact full circle on `pl` with `radius`.
+priv fn iw_nurbs_circle(mut w: IgesWriter, pl: bc_math.Plane, radius: f64, sub: bool) -> u64 {
+    let wd = std.f64.sqrt(0.5)
+    let cx: [f64; 9] = [1.0, 1.0, 0.0, -1.0, -1.0, -1.0, 0.0, 1.0, 1.0]
+    let cy: [f64; 9] = [0.0, 1.0, 1.0, 1.0, 0.0, -1.0, -1.0, -1.0, 0.0]
+    let cw: [f64; 9] = [1.0, wd, 1.0, wd, 1.0, wd, 1.0, wd, 1.0]
+    let knots: [f64; 12] = [0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0]
+
+    let params: Vec<str> = ["8", "2", "1", "1", "0", "0"]
+    for i in 0..12u64 { params.push(iges_fmt_f64(knots[i])) }
+    for i in 0..9u64 { params.push(iges_fmt_f64(cw[i])) }
+    for i in 0..9u64 {
+        let pt = pl.origin.add(pl.x_axis.scale(radius * cx[i])).add(pl.y_axis.scale(radius * cy[i]))
+        params.push(iges_fmt_f64(pt.x))
+        params.push(iges_fmt_f64(pt.y))
+        params.push(iges_fmt_f64(pt.z))
+    }
+    params.push("0.0")
+    params.push("1.0")
+    params.push(iges_fmt_f64(pl.normal.x))
+    params.push(iges_fmt_f64(pl.normal.y))
+    params.push(iges_fmt_f64(pl.normal.z))
+    iw_add_entity(mut w, 126, 2, sub, "CIRCLE", params.view_of())
+}
+
+/// Emits IGES Type 102 (Composite Curve) joining `curve_des`.
+priv fn iw_composite_curve(mut w: IgesWriter, curve_des: [u64], sub: bool) -> u64 {
+    let params = Vec.with_capacity<str>(curve_des.len() + 1)
+    params.push(iges_fmt_u64(curve_des.len()))
+    for i in 0..curve_des.len() {
+        params.push(iges_fmt_u64(curve_des[i]))
+    }
+    iw_add_entity(mut w, 102, 0, sub, "LOOP", params.view_of())
+}
+
+/// Emits IGES Type 128 (Rational B-Spline Surface) from `ns`.
+priv fn iw_nurbs_surface(mut w: IgesWriter, ns: bc_geom.NurbsSurface, sub: bool) -> u64 {
+    let k1 = ns.nu - 1
+    let k2 = ns.nv - 1
+    let m1 = ns.deg_u
+    let m2 = ns.deg_v
+    let is_poly = for i in 0..ns.weights.len() {
+        if std.f64.abs(ns.weights[i] - 1.0) > 1.0e-9 {
+            break false
+        }
+    } else {
+        true
+    }
+    let prop3 = if is_poly { "1" } else { "0" }
+    let params: Vec<str> = [
+        iges_fmt_u64(k1), iges_fmt_u64(k2),
+        iges_fmt_u64(m1), iges_fmt_u64(m2),
+        "0", "0", prop3, "0", "0",
+    ]
+    for i in 0..ns.knots_u.len() { params.push(iges_fmt_f64(ns.knots_u[i])) }
+    for i in 0..ns.knots_v.len() { params.push(iges_fmt_f64(ns.knots_v[i])) }
+    // IGES Type 128 orders weights and control points with I (u) varying fastest, J (v) slowest.
+    for j in 0..ns.nv {
+        for i in 0..ns.nu {
+            let idx = i * ns.nv + j
+            let wt = if idx < ns.weights.len() { ns.weights[idx] } else { 1.0 }
+            params.push(iges_fmt_f64(wt))
+        }
+    }
+    for j in 0..ns.nv {
+        for i in 0..ns.nu {
+            let pt = ns.ctrl[i * ns.nv + j]
+            params.push(iges_fmt_f64(pt.x))
+            params.push(iges_fmt_f64(pt.y))
+            params.push(iges_fmt_f64(pt.z))
+        }
+    }
+    let (u0, u1) = ns.domain_u()
+    let (v0, v1) = ns.domain_v()
+    params.push(iges_fmt_f64(u0))
+    params.push(iges_fmt_f64(u1))
+    params.push(iges_fmt_f64(v0))
+    params.push(iges_fmt_f64(v1))
+    iw_add_entity(mut w, 128, 0, sub, "SURFACE", params.view_of())
+}
+
+/// Builds a `NurbsSurface` representation for any `bc_brep.BRepFace`.
+priv fn face_to_nurbs_surface(face: bc_brep.BRepFace) -> bc_geom.NurbsSurface {
+    match face.surface {
+        .Nurbs(ns) => ns.clone()
+        .Planar(pl_raw) => {
+            let pl = if pl_raw.normal.dot(face.normal) < 0.0 { pl_raw.flip() } else { pl_raw }
+            let u_min = std.f64.INFINITY
+            let u_max = std.f64.NEG_INFINITY
+            let v_min = std.f64.INFINITY
+            let v_max = std.f64.NEG_INFINITY
+            for i in 0..face.outer.len() {
+                let p2 = pl.project_to_2d(face.outer[i])
+                if p2.x < u_min { u_min = p2.x }
+                if p2.x > u_max { u_max = p2.x }
+                if p2.y < v_min { v_min = p2.y }
+                if p2.y > v_max { v_max = p2.y }
+            }
+            if !std.f64.is_finite(u_min) || u_max <= u_min + 1.0e-9 {
+                u_min = -1.0
+                u_max = 1.0
+            }
+            if !std.f64.is_finite(v_min) || v_max <= v_min + 1.0e-9 {
+                v_min = -1.0
+                v_max = 1.0
+            }
+            let p00 = pl.unproject_2d(bc_math.Vec2.new(u_min, v_min))
+            let p10 = pl.unproject_2d(bc_math.Vec2.new(u_max, v_min))
+            let p01 = pl.unproject_2d(bc_math.Vec2.new(u_min, v_max))
+            let p11 = pl.unproject_2d(bc_math.Vec2.new(u_max, v_max))
+            bc_geom.NurbsSurface.bilinear(p00, p10, p01, p11)
+        }
+        .Cylinder(cyl) => {
+            let wd = std.f64.sqrt(0.5)
+            let cx: [f64; 9] = [1.0, 1.0, 0.0, -1.0, -1.0, -1.0, 0.0, 1.0, 1.0]
+            let cy: [f64; 9] = [0.0, 1.0, 1.0, 1.0, 0.0, -1.0, -1.0, -1.0, 0.0]
+            let cw: [f64; 9] = [1.0, wd, 1.0, wd, 1.0, wd, 1.0, wd, 1.0]
+            let r = std.f64.abs(cyl.radius)
+            let flip = cyl.radius < 0.0
+            let ctrl = Vec.with_capacity<bc_math.Vec3>(18)
+            let weights = Vec.with_capacity<f64>(18)
+            for i in 0..9u64 {
+                let idx = if flip { 8 - i } else { i }
+                let base = cyl.plane.origin
+                    .add(cyl.plane.x_axis.scale(r * cx[idx]))
+                    .add(cyl.plane.y_axis.scale(r * cy[idx]))
+                let top = base.add(cyl.plane.normal.scale(cyl.height))
+                ctrl.push(base)
+                ctrl.push(top)
+                weights.push(cw[idx])
+                weights.push(cw[idx])
+            }
+            bc_geom.NurbsSurface {
+                deg_u: 2
+                deg_v: 1
+                knots_u: [0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0]
+                knots_v: [0.0, 0.0, 1.0, 1.0]
+                nu: 9
+                nv: 2
+                ctrl
+                weights
+            }
+        }
+        .Cone(cone) => {
+            let wd = std.f64.sqrt(0.5)
+            let cx: [f64; 9] = [1.0, 1.0, 0.0, -1.0, -1.0, -1.0, 0.0, 1.0, 1.0]
+            let cy: [f64; 9] = [0.0, 1.0, 1.0, 1.0, 0.0, -1.0, -1.0, -1.0, 0.0]
+            let cw: [f64; 9] = [1.0, wd, 1.0, wd, 1.0, wd, 1.0, wd, 1.0]
+            let ctrl = Vec.with_capacity<bc_math.Vec3>(18)
+            let weights = Vec.with_capacity<f64>(18)
+            for i in 0..9u64 {
+                let bpt = cone.plane.origin
+                    .add(cone.plane.x_axis.scale(cone.radius_bottom * cx[i]))
+                    .add(cone.plane.y_axis.scale(cone.radius_bottom * cy[i]))
+                let tpt = cone.plane.origin
+                    .add(cone.plane.normal.scale(cone.height))
+                    .add(cone.plane.x_axis.scale(cone.radius_top * cx[i]))
+                    .add(cone.plane.y_axis.scale(cone.radius_top * cy[i]))
+                ctrl.push(bpt)
+                ctrl.push(tpt)
+                weights.push(cw[i])
+                weights.push(cw[i])
+            }
+            bc_geom.NurbsSurface {
+                deg_u: 2
+                deg_v: 1
+                knots_u: [0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0]
+                knots_v: [0.0, 0.0, 1.0, 1.0]
+                nu: 9
+                nv: 2
+                ctrl
+                weights
+            }
+        }
+        .Sphere(sp) => {
+            let wd = std.f64.sqrt(0.5)
+            let cx: [f64; 9] = [1.0, 1.0, 0.0, -1.0, -1.0, -1.0, 0.0, 1.0, 1.0]
+            let cy: [f64; 9] = [0.0, 1.0, 1.0, 1.0, 0.0, -1.0, -1.0, -1.0, 0.0]
+            let cw: [f64; 9] = [1.0, wd, 1.0, wd, 1.0, wd, 1.0, wd, 1.0]
+            let vr: [f64; 5] = [0.0, 1.0, 1.0, 1.0, 0.0]
+            let vz: [f64; 5] = [-1.0, -1.0, 0.0, 1.0, 1.0]
+            let vw: [f64; 5] = [1.0, wd, 1.0, wd, 1.0]
+            let r = std.f64.abs(sp.radius)
+            let ctrl = Vec.with_capacity<bc_math.Vec3>(45)
+            let weights = Vec.with_capacity<f64>(45)
+            for i in 0..9u64 {
+                for j in 0..5u64 {
+                    ctrl.push(bc_math.Vec3.new(
+                        sp.center.x + r * vr[j] * cx[i],
+                        sp.center.y + r * vr[j] * cy[i],
+                        sp.center.z + r * vz[j],
+                    ))
+                    weights.push(cw[i] * vw[j])
+                }
+            }
+            bc_geom.NurbsSurface {
+                deg_u: 2
+                deg_v: 2
+                knots_u: [0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0]
+                knots_v: [0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0]
+                nu: 9
+                nv: 5
+                ctrl
+                weights
+            }
+        }
+        .Torus(tor) => {
+            let wd = std.f64.sqrt(0.5)
+            let cx: [f64; 9] = [1.0, 1.0, 0.0, -1.0, -1.0, -1.0, 0.0, 1.0, 1.0]
+            let cy: [f64; 9] = [0.0, 1.0, 1.0, 1.0, 0.0, -1.0, -1.0, -1.0, 0.0]
+            let cw: [f64; 9] = [1.0, wd, 1.0, wd, 1.0, wd, 1.0, wd, 1.0]
+            let ctrl = Vec.with_capacity<bc_math.Vec3>(81)
+            let weights = Vec.with_capacity<f64>(81)
+            for i in 0..9u64 {
+                let rad = tor.plane.x_axis.scale(cx[i]).add(tor.plane.y_axis.scale(cy[i]))
+                for j in 0..9u64 {
+                    let rho = tor.major_radius + tor.minor_radius * cx[j]
+                    let pt = tor.plane.origin
+                        .add(rad.scale(rho))
+                        .add(tor.plane.normal.scale(tor.minor_radius * cy[j]))
+                    ctrl.push(pt)
+                    weights.push(cw[i] * cw[j])
+                }
+            }
+            bc_geom.NurbsSurface {
+                deg_u: 2
+                deg_v: 2
+                knots_u: [0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0]
+                knots_v: [0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0]
+                nu: 9
+                nv: 9
+                ctrl
+                weights
+            }
+        }
+    }
+}
+
+/// Emits a polygon boundary loop as Type 110 lines wrapped in Type 102 and Type 142.
+priv fn iw_poly_trim(mut w: IgesWriter, surf_de: u64, pts: [bc_math.Vec3]) -> Option<u64> {
+    let n = pts.len()
+    if n < 3 { return .None }
+    let line_des = Vec.with_capacity<u64>(n)
+    for i in 0..n {
+        let p0 = pts[i]
+        let p1 = pts[(i + 1) % n]
+        if p0.dist(p1) <= 1.0e-9 { continue }
+        line_des.push(iw_line(mut w, p0, p1, true))
+    }
+    if line_des.is_empty() { return .None }
+    let comp_de = iw_composite_curve(mut w, line_des.view_of(), true)
+    let p142: Vec<str> = ["0", iges_fmt_u64(surf_de), "0", iges_fmt_u64(comp_de), "2"]
+    .Some(iw_add_entity(mut w, 142, 0, true, "TRIM", p142.view_of()))
+}
+
+/// Exports `bodies` to a compliant 80-column IGES 5.3 string in millimeters.
+pub fn export_iges(bodies: [StepBody]) -> str {
+    let w = IgesWriter { d_lines: [], p_lines: [] }
+    let max_coord: f64 = 1.0
+
+    for bi in 0..bodies.len() {
+        let body = bodies[bi]
+        let bb = body.solid.aabb()
+        if bb.min.x <= bb.max.x {
+            let mx = std.f64.max(std.f64.abs(bb.min.x), std.f64.abs(bb.max.x))
+            let my = std.f64.max(std.f64.abs(bb.min.y), std.f64.abs(bb.max.y))
+            let mz = std.f64.max(std.f64.abs(bb.min.z), std.f64.abs(bb.max.z))
+            let mc = std.f64.max(mx, std.f64.max(my, mz))
+            if mc > max_coord { max_coord = mc }
+        }
+
+        let bname = if body.name.is_empty() { body.solid.name } else { body.name }
+        let face_des: Vec<u64> = []
+        for fi in 0..body.solid.faces.len() {
+            let face = body.solid.faces[fi]
+            let ns = face_to_nurbs_surface(face)
+            let surf_de = iw_nurbs_surface(mut w, ns, true)
+
+            let outer_trim: u64 = 0
+            let hole_trims: Vec<u64> = []
+            match face.surface {
+                .Planar(_) => {
+                    if iw_poly_trim(mut w, surf_de, face.outer.view_of()) is .Some(ot) {
+                        outer_trim = ot
+                    }
+                    for h in 0..face.holes.len() {
+                        if iw_poly_trim(mut w, surf_de, face.holes[h].view_of()) is .Some(ht) {
+                            hole_trims.push(ht)
+                        }
+                    }
+                }
+                .Cylinder(cyl) => {
+                    let r = std.f64.abs(cyl.radius)
+                    let c_bot = iw_nurbs_circle(mut w, cyl.plane, r, true)
+                    let p142: Vec<str> = ["0", iges_fmt_u64(surf_de), "0", iges_fmt_u64(c_bot), "2"]
+                    outer_trim = iw_add_entity(mut w, 142, 0, true, "TRIM", p142.view_of())
+                }
+                _ => {
+                    if face.outer.len() >= 3 {
+                        if iw_poly_trim(mut w, surf_de, face.outer.view_of()) is .Some(ot) {
+                            outer_trim = ot
+                        }
+                    }
+                }
+            }
+
+            let p144: Vec<str> = [
+                iges_fmt_u64(surf_de),
+                if outer_trim > 0 { "1" } else { "0" },
+                iges_fmt_u64(hole_trims.len()),
+                iges_fmt_u64(outer_trim),
+            ]
+            for h in 0..hole_trims.len() {
+                p144.push(iges_fmt_u64(hole_trims[h]))
+            }
+            let trim_de = iw_add_entity(mut w, 144, 0, true, "FACE", p144.view_of())
+            face_des.push(trim_de)
+        }
+
+        // Group body faces using Type 308 (Subfigure Definition) and Type 408 (Instance).
+        let p308 = Vec.with_capacity<str>(face_des.len() + 3)
+        p308.push("0")
+        p308.push(iges_hollerith(bname))
+        p308.push(iges_fmt_u64(face_des.len()))
+        for fi in 0..face_des.len() {
+            p308.push(iges_fmt_u64(face_des[fi]))
+        }
+        let def_de = iw_add_entity(mut w, 308, 0, false, "SUBDEF", p308.view_of())
+        let p408: Vec<str> = [iges_fmt_u64(def_de), "0.0", "0.0", "0.0", "1.0"]
+        let _ = iw_add_entity(mut w, 408, 0, false, "BODY", p408.view_of())
+    }
+
+    // Build Start, Global, Directory, Parameter, and Terminate sections (strict 80-col lines).
+    let out = std.bytes.Bytes.new()
+
+    // Start section (1 line).
+    let s_count: u64 = 1
+    iges_push_left(mut out, "BloodCraft IGES 5.3 B-Rep Export", 72)
+    out.push_byte('S')
+    iges_push_u64_right(mut out, 1, 7)
+    out.push_byte('\n')
+
+    // Global section.
+    let g_tokens: Vec<str> = [
+        "1H,",
+        "1H;",
+        iges_hollerith("BloodCraft Model"),
+        iges_hollerith("bloodcraft.igs"),
+        iges_hollerith("BloodCraft"),
+        iges_hollerith("BloodCraft 1.0"),
+        "32", "38", "6", "308", "15",
+        iges_hollerith("BloodCraft Model"),
+        "1.0",
+        "2",
+        "2HMM",
+        "1",
+        "0.1",
+        "15H20261224.000000",
+        "1.0E-6",
+        iges_fmt_f64(max_coord),
+        iges_hollerith("BloodCraft"),
+        iges_hollerith("BloodCraft"),
+        "11",
+        "0",
+        "15H20261224.000000",
+    ]
+    let g_wrapped = iges_wrap_tokens(g_tokens.view_of(), 72)
+    let g_count = g_wrapped.len()
+    for i in 0..g_count {
+        iges_push_left(mut out, g_wrapped[i], 72)
+        out.push_byte('G')
+        iges_push_u64_right(mut out, i + 1, 7)
+        out.push_byte('\n')
+    }
+
+    let d_count = w.d_lines.len()
+    for i in 0..d_count {
+        out.push_str(w.d_lines[i])
+        out.push_byte('\n')
+    }
+
+    let p_count = w.p_lines.len()
+    for i in 0..p_count {
+        out.push_str(w.p_lines[i])
+        out.push_byte('\n')
+    }
+
+    // Terminate section (1 line, exact 80 columns).
+    out.push_byte('S')
+    iges_push_u64_right(mut out, s_count, 7)
+    out.push_byte('G')
+    iges_push_u64_right(mut out, g_count, 7)
+    out.push_byte('D')
+    iges_push_u64_right(mut out, d_count, 7)
+    out.push_byte('P')
+    iges_push_u64_right(mut out, p_count, 7)
+    for _ in 0..40u64 { out.push_byte(' ') }
+    out.push_byte('T')
+    iges_push_u64_right(mut out, 1, 7)
+    out.push_byte('\n')
+
+    bytes_into_string(move out)
+}
+
+// ---------------------------------------------------------------------------
+// IGES 5.3 Parser
+// ---------------------------------------------------------------------------
+
+/// Parsed IGES Directory Entry paired with its Parameter Data fields.
+priv struct IgesEntity {
+    priv de_num: u64
+    priv etype: u64
+    priv form: u64
+    priv xform_de: u64
+    priv label: str
+    priv params: Vec<str>
+}
+
+/// Parses an 8-column IGES directory integer field, returning `0` when blank.
+priv fn iges_parse_de_field(line: str, start: u64, end: u64) -> u64 {
+    if start >= line.len() { return 0 }
+    let e = if end <= line.len() { end } else { line.len() }
+    let v: view str = line[start..e]
+    let t: view str = v.trim_view()
+    if t.is_empty() { return 0 }
+    let parsed: Option<u64> = try std.num.parse_u64(t.to_owned())
+    parsed ?? 0
+}
+
+/// Splits an IGES parameter string into tokens, handling Hollerith `<n>H...` strings.
+priv fn iges_split_params(raw: str, param_delim: u8, rec_delim: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && is_ascii_ws(raw.byte(i)) { i += 1 }
+        if i >= n { break }
+        if raw.byte(i) == rec_delim { break }
+        if raw.byte(i) == param_delim {
+            out.push("")
+            i += 1
+            continue
+        }
+        // Check for Hollerith literal `<digits>H`.
+        let d_start = i
+        while i < n && is_ascii_digit(raw.byte(i)) { i += 1 }
+        if i > d_start && i < n && (raw.byte(i) == 'H' || raw.byte(i) == 'h') {
+            let len_v: view str = raw[d_start..i]
+            let hlen_opt: Option<u64> = try std.num.parse_u64(len_v.to_owned())
+            if hlen_opt is .Some(hlen) {
+                i += 1
+                let h_end = if i + hlen <= n { i + hlen } else { n }
+                let hs: view str = raw[i..h_end]
+                out.push(hs.to_owned())
+                i = h_end
+                while i < n && is_ascii_ws(raw.byte(i)) { i += 1 }
+                if i < n && raw.byte(i) == param_delim { i += 1 }
+                continue
+            }
+        }
+        // Ordinary token terminated by param_delim or rec_delim.
+        i = d_start
+        let t_start = i
+        while i < n && raw.byte(i) != param_delim && raw.byte(i) != rec_delim {
+            i += 1
+        }
+        let tv: view str = raw[t_start..i]
+        let trimmed: view str = tv.trim_view()
+        out.push(trimmed.to_owned())
+        if i < n && raw.byte(i) == param_delim {
+            i += 1
+        } else if i < n && raw.byte(i) == rec_delim {
+            break
+        }
+    }
+    out
+}
+
+/// Parses an IGES float supporting Fortran `D` exponents.
+priv fn iges_parse_f64(s: str) -> f64 {
+    let trimmed: view str = s.trim_view()
+    if trimmed.is_empty() { return 0.0 }
+    let b = std.bytes.Bytes.with_capacity(trimmed.len())
+    for i in 0..trimmed.len() {
+        let c = trimmed.byte(i)
+        if c == 'D' || c == 'd' { b.push_byte('e') } else { b.push_byte(c) }
+    }
+    parse_f64_or(bytes_into_string(move b), 0.0)
+}
+
+/// Parses an IGES integer field safely.
+priv fn iges_parse_u64(s: str) -> u64 {
+    let trimmed: view str = s.trim_view()
+    if trimmed.is_empty() { return 0 }
+    let p: Option<u64> = try std.num.parse_u64(trimmed.to_owned())
+    match p {
+        .Some(v) => v
+        .None => {
+            let f = iges_parse_f64(trimmed.to_owned())
+            if f >= 0.0 { f.to_u64() } else { 0 }
+        }
+    }
+}
+
+/// Converts IGES Global unit flag into a millimeter scale factor.
+priv fn iges_unit_scale(flag: u64) -> f64 {
+    if flag == 1 { 25.4 }
+    else if flag == 2 { 1.0 }
+    else if flag == 4 { 304.8 }
+    else if flag == 6 { 1000.0 }
+    else if flag == 8 { 0.0254 }
+    else if flag == 9 { 0.001 }
+    else if flag == 10 { 10.0 }
+    else if flag == 11 { 0.0000254 }
+    else { 1.0 }
+}
+
+/// Resolves an IGES Type 124 transformation matrix to `bc_math.Mat4`.
+priv fn iges_get_xform(entities: Map<u64, IgesEntity>, de_num: u64, scale: f64) -> bc_math.Mat4 {
+    if de_num == 0 { return bc_math.Mat4.identity() }
+    let .Some(ent) = entities.get_view(de_num) else { return bc_math.Mat4.identity() }
+    if ent.etype != 124 || ent.params.len() < 13 { return bc_math.Mat4.identity() }
+    let r = bc_math.Mat3 {
+        m00: iges_parse_f64(ent.params[1]), m01: iges_parse_f64(ent.params[2]), m02: iges_parse_f64(ent.params[3])
+        m10: iges_parse_f64(ent.params[5]), m11: iges_parse_f64(ent.params[6]), m12: iges_parse_f64(ent.params[7])
+        m20: iges_parse_f64(ent.params[9]), m21: iges_parse_f64(ent.params[10]), m22: iges_parse_f64(ent.params[11])
+    }
+    let t = bc_math.Vec3.new(
+        iges_parse_f64(ent.params[4]) * scale,
+        iges_parse_f64(ent.params[8]) * scale,
+        iges_parse_f64(ent.params[12]) * scale,
+    )
+    let m = bc_math.Mat4.from_mat3_translation(r, t)
+    if ent.xform_de > 0 && ent.xform_de != de_num {
+        iges_get_xform(entities, ent.xform_de, scale).mul(m)
+    } else {
+        m
+    }
+}
+
+/// Evaluates an IGES curve entity (110, 126, 102, 106) into ordered 3D polyline points.
+priv fn iges_sample_curve(
+    entities: Map<u64, IgesEntity>,
+    de_num: u64,
+    scale: f64,
+    depth: u64,
+) -> Vec<bc_math.Vec3> {
+    if depth > 16 { return [] }
+    let .Some(ent) = entities.get_view(de_num) else { return [] }
+    let xf = iges_get_xform(entities, ent.xform_de, scale)
+    let pts: Vec<bc_math.Vec3> = []
+
+    if ent.etype == 110 && ent.params.len() >= 7 {
+        let p0 = bc_math.Vec3.new(
+            iges_parse_f64(ent.params[1]) * scale,
+            iges_parse_f64(ent.params[2]) * scale,
+            iges_parse_f64(ent.params[3]) * scale,
+        )
+        let p1 = bc_math.Vec3.new(
+            iges_parse_f64(ent.params[4]) * scale,
+            iges_parse_f64(ent.params[5]) * scale,
+            iges_parse_f64(ent.params[6]) * scale,
+        )
+        pts.push(xf.transform_point(p0))
+        pts.push(xf.transform_point(p1))
+        return pts
+    }
+
+    if ent.etype == 102 && ent.params.len() >= 2 {
+        let cnt = iges_parse_u64(ent.params[1])
+        for i in 0..cnt {
+            if 2 + i >= ent.params.len() { break }
+            let sub_de = iges_parse_u64(ent.params[2 + i])
+            let sub_pts = iges_sample_curve(entities, sub_de, scale, depth + 1)
+            for k in 0..sub_pts.len() {
+                let p = xf.transform_point(sub_pts[k])
+                if pts.is_empty() || pts[pts.len() - 1].dist(p) > 1.0e-6 {
+                    pts.push(p)
+                }
+            }
+        }
+        return pts
+    }
+
+    if ent.etype == 126 && ent.params.len() >= 10 {
+        let k_idx = iges_parse_u64(ent.params[1])
+        let deg = iges_parse_u64(ent.params[2])
+        let n_ctrl = k_idx + 1
+        let n_knots = n_ctrl + deg + 1
+        let off: u64 = 7
+        if off + n_knots + n_ctrl + n_ctrl * 3 + 2 <= ent.params.len() {
+            let knots = Vec.with_capacity<f64>(n_knots)
+            for i in 0..n_knots { knots.push(iges_parse_f64(ent.params[off + i])) }
+            off += n_knots
+            let weights = Vec.with_capacity<f64>(n_ctrl)
+            for i in 0..n_ctrl { weights.push(iges_parse_f64(ent.params[off + i])) }
+            off += n_ctrl
+            let ctrl = Vec.with_capacity<bc_math.Vec3>(n_ctrl)
+            for i in 0..n_ctrl {
+                let p = bc_math.Vec3.new(
+                    iges_parse_f64(ent.params[off + i * 3]) * scale,
+                    iges_parse_f64(ent.params[off + i * 3 + 1]) * scale,
+                    iges_parse_f64(ent.params[off + i * 3 + 2]) * scale,
+                )
+                ctrl.push(xf.transform_point(p))
+            }
+            off += n_ctrl * 3
+            let v0 = iges_parse_f64(ent.params[off])
+            let v1 = iges_parse_f64(ent.params[off + 1])
+            let nc = bc_geom.NurbsCurve3 { degree: deg, knots, ctrl, weights }
+            let segs: u64 = if deg == 1 { n_ctrl - 1 } else { 48 }
+            let n_steps = if segs < 2 { 2 } else { segs }
+            for i in 0..=n_steps {
+                let t = v0 + (v1 - v0) * (i.to_f64() / n_steps.to_f64())
+                pts.push(nc.eval(t))
+            }
+        }
+        return pts
+    }
+
+    if ent.etype == 106 && ent.params.len() >= 3 {
+        let ip = iges_parse_u64(ent.params[1])
+        let n_pts = iges_parse_u64(ent.params[2])
+        if ip == 1 && ent.params.len() >= 4 + n_pts * 2 {
+            let z = iges_parse_f64(ent.params[3]) * scale
+            for i in 0..n_pts {
+                let p = bc_math.Vec3.new(
+                    iges_parse_f64(ent.params[4 + i * 2]) * scale,
+                    iges_parse_f64(ent.params[4 + i * 2 + 1]) * scale,
+                    z,
+                )
+                pts.push(xf.transform_point(p))
+            }
+        } else if ip == 2 && ent.params.len() >= 3 + n_pts * 3 {
+            for i in 0..n_pts {
+                let p = bc_math.Vec3.new(
+                    iges_parse_f64(ent.params[3 + i * 3]) * scale,
+                    iges_parse_f64(ent.params[3 + i * 3 + 1]) * scale,
+                    iges_parse_f64(ent.params[3 + i * 3 + 2]) * scale,
+                )
+                pts.push(xf.transform_point(p))
+            }
+        }
+    }
+    pts
+}
+
+/// Decodes an IGES Type 128 (Rational B-Spline Surface) entity into `bc_geom.NurbsSurface`.
+priv fn iges_decode_type128(
+    entities: Map<u64, IgesEntity>,
+    de_num: u64,
+    scale: f64,
+) -> Option<bc_geom.NurbsSurface> {
+    let ent = entities.get_cloned(de_num)?
+    if ent.etype != 128 || ent.params.len() < 12 { return .None }
+    let k1 = iges_parse_u64(ent.params[1])
+    let k2 = iges_parse_u64(ent.params[2])
+    let deg_u = iges_parse_u64(ent.params[3])
+    let deg_v = iges_parse_u64(ent.params[4])
+    let nu = k1 + 1
+    let nv = k2 + 1
+    let n_ku = nu + deg_u + 1
+    let n_kv = nv + deg_v + 1
+    let n_cp = nu * nv
+    let off: u64 = 10
+    if off + n_ku + n_kv + n_cp + n_cp * 3 > ent.params.len() { return .None }
+
+    let knots_u = Vec.with_capacity<f64>(n_ku)
+    for i in 0..n_ku { knots_u.push(iges_parse_f64(ent.params[off + i])) }
+    off += n_ku
+    let knots_v = Vec.with_capacity<f64>(n_kv)
+    for i in 0..n_kv { knots_v.push(iges_parse_f64(ent.params[off + i])) }
+    off += n_kv
+
+    let w_off = off
+    off += n_cp
+    let p_off = off
+
+    let xf = iges_get_xform(entities, ent.xform_de, scale)
+    // Convert IGES (I fastest, J slowest) into bc_geom (i * nv + j).
+    let ctrl = Vec.with_capacity<bc_math.Vec3>(n_cp)
+    let weights = Vec.with_capacity<f64>(n_cp)
+    for i in 0..nu {
+        for j in 0..nv {
+            let ig_idx = j * nu + i
+            weights.push(iges_parse_f64(ent.params[w_off + ig_idx]))
+            let p = bc_math.Vec3.new(
+                iges_parse_f64(ent.params[p_off + ig_idx * 3]) * scale,
+                iges_parse_f64(ent.params[p_off + ig_idx * 3 + 1]) * scale,
+                iges_parse_f64(ent.params[p_off + ig_idx * 3 + 2]) * scale,
+            )
+            ctrl.push(xf.transform_point(p))
+        }
+    }
+
+    .Some(bc_geom.NurbsSurface {
+        deg_u
+        deg_v
+        knots_u
+        knots_v
+        nu
+        nv
+        ctrl
+        weights
+    })
+}
+
+/// Checks whether all control points of `ns` lie within `tol` of a single plane.
+priv fn nurbs_is_planar(ns: bc_geom.NurbsSurface, tol: f64) -> Option<bc_math.Plane> {
+    if ns.deg_u != 1 || ns.deg_v != 1 || ns.ctrl.len() < 3 { return .None }
+    let (u0, u1) = ns.domain_u()
+    let (v0, v1) = ns.domain_v()
+    let um = 0.5 * (u0 + u1)
+    let vm = 0.5 * (v0 + v1)
+    let n = ns.normal(um, vm).try_normalize()?
+    let pl = bc_math.Plane.from_origin_normal(ns.eval(um, vm), n)
+    for i in 0..ns.ctrl.len() {
+        if std.f64.abs(pl.signed_distance(ns.ctrl[i])) > tol {
+            return .None
+        }
+    }
+    .Some(pl)
+}
+
+/// Extracts the model-space boundary loop from an IGES Type 142 entity.
+priv fn iges_extract_142_loop(
+    entities: Map<u64, IgesEntity>,
+    de_142: u64,
+    scale: f64,
+) -> Vec<bc_math.Vec3> {
+    let .Some(e142) = entities.get_view(de_142) else { return [] }
+    if e142.etype != 142 || e142.params.len() < 5 { return [] }
+    let cptr = iges_parse_u64(e142.params[4])
+    if cptr == 0 { return [] }
+    clean_polygon_loop(iges_sample_curve(entities, cptr, scale, 0).view_of(), 1.0e-6)
+}
+
+/// Reconstructs one `bc_brep.BRepFace` from an IGES Type 144 or Type 128 entity.
+priv fn iges_reconstruct_face(
+    entities: Map<u64, IgesEntity>,
+    de_num: u64,
+    fid: u32,
+    scale: f64,
+) -> Option<bc_brep.BRepFace> {
+    let ent = entities.get_cloned(de_num)?
+    if ent.etype == 144 && ent.params.len() >= 5 {
+        let surf_de = iges_parse_u64(ent.params[1])
+        let n1 = iges_parse_u64(ent.params[2])
+        let n2 = iges_parse_u64(ent.params[3])
+        let pto = iges_parse_u64(ent.params[4])
+        let ns = iges_decode_type128(entities, surf_de, scale)?
+
+        let outer: Vec<bc_math.Vec3> = if n1 > 0 && pto > 0 {
+            iges_extract_142_loop(entities, pto, scale)
+        } else {
+            []
+        }
+        let holes: Vec<Vec<bc_math.Vec3>> = []
+        for h in 0..n2 {
+            if 5 + h >= ent.params.len() { break }
+            let h_de = iges_parse_u64(ent.params[5 + h])
+            let hpts = iges_extract_142_loop(entities, h_de, scale)
+            if hpts.len() >= 3 {
+                holes.push(move hpts)
+            }
+        }
+
+        if nurbs_is_planar(ns, 1.0e-4) is .Some(pl) {
+            if outer.len() >= 3 {
+                return .Some(make_planar_brep_face(fid, "face_$fid", outer, holes, .Some(pl.normal)))
+            }
+            // Fallback to the bilinear corners when no explicit outer trim exists.
+            let (u0, u1) = ns.domain_u()
+            let (v0, v1) = ns.domain_v()
+            let quad: Vec<bc_math.Vec3> = [
+                ns.eval(u0, v0), ns.eval(u1, v0), ns.eval(u1, v1), ns.eval(u0, v1),
+            ]
+            return .Some(make_planar_brep_face(fid, "face_$fid", quad, holes, .Some(pl.normal)))
+        }
+
+        let (u0, u1) = ns.domain_u()
+        let (v0, v1) = ns.domain_v()
+        let um = 0.5 * (u0 + u1)
+        let vm = 0.5 * (v0 + v1)
+        let n_mid = ns.normal(um, vm)
+        let c_mid = ns.eval(um, vm)
+        return .Some(bc_brep.BRepFace {
+            id: fid
+            name: "face_$fid"
+            kind: .Freeform
+            surface: .Nurbs(ns)
+            outer
+            holes
+            normal: n_mid
+            area: 0.0
+            center: c_mid
+            cyl_origin: .None
+            cyl_axis: .None
+            cyl_radius: .None
+        })
+    }
+
+    if ent.etype == 128 {
+        let ns = iges_decode_type128(entities, de_num, scale)?
+        let (u0, u1) = ns.domain_u()
+        let (v0, v1) = ns.domain_v()
+        if nurbs_is_planar(ns, 1.0e-4) is .Some(pl) {
+            let quad: Vec<bc_math.Vec3> = [
+                ns.eval(u0, v0), ns.eval(u1, v0), ns.eval(u1, v1), ns.eval(u0, v1),
+            ]
+            return .Some(make_planar_brep_face(fid, "face_$fid", quad, [], .Some(pl.normal)))
+        }
+        let um = 0.5 * (u0 + u1)
+        let vm = 0.5 * (v0 + v1)
+        let n_mid = ns.normal(um, vm)
+        let c_mid = ns.eval(um, vm)
+        return .Some(bc_brep.BRepFace {
+            id: fid
+            name: "face_$fid"
+            kind: .Freeform
+            surface: .Nurbs(ns)
+            outer: []
+            holes: []
+            normal: n_mid
+            area: 0.0
+            center: c_mid
+            cyl_origin: .None
+            cyl_axis: .None
+            cyl_radius: .None
+        })
+    }
+
+    if ent.etype == 106 {
+        let pts = clean_polygon_loop(iges_sample_curve(entities, de_num, scale, 0).view_of(), 1.0e-6)
+        if pts.len() >= 3 {
+            return .Some(make_planar_brep_face(fid, "face_$fid", pts, [], .None))
+        }
+    }
+
+    .None
+}
+
+/// Imports an IGES 5.3 80-column text file into `bc_brep.Solid` bodies.
+pub fn import_iges(text: str) -> Vec<StepBody> fails { CadIoError } {
+    let spans = split_line_spans(text)
+    if spans.is_empty() {
+        fail cad_err("IGES", "IGES input is empty")
+    }
+
+    let g_raw = std.bytes.Bytes.new()
+    let d_lines: Vec<str> = []
+    let p_by_de: Map<u64, std.bytes.Bytes> = Map.new()
+    let saw_g = false
+    let saw_d = false
+    let saw_t = false
+
+    for i in 0..spans.len() {
+        let (a, b) = spans[i]
+        let line_v: view str = text[a..b]
+        if line_v.len() < 73 {
+            fail cad_err("IGES", "IGES line ${i + 1} is shorter than 73 columns")
+        }
+        let sec = line_v.byte(72)
+        if sec == 'S' || sec == 's' {
+            // Start section text.
+        } else if sec == 'G' || sec == 'g' {
+            saw_g = true
+            let gv: view str = line_v[0..72]
+            g_raw.push_str(gv.to_owned())
+        } else if sec == 'D' || sec == 'd' {
+            saw_d = true
+            d_lines.push(line_v.to_owned())
+        } else if sec == 'P' || sec == 'p' {
+            let de_ptr = iges_parse_de_field(line_v.to_owned(), 65, 72)
+            let pv: view str = line_v[0..64]
+            let p_str = pv.to_owned()
+            let cur_b = p_by_de.get_cloned(de_ptr) ?? std.bytes.Bytes.new()
+            cur_b.push_str(p_str)
+            let _ = p_by_de.insert(de_ptr, move cur_b)
+        } else if sec == 'T' || sec == 't' {
+            saw_t = true
+        } else {
+            fail cad_err("IGES", "Unknown IGES section marker on line ${i + 1}")
+        }
+    }
+
+    if !saw_g || !saw_d || !saw_t {
+        fail cad_err("IGES", "IGES file is missing required G, D, or T section")
+    }
+    if d_lines.len() % 2 != 0 {
+        fail cad_err("IGES", "IGES Directory Entry section has an odd number of lines")
+    }
+
+    // Parse Global section delimiters and units.
+    let g_str = bytes_into_string(move g_raw)
+    let param_delim: u8 = ','
+    let rec_delim: u8 = ';'
+    let g_trim: view str = g_str.trim_view()
+    if g_trim.len() >= 3 && g_trim.byte(0) == '1' && (g_trim.byte(1) == 'H' || g_trim.byte(1) == 'h') {
+        param_delim = g_trim.byte(2)
+    }
+    let g_params = iges_split_params(g_str, param_delim, rec_delim)
+    if g_params.len() >= 2 && !g_params[1].is_empty() {
+        rec_delim = g_params[1].byte(0)
+    }
+    let unit_flag: u64 = if g_params.len() >= 14 { iges_parse_u64(g_params[13]) } else { 2 }
+    let scale = iges_unit_scale(unit_flag)
+
+    // Assemble entity table from paired DE lines and P data.
+    let entities: Map<u64, IgesEntity> = Map.new()
+    let order: Vec<u64> = []
+    let di: u64 = 0
+    while di + 1 < d_lines.len() {
+        let d1 = d_lines[di]
+        let d2 = d_lines[di + 1]
+        let de_num = di + 1
+        let etype = iges_parse_de_field(d1, 0, 8)
+        let xform_de = iges_parse_de_field(d1, 48, 56)
+        let form = iges_parse_de_field(d2, 32, 40)
+        let lbl_v: view str = d2[56..64]
+        let label = lbl_v.trim_view().to_owned()
+        let p_str = match p_by_de.get_cloned(de_num) {
+            .Some(pb) => bytes_into_string(move pb)
+            .None => ""
+        }
+        let params = iges_split_params(p_str, param_delim, rec_delim)
+        let ent = IgesEntity { de_num, etype, form, xform_de, label, params }
+        let _ = entities.insert(de_num, move ent)
+        order.push(de_num)
+        di += 2
+    }
+
+    let bodies: Vec<StepBody> = []
+    let consumed_des: Set<u64> = Set.new()
+
+    // First pass: Type 408 (Singular Subfigure Instance) referencing Type 308 (Subfigure Definition).
+    for i in 0..order.len() {
+        let de = order[i]
+        let .Some(ent) = entities.get_view(de) else { continue }
+        if ent.etype == 408 && ent.params.len() >= 2 {
+            let def_de = iges_parse_u64(ent.params[1])
+            let .Some(def) = entities.get_view(def_de) else { continue }
+            if def.etype != 308 || def.params.len() < 4 { continue }
+            let _ = consumed_des.insert(def_de)
+            let bname = if !def.params[2].is_empty() { def.params[2].clone() } else { "iges_body_${bodies.len()}" }
+            let n_sub = iges_parse_u64(def.params[3])
+            let tx = if ent.params.len() >= 3 { iges_parse_f64(ent.params[2]) * scale } else { 0.0 }
+            let ty = if ent.params.len() >= 4 { iges_parse_f64(ent.params[3]) * scale } else { 0.0 }
+            let tz = if ent.params.len() >= 5 { iges_parse_f64(ent.params[4]) * scale } else { 0.0 }
+            let sc = if ent.params.len() >= 6 {
+                let s = iges_parse_f64(ent.params[5])
+                if s > 1.0e-9 { s } else { 1.0 }
+            } else {
+                1.0
+            }
+
+            let faces: Vec<bc_brep.BRepFace> = []
+            let fid: u32 = 0
+            for k in 0..n_sub {
+                if 4 + k >= def.params.len() { break }
+                let child_de = iges_parse_u64(def.params[4 + k])
+                let _ = consumed_des.insert(child_de)
+                if entities.get_view(child_de) is .Some(child_ent) {
+                    if child_ent.etype == 144 && child_ent.params.len() >= 2 {
+                        let _ = consumed_des.insert(iges_parse_u64(child_ent.params[1]))
+                    }
+                }
+                if iges_reconstruct_face(entities, child_de, fid, scale) is .Some(f) {
+                    faces.push(move f)
+                    fid += 1
+                }
+            }
+            if !faces.is_empty() {
+                let solid = build_imported_solid(bname, move faces, false)
+                let mat = iges_get_xform(entities, ent.xform_de, scale)
+                    .mul(bc_math.Mat4.translation(bc_math.Vec3.new(tx, ty, tz)))
+                    .mul(bc_math.Mat4.scale(bc_math.Vec3.new(sc, sc, sc)))
+                if !mat.approx_eq(bc_math.Mat4.identity(), 1.0e-12) {
+                    solid = solid.transform(mat)
+                }
+                bodies.push(StepBody { name: bname, solid, color: .None })
+            }
+        }
+    }
+
+    // Second pass: Type 186 (Manifold Solid B-Rep Object) referencing Type 514 Shell -> 510 Faces.
+    for i in 0..order.len() {
+        let de = order[i]
+        let .Some(ent) = entities.get_view(de) else { continue }
+        if ent.etype == 186 && ent.params.len() >= 2 {
+            let sh_de = iges_parse_u64(ent.params[1])
+            let .Some(sh) = entities.get_view(sh_de) else { continue }
+            if sh.etype != 514 || sh.params.len() < 2 { continue }
+            let n_faces = iges_parse_u64(sh.params[1])
+            let faces: Vec<bc_brep.BRepFace> = []
+            let fid: u32 = 0
+            for k in 0..n_faces {
+                if 2 + k * 2 >= sh.params.len() { break }
+                let f_de = iges_parse_u64(sh.params[2 + k * 2])
+                let .Some(fent) = entities.get_view(f_de) else { continue }
+                if fent.etype == 510 && fent.params.len() >= 2 {
+                    let s_de = iges_parse_u64(fent.params[1])
+                    let _ = consumed_des.insert(s_de)
+                    if iges_reconstruct_face(entities, s_de, fid, scale) is .Some(f) {
+                        faces.push(move f)
+                        fid += 1
+                    }
+                }
+            }
+            if !faces.is_empty() {
+                let bname = if !ent.label.is_empty() { ent.label.clone() } else { "iges_msbo_${bodies.len()}" }
+                let solid = build_imported_solid(bname, move faces, false)
+                bodies.push(StepBody { name: bname, solid, color: .None })
+            }
+        }
+    }
+
+    // Third pass: standalone Type 144 trimmed surfaces, Type 128 surfaces, and Type 106 polygons.
+    let loose_faces: Vec<bc_brep.BRepFace> = []
+    let loose_fid: u32 = 0
+    for i in 0..order.len() {
+        let de = order[i]
+        if consumed_des.contains(de) { continue }
+        let .Some(ent) = entities.get_view(de) else { continue }
+        if ent.etype == 144 {
+            let _ = consumed_des.insert(de)
+            if ent.params.len() >= 2 {
+                let _ = consumed_des.insert(iges_parse_u64(ent.params[1]))
+            }
+            if iges_reconstruct_face(entities, de, loose_fid, scale) is .Some(f) {
+                loose_faces.push(move f)
+                loose_fid += 1
+            }
+        }
+    }
+    for i in 0..order.len() {
+        let de = order[i]
+        if consumed_des.contains(de) { continue }
+        let .Some(ent) = entities.get_view(de) else { continue }
+        if ent.etype == 128 || ent.etype == 106 {
+            let _ = consumed_des.insert(de)
+            if iges_reconstruct_face(entities, de, loose_fid, scale) is .Some(f) {
+                loose_faces.push(move f)
+                loose_fid += 1
+            }
+        }
+    }
+
+    if !loose_faces.is_empty() {
+        let bname = "iges_body_${bodies.len()}"
+        let solid = build_imported_solid(bname, move loose_faces, false)
+        bodies.push(StepBody { name: bname, solid, color: .None })
+    }
+
+    if bodies.is_empty() {
+        fail cad_err("IGES", "No supported solid or surface entities found in IGES file")
+    }
+    bodies
+}

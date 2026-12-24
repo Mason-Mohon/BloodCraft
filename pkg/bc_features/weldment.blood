@@ -1,0 +1,231 @@
+namespace bc_features
+
+/// Start and end are centreline stations, unchanged by mitering. Roll is
+/// right-handed around start to end. Zero roll keeps section Y upright.
+pub struct FrameMember {
+    pub id: u32
+    pub profile_id: str
+    pub start: bc_math.Vec3
+    pub end: bc_math.Vec3
+    pub roll_rad: f64
+    pub miter_start_deg: f64
+    pub miter_end_deg: f64
+    pub solid: bc_brep.Solid
+}
+
+/// One saw setting and nominal length. Mass is the total for all pieces.
+pub struct CutListRow {
+    pub profile_id: str
+    pub length_mm: f64
+    pub miter_start_deg: f64
+    pub miter_end_deg: f64
+    pub quantity: u64
+    pub mass_kg: f64
+}
+
+priv fn section_plane(start: bc_math.Vec3, end: bc_math.Vec3, roll: f64) -> bc_math.Plane fails { FeatureError } {
+    point(start)?
+    point(end)?
+    if !std.f64.is_finite(roll) { fail FeatureError { message: "Invalid section roll" } }
+    let z = direction(end.sub(start))?
+    let up = if std.f64.abs(z.z) > 0.999999 { bc_math.Vec3.unit_y() } else { bc_math.Vec3.unit_z() }
+    let x = bc_math.Quat.from_axis_angle(z, roll).rotate_vec3(up.cross(z).normalize())
+    bc_math.Plane { origin: start, normal: z, x_axis: x, y_axis: z.cross(x) }
+}
+
+priv fn section(profile_id: str) -> bc_standards.StructuralProfile fails { FeatureError } {
+    let .Some(p) = bc_standards.lookup_profile(profile_id) else {
+        fail FeatureError { message: "Unknown structural section $profile_id" }
+    }
+    p
+}
+
+priv fn stock(name: str, profile: bc_standards.StructuralProfile, pl: bc_math.Plane, length: f64) -> bc_brep.Solid fails { FeatureError } {
+    let shape = bc_brep.Profile2D { outer: contour(profile.outer_loop.view_of()), holes: [] }
+    if !profile.inner_loop.is_empty() { shape.holes.push(contour(profile.inner_loop.view_of())) }
+    extrude(name, pl, shape, length)?
+}
+
+/// Extrude the catalog contour, including fillets and any inner void.
+pub fn build_frame_member(id: u32, profile_id: str, start: bc_math.Vec3, end: bc_math.Vec3,
+    roll_rad: f64) -> FrameMember fails { FeatureError } {
+    let pl = section_plane(start, end, roll_rad)?
+    let p = section(profile_id)?
+    let solid = stock("${p.id}_$id", p, pl, start.dist(end))?
+    FrameMember { id, profile_id: p.id, start, end, roll_rad, miter_start_deg: 0.0, miter_end_deg: 0.0, solid }
+}
+
+priv fn end_plane(m: FrameMember, at_end: bool) -> bc_math.Plane fails { FeatureError } {
+    let pl = section_plane(m.start, m.end, m.roll_rad)?
+    let origin = if at_end { m.end } else { m.start }
+    let outward = if at_end { pl.normal } else { pl.normal.neg() }
+    let angle = if at_end { m.miter_end_deg } else { m.miter_start_deg }
+    if angle == 0.0 { return bc_math.Plane.from_origin_normal(origin, outward) }
+    for f in m.solid.faces {
+        if f.name == "split_cap" && f.normal.dot(outward) > 0.0 {
+            return bc_math.Plane.from_origin_normal(origin, f.normal)
+        }
+    }
+    fail FeatureError { message: "Missing miter plane" }
+}
+
+priv fn trim(s: bc_brep.Solid, pl: bc_math.Plane) -> bc_brep.Solid fails { FeatureError } {
+    let pieces = try bc_brep.split_body(s, pl)
+    let .Ok((_, .Some(body))) = pieces else { fail FeatureError { message: "Miter misses member" } }
+    checked(move body)?
+}
+
+// Extend stock past the joint to include the long point. A second miter
+// must retain the first cut's orientation, which its unsigned angle loses.
+priv fn saw(m: FrameMember, at_end: bool, cut: bc_math.Plane) -> bc_brep.Solid fails { FeatureError } {
+    let profile = section(m.profile_id)?
+    let pl = section_plane(m.start, m.end, m.roll_rad)?
+    let start = if at_end { end_plane(m, false)? } else { cut }
+    let end = if at_end { cut } else { end_plane(m, true)? }
+    let length = m.start.dist(m.end)
+    let before = 0.0
+    let after = 0.0
+    for (x, y) in profile.outer_loop {
+        let v = pl.x_axis.scale(x).add(pl.y_axis.scale(y))
+        let a = v.dot(start.normal) / pl.normal.dot(start.normal)
+        let b = -v.dot(end.normal) / pl.normal.dot(end.normal)
+        if !(length + a + b > bc_math.DIST_TOL) {
+            fail FeatureError { message: "Miter cuts cross within section" }
+        }
+        before = std.f64.max(before, a)
+        after = std.f64.max(after, b)
+    }
+    let trim_start = !at_end || m.miter_start_deg != 0.0
+    let trim_end = at_end || m.miter_end_deg != 0.0
+    if trim_start { before += 1.0 }
+    if trim_end { after += 1.0 }
+    let result = stock(m.solid.name, profile, pl.offset(-before), length + before + after)?
+    if trim_start { result = trim(result, start)? }
+    if trim_end { result = trim(result, end)? }
+    result.name = m.solid.name.clone()
+    result
+}
+
+/// Trim either pair of coincident endpoints to their common bisector. Neither
+/// member changes unless both cuts succeed. Angles are measured from square.
+pub fn miter_members(mut a: FrameMember, mut b: FrameMember) fails { FeatureError } {
+    for ae in [false, true] {
+        let joint = if ae { a.end } else { a.start }
+        for be in [false, true] {
+            let other = if be { b.end } else { b.start }
+            if joint.dist(other) > bc_math.DIST_TOL { continue }
+            let u = direction(if ae { a.start.sub(a.end) } else { a.end.sub(a.start) })?
+            let v = direction(if be { b.start.sub(b.end) } else { b.end.sub(b.start) })?
+            if u.cross(v).len() < 1.0e-7 { fail FeatureError { message: "Collinear members" } }
+            let cut = bc_math.Plane.from_origin_normal(joint, v.sub(u))
+            let angle = std.f64.acos(std.f64.clamp(-u.dot(cut.normal), 0.0, 1.0)) * 180.0 / std.f64.PI
+            let left = saw(a, ae, cut)?
+            let right = saw(b, be, cut.flip())?
+            a.solid = left
+            b.solid = right
+            if ae { a.miter_end_deg = angle } else { a.miter_start_deg = angle }
+            if be { b.miter_end_deg = angle } else { b.miter_start_deg = angle }
+            return
+        }
+    }
+    fail FeatureError { message: "Members must share an endpoint" }
+}
+
+/// Remove the mating body from the current member, retaining prior miters.
+pub fn cope_member(member: FrameMember, against: bc_brep.Solid) -> bc_brep.Solid fails { FeatureError } {
+    combine(member.solid.name, member.solid, against, .Subtract)?
+}
+
+/// Triangular plate on the positive side of dir_a cross dir_b.
+pub fn build_gusset(name: str, corner: bc_math.Vec3, dir_a: bc_math.Vec3, dir_b: bc_math.Vec3,
+    leg_a: f64, leg_b: f64, thickness: f64) -> bc_brep.Solid fails { FeatureError } {
+    dimensions([leg_a, leg_b, thickness])?
+    let x = direction(dir_a)?
+    let b = direction(dir_b)?
+    let z = direction(x.cross(b))?
+    let pl = bc_math.Plane { origin: corner, normal: z, x_axis: x, y_axis: z.cross(x) }
+    let tip = bc_math.Vec2.new(x.dot(b), pl.y_axis.dot(b)).scale(leg_b)
+    extrude(name, pl, bc_brep.Profile2D.new([bc_math.Vec2.zero(), bc_math.Vec2.new(leg_a, 0.0), tip], []), thickness)?
+}
+
+/// Cover the entire section, including its bore, normal to the actual end face.
+pub fn build_end_cap(member: FrameMember, thickness: f64, at_end: bool) -> bc_brep.Solid fails { FeatureError } {
+    let cap = end_plane(member, at_end)?
+    let pl = section_plane(member.start, member.end, member.roll_rad)?
+    let p = section(member.profile_id)?
+    let outline = contour(p.outer_loop.view_of())
+    for q in mut outline {
+        let v = pl.x_axis.scale(q.x).add(pl.y_axis.scale(q.y))
+        let shift = v.dot(cap.normal) / pl.normal.dot(cap.normal)
+        q = cap.project_to_2d(cap.origin.add(v).sub(pl.normal.scale(shift)))
+    }
+    extrude("${member.solid.name}_cap", cap, bc_brep.Profile2D { outer: outline, holes: [] }, thickness)?
+}
+
+// For inclined plates the toe on each face lies along the projection of
+// the other face's normal, perpendicular to the seam.
+priv fn fillet_section(pl: bc_math.Plane, a: bc_math.Vec3, b: bc_math.Vec3, leg: f64) -> bc_brep.Profile2D fails { FeatureError } {
+    dimensions([leg])?
+    let u = direction(a.reject_from(pl.normal))?
+    let v = direction(b.reject_from(pl.normal))?
+    let x = direction(u.reject_from(v))?.scale(leg)
+    let y = direction(v.reject_from(u))?.scale(leg)
+    bc_brep.Profile2D.new([bc_math.Vec2.zero(), bc_math.Vec2.new(x.dot(pl.x_axis), x.dot(pl.y_axis)),
+        bc_math.Vec2.new(y.dot(pl.x_axis), y.dot(pl.y_axis))], [])
+}
+
+/// Straight equal-leg fillet between two face normals.
+pub fn build_weld_bead(name: str, start: bc_math.Vec3, end: bc_math.Vec3, normal_a: bc_math.Vec3,
+    normal_b: bc_math.Vec3, leg_mm: f64) -> bc_brep.Solid fails { FeatureError } {
+    let pl = bc_math.Plane.from_origin_normal(start, direction(end.sub(start))?)
+    extrude(name, pl, fillet_section(pl, normal_a, normal_b, leg_mm)?, start.dist(end))?
+}
+
+/// Revolve the fillet on arcs and closed circles. Other open seams transport
+/// the initial fillet along the curve using rotation-minimizing frames.
+pub fn build_curved_weld_bead(name: str, seam: bc_geom.Curve3D, normal_a: bc_math.Vec3,
+    normal_b: bc_math.Vec3, leg_mm: f64) -> bc_brep.Solid fails { FeatureError } {
+    let (a, b) = seam.domain()
+    dimensions([seam.length()])?
+    point(seam.eval(a))?
+    let pl = bc_math.Plane.from_origin_normal(seam.eval(a), direction(seam.tangent(a))?)
+    let profile = fillet_section(pl, normal_a, normal_b, leg_mm)?
+    let (base, angle) = match seam {
+        .Circle(c) => (c.plane, std.f64.TAU)
+        .Arc(arc) => (arc.plane, arc.sweep_angle)
+        _ => {
+            dimensions([seam.eval(a).dist(seam.eval(b))])?
+            return kernel(try bc_brep.sweep_profile(name, profile, seam, 0.0, 1.0, 65))?
+        }
+    }
+    let radial_dir = direction(pl.origin.sub(base.origin))?
+    for q in profile.outer {
+        if pl.unproject_2d(q).sub(base.origin).dot(radial_dir) <= bc_math.DIST_TOL {
+            fail FeatureError { message: "Weld section crosses the seam axis" }
+        }
+    }
+    kernel(try bc_brep.revolve_profile(name, pl, profile, base.origin, base.normal, angle, 128))?
+}
+
+/// Group matching cuts in first-use order. The stock catalog supplies linear density.
+pub fn generate_cut_list(members: [FrameMember]) -> Vec<CutListRow> {
+    let rows: Vec<CutListRow> = []
+    for m in members {
+        let length = m.start.dist(m.end)
+        let found = for i in 0..rows.len() {
+            if rows[i].profile_id == m.profile_id && std.f64.abs(rows[i].length_mm - length) < 1.0e-6
+                && std.f64.abs(rows[i].miter_start_deg - m.miter_start_deg) < 1.0e-6
+                && std.f64.abs(rows[i].miter_end_deg - m.miter_end_deg) < 1.0e-6 {
+                rows[i].quantity += 1
+                break true
+            }
+        } else { false }
+        if !found {
+            let mass = if bc_standards.lookup_profile(m.profile_id) is .Some(p) { p.mass_kg_per_m * length * 0.001 } else { std.f64.NAN }
+            rows.push(CutListRow { profile_id: m.profile_id.clone(), length_mm: length, miter_start_deg: m.miter_start_deg,
+                miter_end_deg: m.miter_end_deg, quantity: 1, mass_kg: mass })
+        }
+    }
+    for row in mut rows { row.mass_kg *= row.quantity.to_f64() }
+    rows
+}

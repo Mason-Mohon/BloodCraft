@@ -1,0 +1,133 @@
+namespace bc_features
+
+// Place one ring per incident strut on a common sphere around each node.
+// Their convex hull, minus the ring caps, joins all struts without internal
+// faces or a sequence of increasingly expensive pairwise CSG operations.
+@derive(Copy, Eq, Hash)
+priv struct NodeKey {
+    priv x: i64
+    priv y: i64
+    priv z: i64
+}
+
+priv struct Joint {
+    priv center: bc_math.Vec3
+    priv directions: Vec<bc_math.Vec3>
+    priv rings: Vec<bc_math.Vec3>
+    priv setback: f64
+}
+
+priv const STRUT_SIDES: u64 = 16
+
+priv fn joint_index(mut index: Map<NodeKey, u64>, mut joints: Vec<Joint>, p: bc_math.Vec3, axis: bc_math.Vec3) -> u64 {
+    let key = NodeKey { x: std.f64.round(p.x * 1.0e6).to_i64(), y: std.f64.round(p.y * 1.0e6).to_i64(),
+        z: std.f64.round(p.z * 1.0e6).to_i64() }
+    if index.get_cloned(key) is .Some(i) {
+        joints[i].directions.push(axis)
+        return i
+    }
+    let i = joints.len()
+    let _ = index.insert(key, i)
+    joints.push(Joint { center: p, directions: [axis], rings: [], setback: 0.0 })
+    i
+}
+
+priv fn lattice(name: str, segments: [(f64, f64, f64, f64, f64, f64)], radius: f64) -> bc_brep.Solid fails { FeatureError } {
+    let index: Map<NodeKey, u64> = Map.new()
+    let joints: Vec<Joint> = []
+    let links: Vec<(u64, u64)> = []
+    for (x, y, z, u, v, w) in segments {
+        let a = bc_math.Vec3.new(x, y, z)
+        let b = bc_math.Vec3.new(u, v, w)
+        point(a)?
+        point(b)?
+        let axis = direction(b.sub(a))?
+        let i = joint_index(mut index, mut joints, a, axis)
+        let j = joint_index(mut index, mut joints, b, axis.neg())
+        links.push((i, j))
+    }
+    for node in mut joints {
+        for i in 0..node.directions.len() {
+            for j in 0..i {
+                let cosine = node.directions[i].dot(node.directions[j])
+                if cosine >= 1.0 { fail FeatureError { message: "Coincident struts" } }
+                let d = std.f64.sqrt(std.f64.max(0.0, 1.0 + cosine) / (1.0 - cosine))
+                node.setback = std.f64.max(node.setback, 1.01 * radius * std.f64.max(d, 1.0))
+            }
+        }
+    }
+    let s = shell()
+    for (i, j) in links {
+        let delta = joints[j].center.sub(joints[i].center)
+        let height = delta.len() - joints[i].setback - joints[j].setback
+        dimensions([height])?
+        let pl = bc_math.Plane.from_origin_normal(joints[i].center, delta).offset(joints[i].setback)
+        let end = pl.offset(height)
+        let id = face(mut s, .Cylindrical, .Cylinder(bc_geom.CylinderSurf.new(pl, radius, height)), pl.x_axis, [])
+        for k in 0..STRUT_SIDES {
+            let a = radial(pl, radius, k * (SIDES / STRUT_SIDES))
+            let b = radial(pl, radius, (k + 1) * (SIDES / STRUT_SIDES))
+            let c = radial(end, radius, (k + 1) * (SIDES / STRUT_SIDES))
+            let d = radial(end, radius, k * (SIDES / STRUT_SIDES))
+            s.mesh.push_quad(a, b, c, d, id)
+            joints[i].rings.push(a)
+            joints[j].rings.push(d)
+        }
+    }
+    for node in joints { hub(mut s, node, radius) }
+    close_shell(name, move s)?
+}
+
+priv fn hub(mut s: Shell, node: Joint, r: f64) {
+    if node.directions.len() == 1 {
+        for i in 0..STRUT_SIDES {
+            let a = node.rings[i]
+            let b = node.rings[(i + 1) % STRUT_SIDES]
+            let n = a.sub(node.center).cross(b.sub(node.center))
+            if n.dot(node.directions[0]) > 0.0 { triangle(mut s, node.center, b, a) }
+            else { triangle(mut s, node.center, a, b) }
+        }
+        return
+    }
+    // Work in local units for the visibility predicate. The seed tetrahedron
+    // spans two rings, so its centroid stays strictly inside every later hull.
+    let pts: Vec<bc_math.Vec3> = []
+    for p in node.rings { pts.push(p.sub(node.center).scale(1.0 / r)) }
+    for axis in [bc_math.Vec3.unit_x(), bc_math.Vec3.unit_y(), bc_math.Vec3.unit_z()] {
+        pts.push(axis)
+        pts.push(axis.neg())
+    }
+    let n = STRUT_SIDES
+    let inside = pts[0].add(pts[1]).add(pts[2]).add(pts[n]).scale(0.25)
+    let hull: Vec<(u64, u64, u64)> = []
+    for (a, b, c) in [(0u64, 1u64, 2u64), (0u64, 1u64, n), (1u64, 2u64, n), (2u64, 0u64, n)] {
+        if pts[b].sub(pts[a]).cross(pts[c].sub(pts[a])).dot(inside.sub(pts[a])) < 0.0 {
+            hull.push((a, b, c))
+        } else { hull.push((b, a, c)) }
+    }
+    for k in 3..pts.len() {
+        if k == n { continue }
+        let next: Vec<(u64, u64, u64)> = []
+        let edges: Vec<(u64, u64)> = []
+        let seen: Set<u64> = Set.new()
+        for (a, b, c) in hull {
+            let normal = pts[b].sub(pts[a]).cross(pts[c].sub(pts[a]))
+            if normal.dot(pts[k].sub(pts[a])) <= 1.0e-10 {
+                next.push((a, b, c))
+                continue
+            }
+            for (u, v) in [(a, b), (b, c), (c, a)] {
+                let _ = seen.insert(u * pts.len() + v)
+                edges.push((u, v))
+            }
+        }
+        for (u, v) in edges {
+            if !seen.contains(v * pts.len() + u) { next.push((u, v, k)) }
+        }
+        hull = next
+    }
+    for (a, b, c) in hull {
+        if a < node.rings.len() && a / n == b / n && a / n == c / n { continue }
+        triangle(mut s, node.center.add(pts[a].scale(r)), node.center.add(pts[b].scale(r)), node.center.add(pts[c].scale(r)))
+    }
+}

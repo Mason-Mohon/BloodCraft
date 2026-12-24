@@ -1,0 +1,1913 @@
+/// Native BloodCraft JSON design serialization/deserialization and deterministic
+/// Git `textconv` formatting.
+namespace bc_doc
+
+// ---------------------------------------------------------------------------
+// Low-Level JSON Writer Helpers
+// ---------------------------------------------------------------------------
+
+priv fn push_key(mut out: std.bytes.Bytes, key: str) {
+    std.json.push_str(mut out, key)
+    out.push_byte(':')
+}
+
+priv fn push_f64(mut out: std.bytes.Bytes, v: f64) {
+    if !std.f64.is_finite(v) {
+        out.push_str("0")
+    } else if v == 0.0 {
+        out.push_byte('0')
+    } else {
+        let s: str = ""
+        std.text.push_f64_shortest_compact(mut s, v)
+        out.push_str(s)
+    }
+}
+
+priv fn push_u64(mut out: std.bytes.Bytes, v: u64) {
+    out.push_str("$v")
+}
+
+priv fn push_u32(mut out: std.bytes.Bytes, v: u32) {
+    out.push_str("$v")
+}
+
+priv fn push_bool(mut out: std.bytes.Bytes, b: bool) {
+    out.push_str(if b { "true" } else { "false" })
+}
+
+priv fn push_opt_str(mut out: std.bytes.Bytes, o: Option<str>) {
+    match o {
+        .Some(s) => std.json.push_str(mut out, s)
+        .None => out.push_str("null")
+    }
+}
+
+priv fn push_opt_u64(mut out: std.bytes.Bytes, o: Option<u64>) {
+    match o {
+        .Some(v) => push_u64(mut out, v)
+        .None => out.push_str("null")
+    }
+}
+
+priv fn push_opt_u32(mut out: std.bytes.Bytes, o: Option<u32>) {
+    match o {
+        .Some(v) => push_u32(mut out, v)
+        .None => out.push_str("null")
+    }
+}
+
+priv fn push_vec3(mut out: std.bytes.Bytes, v: bc_math.Vec3) {
+    out.push_byte('[')
+    push_f64(mut out, v.x)
+    out.push_byte(',')
+    push_f64(mut out, v.y)
+    out.push_byte(',')
+    push_f64(mut out, v.z)
+    out.push_byte(']')
+}
+
+priv fn push_vec3_list(mut out: std.bytes.Bytes, xs: [bc_math.Vec3]) {
+    out.push_byte('[')
+    for i in 0..xs.len() {
+        if i > 0 { out.push_byte(',') }
+        push_vec3(mut out, xs[i])
+    }
+    out.push_byte(']')
+}
+
+priv fn push_u64_list(mut out: std.bytes.Bytes, xs: [u64]) {
+    out.push_byte('[')
+    for i in 0..xs.len() {
+        if i > 0 { out.push_byte(',') }
+        push_u64(mut out, xs[i])
+    }
+    out.push_byte(']')
+}
+
+priv fn push_u32_list(mut out: std.bytes.Bytes, xs: [u32]) {
+    out.push_byte('[')
+    for i in 0..xs.len() {
+        if i > 0 { out.push_byte(',') }
+        push_u32(mut out, xs[i])
+    }
+    out.push_byte(']')
+}
+
+priv fn push_str_list(mut out: std.bytes.Bytes, xs: [str]) {
+    out.push_byte('[')
+    for i in 0..xs.len() {
+        if i > 0 { out.push_byte(',') }
+        std.json.push_str(mut out, xs[i])
+    }
+    out.push_byte(']')
+}
+
+priv fn push_plane(mut out: std.bytes.Bytes, pl: bc_math.Plane) {
+    out.push_byte('{')
+    push_key(mut out, "origin")
+    push_vec3(mut out, pl.origin)
+    out.push_byte(',')
+    push_key(mut out, "normal")
+    push_vec3(mut out, pl.normal)
+    out.push_byte(',')
+    push_key(mut out, "x_axis")
+    push_vec3(mut out, pl.x_axis)
+    out.push_byte(',')
+    push_key(mut out, "y_axis")
+    push_vec3(mut out, pl.y_axis)
+    out.push_byte('}')
+}
+
+priv fn display_length_str(u: bc_color.DisplayLength) -> str {
+    match u {
+        .Mm => "mm"
+        .Cm => "cm"
+        .M => "m"
+        .In => "in"
+        .Ft => "ft"
+    }
+}
+
+priv fn display_angle_str(u: bc_color.DisplayAngle) -> str {
+    match u {
+        .Deg => "deg"
+        .Rad => "rad"
+    }
+}
+
+priv fn display_mass_str(u: bc_color.DisplayMass) -> str {
+    match u {
+        .G => "g"
+        .Kg => "kg"
+        .Lb => "lb"
+        .Oz => "oz"
+    }
+}
+
+priv fn unit_dim_str(d: bc_expr.UnitDim) -> str {
+    match d {
+        .Scalar => "scalar"
+        .Length => "length"
+        .Angle => "angle"
+        .Area => "area"
+        .Volume => "volume"
+        .Mass => "mass"
+        .Time => "time"
+        .Force => "force"
+        .Pressure => "pressure"
+    }
+}
+
+priv fn parse_unit_dim_str(s: str) -> bc_expr.UnitDim fails { DocError } {
+    match std.text.ascii_lower_str(s.trim_view().to_owned()) {
+        "scalar" => .Scalar
+        "length" => .Length
+        "angle" => .Angle
+        "area" => .Area
+        "volume" => .Volume
+        "mass" => .Mass
+        "time" => .Time
+        "force" => .Force
+        "pressure" => .Pressure
+        _ => fail DocError { code: "invalid_json", message: "unknown unit dimension `$s`" }
+    }
+}
+
+priv fn curve_kind_str(k: bc_sketch.CurveKind) -> str {
+    match k {
+        .Line => "line"
+        .Circle => "circle"
+        .Arc => "arc"
+        .Ellipse => "ellipse"
+        .Spline => "spline"
+        .Centerline => "centerline"
+    }
+}
+
+priv fn parse_curve_kind_str(s: str) -> bc_sketch.CurveKind fails { DocError } {
+    match std.text.ascii_lower_str(s.trim_view().to_owned()) {
+        "line" => .Line
+        "circle" => .Circle
+        "arc" => .Arc
+        "ellipse" => .Ellipse
+        "spline" => .Spline
+        "centerline" => .Centerline
+        _ => fail DocError { code: "invalid_json", message: "unknown sketch curve kind `$s`" }
+    }
+}
+
+priv fn write_appearance(mut out: std.bytes.Bytes, app: bc_color.Appearance) {
+    out.push_byte('{')
+    push_key(mut out, "name")
+    std.json.push_str(mut out, app.name)
+    out.push_str(",\"color\":[")
+    push_f64(mut out, app.color.r.to_f64())
+    out.push_byte(',')
+    push_f64(mut out, app.color.g.to_f64())
+    out.push_byte(',')
+    push_f64(mut out, app.color.b.to_f64())
+    out.push_byte(',')
+    push_f64(mut out, app.color.a.to_f64())
+    out.push_str("],")
+    push_key(mut out, "opacity")
+    push_f64(mut out, app.opacity)
+    out.push_str(",\"pbr\":{")
+    push_key(mut out, "metallic")
+    push_f64(mut out, app.pbr.metallic)
+    out.push_byte(',')
+    push_key(mut out, "roughness")
+    push_f64(mut out, app.pbr.roughness)
+    out.push_byte(',')
+    push_key(mut out, "dielectric_ior")
+    push_f64(mut out, app.pbr.dielectric_ior)
+    out.push_byte(',')
+    push_key(mut out, "clearcoat")
+    push_f64(mut out, app.pbr.clearcoat)
+    out.push_byte(',')
+    push_key(mut out, "clearcoat_roughness")
+    push_f64(mut out, app.pbr.clearcoat_roughness)
+    out.push_byte(',')
+    push_key(mut out, "emission_strength")
+    push_f64(mut out, app.pbr.emission_strength)
+    out.push_byte(',')
+    push_key(mut out, "subsurface")
+    push_f64(mut out, app.pbr.subsurface)
+    out.push_byte(',')
+    push_key(mut out, "anisotropy")
+    push_f64(mut out, app.pbr.anisotropy)
+    out.push_str("}}")
+}
+
+priv fn write_sketch_constraint_kind(mut out: std.bytes.Bytes, kind: bc_sketch.ConstraintKind) {
+    out.push_byte('{')
+    match kind {
+        .Coincident { p1, p2 } => {
+            push_key(mut out, "type"); std.json.push_str(mut out, "coincident")
+            out.push_byte(','); push_key(mut out, "p1"); push_u32(mut out, p1)
+            out.push_byte(','); push_key(mut out, "p2"); push_u32(mut out, p2)
+        }
+        .Horizontal { line } => {
+            push_key(mut out, "type"); std.json.push_str(mut out, "horizontal")
+            out.push_byte(','); push_key(mut out, "line"); push_u32(mut out, line)
+        }
+        .Vertical { line } => {
+            push_key(mut out, "type"); std.json.push_str(mut out, "vertical")
+            out.push_byte(','); push_key(mut out, "line"); push_u32(mut out, line)
+        }
+        .Fix { point, x, y } => {
+            push_key(mut out, "type"); std.json.push_str(mut out, "fix")
+            out.push_byte(','); push_key(mut out, "point"); push_u32(mut out, point)
+            out.push_byte(','); push_key(mut out, "x"); push_f64(mut out, x)
+            out.push_byte(','); push_key(mut out, "y"); push_f64(mut out, y)
+        }
+        .Parallel { l1, l2 } => {
+            push_key(mut out, "type"); std.json.push_str(mut out, "parallel")
+            out.push_byte(','); push_key(mut out, "l1"); push_u32(mut out, l1)
+            out.push_byte(','); push_key(mut out, "l2"); push_u32(mut out, l2)
+        }
+        .Perpendicular { l1, l2 } => {
+            push_key(mut out, "type"); std.json.push_str(mut out, "perpendicular")
+            out.push_byte(','); push_key(mut out, "l1"); push_u32(mut out, l1)
+            out.push_byte(','); push_key(mut out, "l2"); push_u32(mut out, l2)
+        }
+        .Collinear { l1, l2 } => {
+            push_key(mut out, "type"); std.json.push_str(mut out, "collinear")
+            out.push_byte(','); push_key(mut out, "l1"); push_u32(mut out, l1)
+            out.push_byte(','); push_key(mut out, "l2"); push_u32(mut out, l2)
+        }
+        .Equal { c1, c2 } => {
+            push_key(mut out, "type"); std.json.push_str(mut out, "equal")
+            out.push_byte(','); push_key(mut out, "c1"); push_u32(mut out, c1)
+            out.push_byte(','); push_key(mut out, "c2"); push_u32(mut out, c2)
+        }
+        .Concentric { c1, c2 } => {
+            push_key(mut out, "type"); std.json.push_str(mut out, "concentric")
+            out.push_byte(','); push_key(mut out, "c1"); push_u32(mut out, c1)
+            out.push_byte(','); push_key(mut out, "c2"); push_u32(mut out, c2)
+        }
+        .Midpoint { point, line } => {
+            push_key(mut out, "type"); std.json.push_str(mut out, "midpoint")
+            out.push_byte(','); push_key(mut out, "point"); push_u32(mut out, point)
+            out.push_byte(','); push_key(mut out, "line"); push_u32(mut out, line)
+        }
+        .Symmetry { p1, p2, axis_line } => {
+            push_key(mut out, "type"); std.json.push_str(mut out, "symmetry")
+            out.push_byte(','); push_key(mut out, "p1"); push_u32(mut out, p1)
+            out.push_byte(','); push_key(mut out, "p2"); push_u32(mut out, p2)
+            out.push_byte(','); push_key(mut out, "axis_line"); push_u32(mut out, axis_line)
+        }
+        .Tangent { c1, c2 } => {
+            push_key(mut out, "type"); std.json.push_str(mut out, "tangent")
+            out.push_byte(','); push_key(mut out, "c1"); push_u32(mut out, c1)
+            out.push_byte(','); push_key(mut out, "c2"); push_u32(mut out, c2)
+        }
+        .PointOnCurve { point, curve } => {
+            push_key(mut out, "type"); std.json.push_str(mut out, "point_on_curve")
+            out.push_byte(','); push_key(mut out, "point"); push_u32(mut out, point)
+            out.push_byte(','); push_key(mut out, "curve"); push_u32(mut out, curve)
+        }
+        .Distance { p1, p2, value, expr } => {
+            push_key(mut out, "type"); std.json.push_str(mut out, "distance")
+            out.push_byte(','); push_key(mut out, "p1"); push_u32(mut out, p1)
+            out.push_byte(','); push_key(mut out, "p2"); push_u32(mut out, p2)
+            out.push_byte(','); push_key(mut out, "value"); push_f64(mut out, value)
+            out.push_byte(','); push_key(mut out, "expr"); std.json.push_str(mut out, expr)
+        }
+        .HorizontalDist { p1, p2, value, expr } => {
+            push_key(mut out, "type"); std.json.push_str(mut out, "horizontal_dist")
+            out.push_byte(','); push_key(mut out, "p1"); push_u32(mut out, p1)
+            out.push_byte(','); push_key(mut out, "p2"); push_u32(mut out, p2)
+            out.push_byte(','); push_key(mut out, "value"); push_f64(mut out, value)
+            out.push_byte(','); push_key(mut out, "expr"); std.json.push_str(mut out, expr)
+        }
+        .VerticalDist { p1, p2, value, expr } => {
+            push_key(mut out, "type"); std.json.push_str(mut out, "vertical_dist")
+            out.push_byte(','); push_key(mut out, "p1"); push_u32(mut out, p1)
+            out.push_byte(','); push_key(mut out, "p2"); push_u32(mut out, p2)
+            out.push_byte(','); push_key(mut out, "value"); push_f64(mut out, value)
+            out.push_byte(','); push_key(mut out, "expr"); std.json.push_str(mut out, expr)
+        }
+        .Angle { l1, l2, rad, expr } => {
+            push_key(mut out, "type"); std.json.push_str(mut out, "angle")
+            out.push_byte(','); push_key(mut out, "l1"); push_u32(mut out, l1)
+            out.push_byte(','); push_key(mut out, "l2"); push_u32(mut out, l2)
+            out.push_byte(','); push_key(mut out, "rad"); push_f64(mut out, rad)
+            out.push_byte(','); push_key(mut out, "expr"); std.json.push_str(mut out, expr)
+        }
+        .Radius { curve, value, expr } => {
+            push_key(mut out, "type"); std.json.push_str(mut out, "radius")
+            out.push_byte(','); push_key(mut out, "curve"); push_u32(mut out, curve)
+            out.push_byte(','); push_key(mut out, "value"); push_f64(mut out, value)
+            out.push_byte(','); push_key(mut out, "expr"); std.json.push_str(mut out, expr)
+        }
+        .Diameter { curve, value, expr } => {
+            push_key(mut out, "type"); std.json.push_str(mut out, "diameter")
+            out.push_byte(','); push_key(mut out, "curve"); push_u32(mut out, curve)
+            out.push_byte(','); push_key(mut out, "value"); push_f64(mut out, value)
+            out.push_byte(','); push_key(mut out, "expr"); std.json.push_str(mut out, expr)
+        }
+        .Driven => {
+            push_key(mut out, "type"); std.json.push_str(mut out, "driven")
+        }
+    }
+    out.push_byte('}')
+}
+
+priv fn write_sketch(mut out: std.bytes.Bytes, sk: bc_sketch.Sketch) {
+    out.push_byte('{')
+    push_key(mut out, "id"); push_u64(mut out, sk.id)
+    out.push_byte(','); push_key(mut out, "name"); std.json.push_str(mut out, sk.name)
+    out.push_byte(','); push_key(mut out, "plane"); push_plane(mut out, sk.plane)
+    out.push_byte(','); push_key(mut out, "is_3d"); push_bool(mut out, sk.is_3d)
+    out.push_byte(','); push_key(mut out, "next_id"); push_u32(mut out, sk.next_id)
+
+    out.push_str(",\"points\":[")
+    for i in 0..sk.points.len() {
+        if i > 0 { out.push_byte(',') }
+        let p = sk.points[i]
+        out.push_byte('{')
+        push_key(mut out, "id"); push_u32(mut out, p.id)
+        out.push_byte(','); push_key(mut out, "x"); push_f64(mut out, p.x)
+        out.push_byte(','); push_key(mut out, "y"); push_f64(mut out, p.y)
+        out.push_byte(','); push_key(mut out, "z"); push_f64(mut out, p.z)
+        out.push_byte(','); push_key(mut out, "fixed"); push_bool(mut out, p.fixed)
+        out.push_byte(','); push_key(mut out, "construction"); push_bool(mut out, p.construction)
+        out.push_byte('}')
+    }
+    out.push_str("],\"curves\":[")
+    for i in 0..sk.curves.len() {
+        if i > 0 { out.push_byte(',') }
+        let c = sk.curves[i]
+        out.push_byte('{')
+        push_key(mut out, "id"); push_u32(mut out, c.id)
+        out.push_byte(','); push_key(mut out, "kind"); std.json.push_str(mut out, curve_kind_str(c.kind))
+        out.push_byte(','); push_key(mut out, "p0"); push_u32(mut out, c.p0)
+        out.push_byte(','); push_key(mut out, "p1"); push_u32(mut out, c.p1)
+        out.push_byte(','); push_key(mut out, "center"); push_opt_u32(mut out, c.center)
+        out.push_byte(','); push_key(mut out, "radius"); push_f64(mut out, c.radius)
+        out.push_byte(','); push_key(mut out, "radius_minor"); push_f64(mut out, c.radius_minor)
+        out.push_byte(','); push_key(mut out, "rotation"); push_f64(mut out, c.rotation)
+        out.push_byte(','); push_key(mut out, "ctrl_points"); push_u32_list(mut out, c.ctrl_points.view_of())
+        out.push_byte(','); push_key(mut out, "construction"); push_bool(mut out, c.construction)
+        out.push_byte(','); push_key(mut out, "closed"); push_bool(mut out, c.closed)
+        out.push_byte('}')
+    }
+    out.push_str("],\"constraints\":[")
+    for i in 0..sk.constraints.len() {
+        if i > 0 { out.push_byte(',') }
+        let con = sk.constraints[i]
+        out.push_byte('{')
+        push_key(mut out, "id"); push_u32(mut out, con.id)
+        out.push_byte(','); push_key(mut out, "kind"); write_sketch_constraint_kind(mut out, con.kind)
+        out.push_byte(','); push_key(mut out, "driven"); push_bool(mut out, con.driven)
+        out.push_byte(','); push_key(mut out, "active"); push_bool(mut out, con.active)
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+}
+
+priv fn write_construct_geom(mut out: std.bytes.Bytes, cg: ConstructGeom) {
+    out.push_byte('{')
+    push_key(mut out, "id"); push_u64(mut out, cg.id)
+    out.push_byte(','); push_key(mut out, "name"); std.json.push_str(mut out, cg.name)
+    out.push_byte(','); push_key(mut out, "visible"); push_bool(mut out, cg.visible)
+    out.push_byte(','); push_key(mut out, "plane"); push_plane(mut out, cg.plane)
+    out.push_byte(','); push_key(mut out, "axis_origin"); push_vec3(mut out, cg.axis_origin)
+    out.push_byte(','); push_key(mut out, "axis_dir"); push_vec3(mut out, cg.axis_dir)
+    out.push_byte(','); push_key(mut out, "point"); push_vec3(mut out, cg.point)
+    out.push_str(",\"kind\":{")
+    match cg.kind {
+        .OffsetPlane { base_plane, offset_expr } => {
+            push_key(mut out, "type"); std.json.push_str(mut out, "offset_plane")
+            out.push_byte(','); push_key(mut out, "base_plane"); std.json.push_str(mut out, base_plane)
+            out.push_byte(','); push_key(mut out, "offset_expr"); std.json.push_str(mut out, offset_expr)
+        }
+        .AnglePlane { base_plane, axis, angle_expr } => {
+            push_key(mut out, "type"); std.json.push_str(mut out, "angle_plane")
+            out.push_byte(','); push_key(mut out, "base_plane"); std.json.push_str(mut out, base_plane)
+            out.push_byte(','); push_key(mut out, "axis"); push_vec3(mut out, axis)
+            out.push_byte(','); push_key(mut out, "angle_expr"); std.json.push_str(mut out, angle_expr)
+        }
+        .ThreePointPlane { p0, p1, p2 } => {
+            push_key(mut out, "type"); std.json.push_str(mut out, "three_point_plane")
+            out.push_byte(','); push_key(mut out, "p0"); push_vec3(mut out, p0)
+            out.push_byte(','); push_key(mut out, "p1"); push_vec3(mut out, p1)
+            out.push_byte(','); push_key(mut out, "p2"); push_vec3(mut out, p2)
+        }
+        .MidPlane { p0, p1, normal } => {
+            push_key(mut out, "type"); std.json.push_str(mut out, "mid_plane")
+            out.push_byte(','); push_key(mut out, "p0"); push_vec3(mut out, p0)
+            out.push_byte(','); push_key(mut out, "p1"); push_vec3(mut out, p1)
+            out.push_byte(','); push_key(mut out, "normal"); push_vec3(mut out, normal)
+        }
+        .AxisTwoPoints { p0, p1 } => {
+            push_key(mut out, "type"); std.json.push_str(mut out, "axis_two_points")
+            out.push_byte(','); push_key(mut out, "p0"); push_vec3(mut out, p0)
+            out.push_byte(','); push_key(mut out, "p1"); push_vec3(mut out, p1)
+        }
+        .PointCoords { pos } => {
+            push_key(mut out, "type"); std.json.push_str(mut out, "point_coords")
+            out.push_byte(','); push_key(mut out, "pos"); push_vec3(mut out, pos)
+        }
+    }
+    out.push_str("}}")
+}
+
+priv fn write_imported_solid(mut out: std.bytes.Bytes, s: bc_brep.Solid) {
+    out.push_byte('{')
+    push_key(mut out, "name"); std.json.push_str(mut out, s.name)
+    out.push_byte(','); push_key(mut out, "is_sheet"); push_bool(mut out, s.is_sheet)
+    out.push_byte(','); push_key(mut out, "positions"); push_vec3_list(mut out, s.mesh.positions.view_of())
+    out.push_byte(','); push_key(mut out, "indices"); push_u32_list(mut out, s.mesh.indices.view_of())
+    out.push_byte(','); push_key(mut out, "face_ids"); push_u32_list(mut out, s.mesh.face_ids.view_of())
+    out.push_str(",\"faces\":[")
+    for i in 0..s.faces.len() {
+        if i > 0 { out.push_byte(',') }
+        let f = s.faces[i]
+        out.push_byte('{')
+        push_key(mut out, "id"); push_u32(mut out, f.id)
+        out.push_byte(','); push_key(mut out, "name"); std.json.push_str(mut out, f.name)
+        out.push_byte(','); push_key(mut out, "normal"); push_vec3(mut out, f.normal)
+        out.push_byte(','); push_key(mut out, "center"); push_vec3(mut out, f.center)
+        out.push_byte(','); push_key(mut out, "outer"); push_vec3_list(mut out, f.outer.view_of())
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+}
+
+priv fn write_feature_kind(mut out: std.bytes.Bytes, kind: FeatureKind) {
+    out.push_byte('{')
+    push_key(mut out, "type"); std.json.push_str(mut out, kind.kind_name())
+    match kind {
+        .Box { length_expr, width_expr, height_expr, origin, centered, op, target_body } => {
+            out.push_byte(','); push_key(mut out, "length_expr"); std.json.push_str(mut out, length_expr)
+            out.push_byte(','); push_key(mut out, "width_expr"); std.json.push_str(mut out, width_expr)
+            out.push_byte(','); push_key(mut out, "height_expr"); std.json.push_str(mut out, height_expr)
+            out.push_byte(','); push_key(mut out, "origin"); push_vec3(mut out, origin)
+            out.push_byte(','); push_key(mut out, "centered"); push_bool(mut out, centered)
+            out.push_byte(','); push_key(mut out, "op"); std.json.push_str(mut out, op.to_name())
+            out.push_byte(','); push_key(mut out, "target_body"); push_opt_str(mut out, target_body)
+        }
+        .Cylinder { radius_expr, height_expr, base_center, axis, op, target_body } => {
+            out.push_byte(','); push_key(mut out, "radius_expr"); std.json.push_str(mut out, radius_expr)
+            out.push_byte(','); push_key(mut out, "height_expr"); std.json.push_str(mut out, height_expr)
+            out.push_byte(','); push_key(mut out, "base_center"); push_vec3(mut out, base_center)
+            out.push_byte(','); push_key(mut out, "axis"); push_vec3(mut out, axis)
+            out.push_byte(','); push_key(mut out, "op"); std.json.push_str(mut out, op.to_name())
+            out.push_byte(','); push_key(mut out, "target_body"); push_opt_str(mut out, target_body)
+        }
+        .Sphere { radius_expr, center, op, target_body } => {
+            out.push_byte(','); push_key(mut out, "radius_expr"); std.json.push_str(mut out, radius_expr)
+            out.push_byte(','); push_key(mut out, "center"); push_vec3(mut out, center)
+            out.push_byte(','); push_key(mut out, "op"); std.json.push_str(mut out, op.to_name())
+            out.push_byte(','); push_key(mut out, "target_body"); push_opt_str(mut out, target_body)
+        }
+        .Cone { r_bottom_expr, r_top_expr, height_expr, base_center, axis, op, target_body } => {
+            out.push_byte(','); push_key(mut out, "r_bottom_expr"); std.json.push_str(mut out, r_bottom_expr)
+            out.push_byte(','); push_key(mut out, "r_top_expr"); std.json.push_str(mut out, r_top_expr)
+            out.push_byte(','); push_key(mut out, "height_expr"); std.json.push_str(mut out, height_expr)
+            out.push_byte(','); push_key(mut out, "base_center"); push_vec3(mut out, base_center)
+            out.push_byte(','); push_key(mut out, "axis"); push_vec3(mut out, axis)
+            out.push_byte(','); push_key(mut out, "op"); std.json.push_str(mut out, op.to_name())
+            out.push_byte(','); push_key(mut out, "target_body"); push_opt_str(mut out, target_body)
+        }
+        .Torus { major_r_expr, minor_r_expr, plane, op, target_body } => {
+            out.push_byte(','); push_key(mut out, "major_r_expr"); std.json.push_str(mut out, major_r_expr)
+            out.push_byte(','); push_key(mut out, "minor_r_expr"); std.json.push_str(mut out, minor_r_expr)
+            out.push_byte(','); push_key(mut out, "plane"); push_plane(mut out, plane)
+            out.push_byte(','); push_key(mut out, "op"); std.json.push_str(mut out, op.to_name())
+            out.push_byte(','); push_key(mut out, "target_body"); push_opt_str(mut out, target_body)
+        }
+        .Coil { major_r_expr, section_r_expr, pitch_expr, turns_expr, base_center, op } => {
+            out.push_byte(','); push_key(mut out, "major_r_expr"); std.json.push_str(mut out, major_r_expr)
+            out.push_byte(','); push_key(mut out, "section_r_expr"); std.json.push_str(mut out, section_r_expr)
+            out.push_byte(','); push_key(mut out, "pitch_expr"); std.json.push_str(mut out, pitch_expr)
+            out.push_byte(','); push_key(mut out, "turns_expr"); std.json.push_str(mut out, turns_expr)
+            out.push_byte(','); push_key(mut out, "base_center"); push_vec3(mut out, base_center)
+            out.push_byte(','); push_key(mut out, "op"); std.json.push_str(mut out, op.to_name())
+        }
+        .Pipe { outer_r_expr, inner_r_expr, height_expr, base_center, axis, op } => {
+            out.push_byte(','); push_key(mut out, "outer_r_expr"); std.json.push_str(mut out, outer_r_expr)
+            out.push_byte(','); push_key(mut out, "inner_r_expr"); std.json.push_str(mut out, inner_r_expr)
+            out.push_byte(','); push_key(mut out, "height_expr"); std.json.push_str(mut out, height_expr)
+            out.push_byte(','); push_key(mut out, "base_center"); push_vec3(mut out, base_center)
+            out.push_byte(','); push_key(mut out, "axis"); push_vec3(mut out, axis)
+            out.push_byte(','); push_key(mut out, "op"); std.json.push_str(mut out, op.to_name())
+        }
+        .SketchRef { sketch_id } => {
+            out.push_byte(','); push_key(mut out, "sketch_id"); push_u64(mut out, sketch_id)
+        }
+        .Extrude { sketch_id, profile_index, dist_pos_expr, dist_neg_expr, symmetric, taper_deg_expr, thin_wall_expr, op, target_body } => {
+            out.push_byte(','); push_key(mut out, "sketch_id"); push_u64(mut out, sketch_id)
+            out.push_byte(','); push_key(mut out, "profile_index"); push_u64(mut out, profile_index)
+            out.push_byte(','); push_key(mut out, "dist_pos_expr"); std.json.push_str(mut out, dist_pos_expr)
+            out.push_byte(','); push_key(mut out, "dist_neg_expr"); std.json.push_str(mut out, dist_neg_expr)
+            out.push_byte(','); push_key(mut out, "symmetric"); push_bool(mut out, symmetric)
+            out.push_byte(','); push_key(mut out, "taper_deg_expr"); std.json.push_str(mut out, taper_deg_expr)
+            out.push_byte(','); push_key(mut out, "thin_wall_expr"); std.json.push_str(mut out, thin_wall_expr)
+            out.push_byte(','); push_key(mut out, "op"); std.json.push_str(mut out, op.to_name())
+            out.push_byte(','); push_key(mut out, "target_body"); push_opt_str(mut out, target_body)
+        }
+        .Revolve { sketch_id, profile_index, axis_origin, axis_dir, angle_deg_expr, op, target_body } => {
+            out.push_byte(','); push_key(mut out, "sketch_id"); push_u64(mut out, sketch_id)
+            out.push_byte(','); push_key(mut out, "profile_index"); push_u64(mut out, profile_index)
+            out.push_byte(','); push_key(mut out, "axis_origin"); push_vec3(mut out, axis_origin)
+            out.push_byte(','); push_key(mut out, "axis_dir"); push_vec3(mut out, axis_dir)
+            out.push_byte(','); push_key(mut out, "angle_deg_expr"); std.json.push_str(mut out, angle_deg_expr)
+            out.push_byte(','); push_key(mut out, "op"); std.json.push_str(mut out, op.to_name())
+            out.push_byte(','); push_key(mut out, "target_body"); push_opt_str(mut out, target_body)
+        }
+        .Sweep { sketch_id, profile_index, path_points, twist_deg_expr, op } => {
+            out.push_byte(','); push_key(mut out, "sketch_id"); push_u64(mut out, sketch_id)
+            out.push_byte(','); push_key(mut out, "profile_index"); push_u64(mut out, profile_index)
+            out.push_byte(','); push_key(mut out, "path_points"); push_vec3_list(mut out, path_points.view_of())
+            out.push_byte(','); push_key(mut out, "twist_deg_expr"); std.json.push_str(mut out, twist_deg_expr)
+            out.push_byte(','); push_key(mut out, "op"); std.json.push_str(mut out, op.to_name())
+        }
+        .Loft { sketch_ids, op } => {
+            out.push_byte(','); push_key(mut out, "sketch_ids"); push_u64_list(mut out, sketch_ids.view_of())
+            out.push_byte(','); push_key(mut out, "op"); std.json.push_str(mut out, op.to_name())
+        }
+        .Combine { target_body, tool_bodies, op, keep_tools } => {
+            out.push_byte(','); push_key(mut out, "target_body"); std.json.push_str(mut out, target_body)
+            out.push_byte(','); push_key(mut out, "tool_bodies"); push_str_list(mut out, tool_bodies.view_of())
+            out.push_byte(','); push_key(mut out, "op"); std.json.push_str(mut out, bool_op_name(op))
+            out.push_byte(','); push_key(mut out, "keep_tools"); push_bool(mut out, keep_tools)
+        }
+        .SplitBody { target_body, plane } => {
+            out.push_byte(','); push_key(mut out, "target_body"); std.json.push_str(mut out, target_body)
+            out.push_byte(','); push_key(mut out, "plane"); push_plane(mut out, plane)
+        }
+        .Fillet { target_body, edge_picks, radius_expr } => {
+            out.push_byte(','); push_key(mut out, "target_body"); std.json.push_str(mut out, target_body)
+            out.push_byte(','); push_key(mut out, "edge_picks"); push_vec3_list(mut out, edge_picks.view_of())
+            out.push_byte(','); push_key(mut out, "radius_expr"); std.json.push_str(mut out, radius_expr)
+        }
+        .Chamfer { target_body, edge_picks, d1_expr, d2_expr } => {
+            out.push_byte(','); push_key(mut out, "target_body"); std.json.push_str(mut out, target_body)
+            out.push_byte(','); push_key(mut out, "edge_picks"); push_vec3_list(mut out, edge_picks.view_of())
+            out.push_byte(','); push_key(mut out, "d1_expr"); std.json.push_str(mut out, d1_expr)
+            out.push_byte(','); push_key(mut out, "d2_expr"); std.json.push_str(mut out, d2_expr)
+        }
+        .Shell { target_body, open_face_picks, thickness_expr, outward } => {
+            out.push_byte(','); push_key(mut out, "target_body"); std.json.push_str(mut out, target_body)
+            out.push_byte(','); push_key(mut out, "open_face_picks"); push_vec3_list(mut out, open_face_picks.view_of())
+            out.push_byte(','); push_key(mut out, "thickness_expr"); std.json.push_str(mut out, thickness_expr)
+            out.push_byte(','); push_key(mut out, "outward"); push_bool(mut out, outward)
+        }
+        .Draft { target_body, face_picks, pull_dir, neutral_plane, angle_deg_expr } => {
+            out.push_byte(','); push_key(mut out, "target_body"); std.json.push_str(mut out, target_body)
+            out.push_byte(','); push_key(mut out, "face_picks"); push_vec3_list(mut out, face_picks.view_of())
+            out.push_byte(','); push_key(mut out, "pull_dir"); push_vec3(mut out, pull_dir)
+            out.push_byte(','); push_key(mut out, "neutral_plane"); push_plane(mut out, neutral_plane)
+            out.push_byte(','); push_key(mut out, "angle_deg_expr"); std.json.push_str(mut out, angle_deg_expr)
+        }
+        .OffsetFace { target_body, face_picks, distance_expr } => {
+            out.push_byte(','); push_key(mut out, "target_body"); std.json.push_str(mut out, target_body)
+            out.push_byte(','); push_key(mut out, "face_picks"); push_vec3_list(mut out, face_picks.view_of())
+            out.push_byte(','); push_key(mut out, "distance_expr"); std.json.push_str(mut out, distance_expr)
+        }
+        .Hole { target_body, origin, axis, dia_expr, depth_expr, through_all, standard, cbore_dia_expr, cbore_depth_expr, csink_dia_expr, csink_angle_deg } => {
+            out.push_byte(','); push_key(mut out, "target_body"); std.json.push_str(mut out, target_body)
+            out.push_byte(','); push_key(mut out, "origin"); push_vec3(mut out, origin)
+            out.push_byte(','); push_key(mut out, "axis"); push_vec3(mut out, axis)
+            out.push_byte(','); push_key(mut out, "dia_expr"); std.json.push_str(mut out, dia_expr)
+            out.push_byte(','); push_key(mut out, "depth_expr"); std.json.push_str(mut out, depth_expr)
+            out.push_byte(','); push_key(mut out, "through_all"); push_bool(mut out, through_all)
+            out.push_byte(','); push_key(mut out, "standard"); std.json.push_str(mut out, standard)
+            out.push_byte(','); push_key(mut out, "cbore_dia_expr"); std.json.push_str(mut out, cbore_dia_expr)
+            out.push_byte(','); push_key(mut out, "cbore_depth_expr"); std.json.push_str(mut out, cbore_depth_expr)
+            out.push_byte(','); push_key(mut out, "csink_dia_expr"); std.json.push_str(mut out, csink_dia_expr)
+            out.push_byte(','); push_key(mut out, "csink_angle_deg"); push_f64(mut out, csink_angle_deg)
+        }
+        .PatternRect { target_body, dir1, count1, spacing1_expr, dir2, count2, spacing2_expr } => {
+            out.push_byte(','); push_key(mut out, "target_body"); std.json.push_str(mut out, target_body)
+            out.push_byte(','); push_key(mut out, "dir1"); push_vec3(mut out, dir1)
+            out.push_byte(','); push_key(mut out, "count1"); push_u64(mut out, count1)
+            out.push_byte(','); push_key(mut out, "spacing1_expr"); std.json.push_str(mut out, spacing1_expr)
+            out.push_byte(','); push_key(mut out, "dir2"); push_vec3(mut out, dir2)
+            out.push_byte(','); push_key(mut out, "count2"); push_u64(mut out, count2)
+            out.push_byte(','); push_key(mut out, "spacing2_expr"); std.json.push_str(mut out, spacing2_expr)
+        }
+        .PatternCirc { target_body, axis_origin, axis_dir, count, total_angle_deg_expr } => {
+            out.push_byte(','); push_key(mut out, "target_body"); std.json.push_str(mut out, target_body)
+            out.push_byte(','); push_key(mut out, "axis_origin"); push_vec3(mut out, axis_origin)
+            out.push_byte(','); push_key(mut out, "axis_dir"); push_vec3(mut out, axis_dir)
+            out.push_byte(','); push_key(mut out, "count"); push_u64(mut out, count)
+            out.push_byte(','); push_key(mut out, "total_angle_deg_expr"); std.json.push_str(mut out, total_angle_deg_expr)
+        }
+        .Mirror { target_body, plane, join } => {
+            out.push_byte(','); push_key(mut out, "target_body"); std.json.push_str(mut out, target_body)
+            out.push_byte(','); push_key(mut out, "plane"); push_plane(mut out, plane)
+            out.push_byte(','); push_key(mut out, "join"); push_bool(mut out, join)
+        }
+        .MoveCopy { target_body, translation, rotation_deg, copy } => {
+            out.push_byte(','); push_key(mut out, "target_body"); std.json.push_str(mut out, target_body)
+            out.push_byte(','); push_key(mut out, "translation"); push_vec3(mut out, translation)
+            out.push_byte(','); push_key(mut out, "rotation_deg"); push_vec3(mut out, rotation_deg)
+            out.push_byte(','); push_key(mut out, "copy"); push_bool(mut out, copy)
+        }
+        .Scale { target_body, sx_expr, sy_expr, sz_expr, pivot } => {
+            out.push_byte(','); push_key(mut out, "target_body"); std.json.push_str(mut out, target_body)
+            out.push_byte(','); push_key(mut out, "sx_expr"); std.json.push_str(mut out, sx_expr)
+            out.push_byte(','); push_key(mut out, "sy_expr"); std.json.push_str(mut out, sy_expr)
+            out.push_byte(','); push_key(mut out, "sz_expr"); std.json.push_str(mut out, sz_expr)
+            out.push_byte(','); push_key(mut out, "pivot"); push_vec3(mut out, pivot)
+        }
+        .Thicken { target_body, thickness_expr, symmetric } => {
+            out.push_byte(','); push_key(mut out, "target_body"); std.json.push_str(mut out, target_body)
+            out.push_byte(','); push_key(mut out, "thickness_expr"); std.json.push_str(mut out, thickness_expr)
+            out.push_byte(','); push_key(mut out, "symmetric"); push_bool(mut out, symmetric)
+        }
+        .Construct { geom_id } => {
+            out.push_byte(','); push_key(mut out, "geom_id"); push_u64(mut out, geom_id)
+        }
+        .ImportedSolid { solid } => {
+            out.push_byte(','); push_key(mut out, "solid"); write_imported_solid(mut out, solid)
+        }
+    }
+    out.push_byte('}')
+}
+
+/// Serializes a parametric CAD `Document` into deterministic BloodCraft/SolidCraft native JSON.
+pub fn save_design_json(doc: Document) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    push_key(mut out, "schema_version"); push_u32(mut out, doc.metadata.schema_version)
+
+    out.push_str(",\"metadata\":{")
+    push_key(mut out, "name"); std.json.push_str(mut out, doc.metadata.name)
+    out.push_byte(','); push_key(mut out, "author"); std.json.push_str(mut out, doc.metadata.author)
+    out.push_byte(','); push_key(mut out, "description"); std.json.push_str(mut out, doc.metadata.description)
+    out.push_byte(','); push_key(mut out, "part_number"); std.json.push_str(mut out, doc.metadata.part_number)
+    out.push_byte(','); push_key(mut out, "revision"); std.json.push_str(mut out, doc.metadata.revision)
+    out.push_byte(','); push_key(mut out, "schema_version"); push_u32(mut out, doc.metadata.schema_version)
+    out.push_str(",\"units\":{")
+    push_key(mut out, "length"); std.json.push_str(mut out, display_length_str(doc.metadata.units.length))
+    out.push_byte(','); push_key(mut out, "angle"); std.json.push_str(mut out, display_angle_str(doc.metadata.units.angle))
+    out.push_byte(','); push_key(mut out, "mass"); std.json.push_str(mut out, display_mass_str(doc.metadata.units.mass))
+    out.push_byte(','); push_key(mut out, "precision"); push_u64(mut out, doc.metadata.units.precision.to_u64())
+    out.push_str("}}")
+
+    out.push_byte(','); push_key(mut out, "next_id"); push_u64(mut out, doc.next_id)
+    out.push_byte(','); push_key(mut out, "active_config"); std.json.push_str(mut out, doc.active_config)
+    out.push_byte(','); push_key(mut out, "rollback_index"); push_opt_u64(mut out, doc.rollback_index)
+
+    // Parameters
+    let plist = doc.params.list()
+    out.push_str(",\"params\":[")
+    for i in 0..plist.len() {
+        if i > 0 { out.push_byte(',') }
+        let p = plist[i]
+        out.push_byte('{')
+        push_key(mut out, "name"); std.json.push_str(mut out, p.name)
+        out.push_byte(','); push_key(mut out, "expr_src"); std.json.push_str(mut out, p.expr_src)
+        out.push_byte(','); push_key(mut out, "dim"); std.json.push_str(mut out, unit_dim_str(p.dim))
+        out.push_byte(','); push_key(mut out, "comment"); std.json.push_str(mut out, p.comment)
+        out.push_byte(','); push_key(mut out, "is_favorite"); push_bool(mut out, p.is_favorite)
+        out.push_byte(','); push_key(mut out, "is_feature_param"); push_bool(mut out, p.is_feature_param)
+        out.push_byte('}')
+    }
+
+    // Sketches
+    out.push_str("],\"sketches\":[")
+    for i in 0..doc.sketches.len() {
+        if i > 0 { out.push_byte(',') }
+        write_sketch(mut out, doc.sketches[i])
+    }
+
+    // Construction Geometry
+    out.push_str("],\"construct_geoms\":[")
+    for i in 0..doc.construct_geoms.len() {
+        if i > 0 { out.push_byte(',') }
+        write_construct_geom(mut out, doc.construct_geoms[i])
+    }
+
+    // Feature Timeline
+    out.push_str("],\"features\":[")
+    for i in 0..doc.features.len() {
+        if i > 0 { out.push_byte(',') }
+        let f = doc.features[i]
+        out.push_byte('{')
+        push_key(mut out, "id"); push_u64(mut out, f.id)
+        out.push_byte(','); push_key(mut out, "name"); std.json.push_str(mut out, f.name)
+        out.push_byte(','); push_key(mut out, "body_name"); std.json.push_str(mut out, f.body_name)
+        out.push_byte(','); push_key(mut out, "suppressed"); push_bool(mut out, f.suppressed)
+        out.push_byte(','); push_key(mut out, "kind"); write_feature_kind(mut out, f.kind)
+        out.push_byte('}')
+    }
+
+    // Configurations
+    out.push_str("],\"configs\":[")
+    for i in 0..doc.configs.len() {
+        if i > 0 { out.push_byte(',') }
+        let c = doc.configs[i]
+        out.push_byte('{')
+        push_key(mut out, "name"); std.json.push_str(mut out, c.name)
+        out.push_str(",\"param_overrides\":[")
+        for j in 0..c.param_overrides.len() {
+            if j > 0 { out.push_byte(',') }
+            out.push_byte('[')
+            std.json.push_str(mut out, c.param_overrides[j].0)
+            out.push_byte(',')
+            std.json.push_str(mut out, c.param_overrides[j].1)
+            out.push_byte(']')
+        }
+        out.push_str("],\"suppressed_features\":")
+        push_u64_list(mut out, c.suppressed_features.view_of())
+        out.push_byte('}')
+    }
+
+    // Notes
+    out.push_str("],\"notes\":[")
+    for i in 0..doc.notes.len() {
+        if i > 0 { out.push_byte(',') }
+        let n = doc.notes[i]
+        out.push_byte('{')
+        push_key(mut out, "id"); push_u64(mut out, n.id)
+        out.push_byte(','); push_key(mut out, "title"); std.json.push_str(mut out, n.title)
+        out.push_byte(','); push_key(mut out, "text"); std.json.push_str(mut out, n.text)
+        out.push_byte(','); push_key(mut out, "anchor")
+        match n.anchor {
+            .Some(a) => push_vec3(mut out, a)
+            .None => out.push_str("null")
+        }
+        out.push_byte(','); push_key(mut out, "resolved"); push_bool(mut out, n.resolved)
+        out.push_byte('}')
+    }
+
+    // Saved Views
+    out.push_str("],\"saved_views\":[")
+    for i in 0..doc.saved_views.len() {
+        if i > 0 { out.push_byte(',') }
+        let v = doc.saved_views[i]
+        out.push_byte('{')
+        push_key(mut out, "name"); std.json.push_str(mut out, v.name)
+        out.push_byte(','); push_key(mut out, "target"); push_vec3(mut out, v.target)
+        out.push_byte(','); push_key(mut out, "yaw"); push_f64(mut out, v.yaw)
+        out.push_byte(','); push_key(mut out, "pitch"); push_f64(mut out, v.pitch)
+        out.push_byte(','); push_key(mut out, "distance"); push_f64(mut out, v.distance)
+        out.push_byte('}')
+    }
+
+    // Canvases
+    out.push_str("],\"canvases\":[")
+    for i in 0..doc.canvases.len() {
+        if i > 0 { out.push_byte(',') }
+        let cv = doc.canvases[i]
+        out.push_byte('{')
+        push_key(mut out, "id"); push_u64(mut out, cv.id)
+        out.push_byte(','); push_key(mut out, "name"); std.json.push_str(mut out, cv.name)
+        out.push_byte(','); push_key(mut out, "plane"); push_plane(mut out, cv.plane)
+        out.push_byte(','); push_key(mut out, "width_mm"); push_f64(mut out, cv.width_mm)
+        out.push_byte(','); push_key(mut out, "height_mm"); push_f64(mut out, cv.height_mm)
+        out.push_byte(','); push_key(mut out, "opacity"); push_f64(mut out, cv.opacity)
+        out.push_byte(','); push_key(mut out, "visible"); push_bool(mut out, cv.visible)
+        out.push_byte('}')
+    }
+
+    // Body Styles / Appearances (re-applied cleanly after rebuilding geometry on load)
+    out.push_str("],\"appearances\":[")
+    for i in 0..doc.bodies.len() {
+        if i > 0 { out.push_byte(',') }
+        let b = doc.bodies[i]
+        out.push_byte('{')
+        push_key(mut out, "body_name"); std.json.push_str(mut out, b.name)
+        out.push_byte(','); push_key(mut out, "material_id"); std.json.push_str(mut out, b.material_id)
+        out.push_byte(','); push_key(mut out, "visible"); push_bool(mut out, b.visible)
+        out.push_byte(','); push_key(mut out, "component_id"); push_opt_u64(mut out, b.component_id)
+        out.push_byte(','); push_key(mut out, "appearance"); write_appearance(mut out, b.appearance)
+        out.push_byte('}')
+    }
+
+    out.push_str("]}")
+    out.to_str() ?? "{}"
+}
+
+// ---------------------------------------------------------------------------
+// Low-Level JSON Reader Helpers (Zero-Panic Cursor Decoding)
+// ---------------------------------------------------------------------------
+
+priv fn json_err(ctx: str, detail: str) -> DocError {
+    DocError { code: "invalid_json", message: "invalid JSON in `$ctx`: $detail" }
+}
+
+priv fn j_field(cur: std.json.Cursor, key: str) -> std.json.Cursor fails { DocError } {
+    try {
+        cur.field(key)?
+    } catch {
+        e => fail json_err(key, e.format())
+    }
+}
+
+priv fn j_opt_field(cur: std.json.Cursor, key: str) -> Option<std.json.Cursor> fails { DocError } {
+    try {
+        cur.opt_field(key)?
+    } catch {
+        e => fail json_err(key, e.format())
+    }
+}
+
+priv fn j_kind(cur: std.json.Cursor, ctx: str) -> std.json.Kind fails { DocError } {
+    try {
+        cur.kind()?
+    } catch {
+        e => fail json_err(ctx, e.format())
+    }
+}
+
+priv fn j_str(cur: std.json.Cursor, ctx: str) -> str fails { DocError } {
+    try {
+        cur.as_str()?
+    } catch {
+        e => fail json_err(ctx, e.format())
+    }
+}
+
+priv fn j_f64(cur: std.json.Cursor, ctx: str) -> f64 fails { DocError } {
+    try {
+        cur.as_f64()?
+    } catch {
+        e => fail json_err(ctx, e.format())
+    }
+}
+
+priv fn j_u64(cur: std.json.Cursor, ctx: str) -> u64 fails { DocError } {
+    try {
+        cur.as_u64()?
+    } catch {
+        e => fail json_err(ctx, e.format())
+    }
+}
+
+priv fn j_u32(cur: std.json.Cursor, ctx: str) -> u32 fails { DocError } {
+    let v = j_u64(cur, ctx)?
+    if v > 4294967295u64 {
+        fail json_err(ctx, "u32 overflow")
+    }
+    v.to_u32()
+}
+
+priv fn j_bool(cur: std.json.Cursor, ctx: str) -> bool fails { DocError } {
+    try {
+        cur.as_bool()?
+    } catch {
+        e => fail json_err(ctx, e.format())
+    }
+}
+
+priv fn j_field_str(cur: std.json.Cursor, key: str) -> str fails { DocError } {
+    j_str(j_field(cur, key)?, key)?
+}
+
+priv fn j_field_str_or(cur: std.json.Cursor, key: str, default_val: str) -> str fails { DocError } {
+    match j_opt_field(cur, key)? {
+        .Some(c) => {
+            if j_kind(c, key)? == .Null { default_val.clone() }
+            else { j_str(c, key)? }
+        }
+        .None => default_val.clone()
+    }
+}
+
+priv fn j_field_opt_str(cur: std.json.Cursor, key: str) -> Option<str> fails { DocError } {
+    match j_opt_field(cur, key)? {
+        .Some(c) => {
+            if j_kind(c, key)? == .Null { .None }
+            else { .Some(j_str(c, key)?) }
+        }
+        .None => .None
+    }
+}
+
+priv fn j_field_u64(cur: std.json.Cursor, key: str) -> u64 fails { DocError } {
+    j_u64(j_field(cur, key)?, key)?
+}
+
+priv fn j_field_u64_or(cur: std.json.Cursor, key: str, default_val: u64) -> u64 fails { DocError } {
+    match j_opt_field(cur, key)? {
+        .Some(c) => {
+            if j_kind(c, key)? == .Null { default_val }
+            else { j_u64(c, key)? }
+        }
+        .None => default_val
+    }
+}
+
+priv fn j_field_opt_u64(cur: std.json.Cursor, key: str) -> Option<u64> fails { DocError } {
+    match j_opt_field(cur, key)? {
+        .Some(c) => {
+            if j_kind(c, key)? == .Null { .None }
+            else { .Some(j_u64(c, key)?) }
+        }
+        .None => .None
+    }
+}
+
+priv fn j_field_u32(cur: std.json.Cursor, key: str) -> u32 fails { DocError } {
+    j_u32(j_field(cur, key)?, key)?
+}
+
+priv fn j_field_opt_u32(cur: std.json.Cursor, key: str) -> Option<u32> fails { DocError } {
+    match j_opt_field(cur, key)? {
+        .Some(c) => {
+            if j_kind(c, key)? == .Null { .None }
+            else { .Some(j_u32(c, key)?) }
+        }
+        .None => .None
+    }
+}
+
+priv fn j_field_f64(cur: std.json.Cursor, key: str) -> f64 fails { DocError } {
+    j_f64(j_field(cur, key)?, key)?
+}
+
+priv fn j_field_f64_or(cur: std.json.Cursor, key: str, default_val: f64) -> f64 fails { DocError } {
+    match j_opt_field(cur, key)? {
+        .Some(c) => {
+            if j_kind(c, key)? == .Null { default_val }
+            else { j_f64(c, key)? }
+        }
+        .None => default_val
+    }
+}
+
+priv fn j_field_bool(cur: std.json.Cursor, key: str) -> bool fails { DocError } {
+    j_bool(j_field(cur, key)?, key)?
+}
+
+priv fn j_field_bool_or(cur: std.json.Cursor, key: str, default_val: bool) -> bool fails { DocError } {
+    match j_opt_field(cur, key)? {
+        .Some(c) => {
+            if j_kind(c, key)? == .Null { default_val }
+            else { j_bool(c, key)? }
+        }
+        .None => default_val
+    }
+}
+
+priv fn j_next_elem(mut arr: std.json.Cursor, ctx: str) -> Option<std.json.Cursor> fails { DocError } {
+    try {
+        arr.next_elem()?
+    } catch {
+        e => fail json_err(ctx, e.format())
+    }
+}
+
+priv fn parse_vec3(cur: std.json.Cursor, ctx: str) -> bc_math.Vec3 fails { DocError } {
+    let arr = cur
+    let .Some(cx) = j_next_elem(mut arr, ctx)? else { fail json_err(ctx, "expected 3 elements") }
+    let x = j_f64(cx, ctx)?
+    let .Some(cy) = j_next_elem(mut arr, ctx)? else { fail json_err(ctx, "expected 3 elements") }
+    let y = j_f64(cy, ctx)?
+    let .Some(cz) = j_next_elem(mut arr, ctx)? else { fail json_err(ctx, "expected 3 elements") }
+    let z = j_f64(cz, ctx)?
+    bc_math.Vec3.new(x, y, z)
+}
+
+priv fn parse_vec3_list(cur: std.json.Cursor, ctx: str) -> Vec<bc_math.Vec3> fails { DocError } {
+    let out: Vec<bc_math.Vec3> = []
+    let arr = cur
+    loop {
+        let .Some(el) = j_next_elem(mut arr, ctx)? else { break }
+        out.push(parse_vec3(el, ctx)?)
+    }
+    out
+}
+
+priv fn parse_u64_list(cur: std.json.Cursor, ctx: str) -> Vec<u64> fails { DocError } {
+    let out: Vec<u64> = []
+    let arr = cur
+    loop {
+        let .Some(el) = j_next_elem(mut arr, ctx)? else { break }
+        out.push(j_u64(el, ctx)?)
+    }
+    out
+}
+
+priv fn parse_u32_list(cur: std.json.Cursor, ctx: str) -> Vec<u32> fails { DocError } {
+    let out: Vec<u32> = []
+    let arr = cur
+    loop {
+        let .Some(el) = j_next_elem(mut arr, ctx)? else { break }
+        out.push(j_u32(el, ctx)?)
+    }
+    out
+}
+
+priv fn parse_str_list(cur: std.json.Cursor, ctx: str) -> Vec<str> fails { DocError } {
+    let out: Vec<str> = []
+    let arr = cur
+    loop {
+        let .Some(el) = j_next_elem(mut arr, ctx)? else { break }
+        out.push(j_str(el, ctx)?)
+    }
+    out
+}
+
+priv fn parse_plane(cur: std.json.Cursor, ctx: str) -> bc_math.Plane fails { DocError } {
+    let origin = parse_vec3(j_field(cur, "origin")?, ctx)?
+    let normal = parse_vec3(j_field(cur, "normal")?, ctx)?
+    let x_axis = parse_vec3(j_field(cur, "x_axis")?, ctx)?
+    let y_axis = parse_vec3(j_field(cur, "y_axis")?, ctx)?
+    bc_math.Plane { origin, normal, x_axis, y_axis }
+}
+
+priv fn parse_solid_op_json(cur: std.json.Cursor, key: str) -> SolidOperation fails { DocError } {
+    let s = j_field_str_or(cur, key, "new_body")?
+    let .Some(op) = parse_solid_operation(s) else {
+        fail json_err(key, "unknown solid operation `$s`")
+    }
+    op
+}
+
+priv fn parse_appearance(cur: std.json.Cursor) -> bc_color.Appearance fails { DocError } {
+    let name = j_field_str_or(cur, "name", "Default Body")?
+    let c_arr = j_field(cur, "color")?
+    let .Some(cr) = j_next_elem(mut c_arr, "color")? else { fail json_err("color", "expected RGBA") }
+    let r = j_f64(cr, "color")?.to_f32()
+    let .Some(cg) = j_next_elem(mut c_arr, "color")? else { fail json_err("color", "expected RGBA") }
+    let g = j_f64(cg, "color")?.to_f32()
+    let .Some(cb) = j_next_elem(mut c_arr, "color")? else { fail json_err("color", "expected RGBA") }
+    let b = j_f64(cb, "color")?.to_f32()
+    let .Some(ca) = j_next_elem(mut c_arr, "color")? else { fail json_err("color", "expected RGBA") }
+    let a = j_f64(ca, "color")?.to_f32()
+    let color = bc_color.from_rgba(r, g, b, a)
+    let opacity = j_field_f64_or(cur, "opacity", 1.0)?
+    let pbr_cur = j_field(cur, "pbr")?
+    let pbr = bc_color.PbrProps {
+        metallic: j_field_f64_or(pbr_cur, "metallic", 0.0)?
+        roughness: j_field_f64_or(pbr_cur, "roughness", 0.5)?
+        dielectric_ior: j_field_f64_or(pbr_cur, "dielectric_ior", 1.5)?
+        clearcoat: j_field_f64_or(pbr_cur, "clearcoat", 0.0)?
+        clearcoat_roughness: j_field_f64_or(pbr_cur, "clearcoat_roughness", 0.0)?
+        emission_strength: j_field_f64_or(pbr_cur, "emission_strength", 0.0)?
+        subsurface: j_field_f64_or(pbr_cur, "subsurface", 0.0)?
+        anisotropy: j_field_f64_or(pbr_cur, "anisotropy", 0.0)?
+    }
+    bc_color.Appearance { name, color, opacity, pbr }
+}
+
+priv fn parse_sketch_constraint_kind(cur: std.json.Cursor) -> bc_sketch.ConstraintKind fails { DocError } {
+    let tag = j_field_str(cur, "type")?
+    match tag {
+        "coincident" => .Coincident { p1: j_field_u32(cur, "p1")?, p2: j_field_u32(cur, "p2")? }
+        "horizontal" => .Horizontal { line: j_field_u32(cur, "line")? }
+        "vertical" => .Vertical { line: j_field_u32(cur, "line")? }
+        "fix" => .Fix { point: j_field_u32(cur, "point")?, x: j_field_f64(cur, "x")?, y: j_field_f64(cur, "y")? }
+        "parallel" => .Parallel { l1: j_field_u32(cur, "l1")?, l2: j_field_u32(cur, "l2")? }
+        "perpendicular" => .Perpendicular { l1: j_field_u32(cur, "l1")?, l2: j_field_u32(cur, "l2")? }
+        "collinear" => .Collinear { l1: j_field_u32(cur, "l1")?, l2: j_field_u32(cur, "l2")? }
+        "equal" => .Equal { c1: j_field_u32(cur, "c1")?, c2: j_field_u32(cur, "c2")? }
+        "concentric" => .Concentric { c1: j_field_u32(cur, "c1")?, c2: j_field_u32(cur, "c2")? }
+        "midpoint" => .Midpoint { point: j_field_u32(cur, "point")?, line: j_field_u32(cur, "line")? }
+        "symmetry" => .Symmetry { p1: j_field_u32(cur, "p1")?, p2: j_field_u32(cur, "p2")?, axis_line: j_field_u32(cur, "axis_line")? }
+        "tangent" => .Tangent { c1: j_field_u32(cur, "c1")?, c2: j_field_u32(cur, "c2")? }
+        "point_on_curve" => .PointOnCurve { point: j_field_u32(cur, "point")?, curve: j_field_u32(cur, "curve")? }
+        "distance" => .Distance { p1: j_field_u32(cur, "p1")?, p2: j_field_u32(cur, "p2")?, value: j_field_f64(cur, "value")?, expr: j_field_str_or(cur, "expr", "")? }
+        "horizontal_dist" => .HorizontalDist { p1: j_field_u32(cur, "p1")?, p2: j_field_u32(cur, "p2")?, value: j_field_f64(cur, "value")?, expr: j_field_str_or(cur, "expr", "")? }
+        "vertical_dist" => .VerticalDist { p1: j_field_u32(cur, "p1")?, p2: j_field_u32(cur, "p2")?, value: j_field_f64(cur, "value")?, expr: j_field_str_or(cur, "expr", "")? }
+        "angle" => .Angle { l1: j_field_u32(cur, "l1")?, l2: j_field_u32(cur, "l2")?, rad: j_field_f64(cur, "rad")?, expr: j_field_str_or(cur, "expr", "")? }
+        "radius" => .Radius { curve: j_field_u32(cur, "curve")?, value: j_field_f64(cur, "value")?, expr: j_field_str_or(cur, "expr", "")? }
+        "diameter" => .Diameter { curve: j_field_u32(cur, "curve")?, value: j_field_f64(cur, "value")?, expr: j_field_str_or(cur, "expr", "")? }
+        "driven" => .Driven
+        _ => fail json_err("constraint.type", "unknown constraint type `$tag`")
+    }
+}
+
+priv fn parse_sketch(cur: std.json.Cursor) -> bc_sketch.Sketch fails { DocError } {
+    let id = j_field_u64(cur, "id")?
+    let name = j_field_str_or(cur, "name", "Sketch")?
+    let plane = parse_plane(j_field(cur, "plane")?, "sketch.plane")?
+    let is_3d = j_field_bool_or(cur, "is_3d", false)?
+    let next_id = j_field_u32(cur, "next_id")?
+
+    let points: Vec<bc_sketch.SketchPoint> = []
+    let pts_arr = j_field(cur, "points")?
+    loop {
+        let .Some(pc) = j_next_elem(mut pts_arr, "sketch.points")? else { break }
+        points.push(bc_sketch.SketchPoint {
+            id: j_field_u32(pc, "id")?
+            x: j_field_f64(pc, "x")?
+            y: j_field_f64(pc, "y")?
+            z: j_field_f64_or(pc, "z", 0.0)?
+            fixed: j_field_bool_or(pc, "fixed", false)?
+            construction: j_field_bool_or(pc, "construction", false)?
+        })
+    }
+
+    let curves: Vec<bc_sketch.SketchCurve> = []
+    let crv_arr = j_field(cur, "curves")?
+    loop {
+        let .Some(cc) = j_next_elem(mut crv_arr, "sketch.curves")? else { break }
+        let ctrl_pts = match j_opt_field(cc, "ctrl_points")? {
+            .Some(cp) => parse_u32_list(cp, "ctrl_points")?
+            .None => []
+        }
+        curves.push(bc_sketch.SketchCurve {
+            id: j_field_u32(cc, "id")?
+            kind: parse_curve_kind_str(j_field_str(cc, "kind")?)?
+            p0: j_field_u32(cc, "p0")?
+            p1: j_field_u32(cc, "p1")?
+            center: j_field_opt_u32(cc, "center")?
+            radius: j_field_f64_or(cc, "radius", 0.0)?
+            radius_minor: j_field_f64_or(cc, "radius_minor", 0.0)?
+            rotation: j_field_f64_or(cc, "rotation", 0.0)?
+            ctrl_points: move ctrl_pts
+            construction: j_field_bool_or(cc, "construction", false)?
+            closed: j_field_bool_or(cc, "closed", false)?
+        })
+    }
+
+    let constraints: Vec<bc_sketch.SketchConstraint> = []
+    let con_arr = j_field(cur, "constraints")?
+    loop {
+        let .Some(kc) = j_next_elem(mut con_arr, "sketch.constraints")? else { break }
+        constraints.push(bc_sketch.SketchConstraint {
+            id: j_field_u32(kc, "id")?
+            kind: parse_sketch_constraint_kind(j_field(kc, "kind")?)?
+            driven: j_field_bool_or(kc, "driven", false)?
+            active: j_field_bool_or(kc, "active", true)?
+        })
+    }
+
+    bc_sketch.Sketch { id, name, plane, is_3d, next_id, points, curves, constraints }
+}
+
+priv fn parse_construct_geom(cur: std.json.Cursor) -> ConstructGeom fails { DocError } {
+    let id = j_field_u64(cur, "id")?
+    let name = j_field_str_or(cur, "name", "Plane")?
+    let visible = j_field_bool_or(cur, "visible", true)?
+    let plane = parse_plane(j_field(cur, "plane")?, "construct_geom.plane")?
+    let axis_origin = parse_vec3(j_field(cur, "axis_origin")?, "construct_geom.axis_origin")?
+    let axis_dir = parse_vec3(j_field(cur, "axis_dir")?, "construct_geom.axis_dir")?
+    let point = parse_vec3(j_field(cur, "point")?, "construct_geom.point")?
+    let kc = j_field(cur, "kind")?
+    let tag = j_field_str(kc, "type")?
+    let kind: ConstructGeomKind = match tag {
+        "offset_plane" => .OffsetPlane {
+            base_plane: j_field_str(kc, "base_plane")?
+            offset_expr: j_field_str(kc, "offset_expr")?
+        }
+        "angle_plane" => .AnglePlane {
+            base_plane: j_field_str(kc, "base_plane")?
+            axis: parse_vec3(j_field(kc, "axis")?, "angle_plane.axis")?
+            angle_expr: j_field_str(kc, "angle_expr")?
+        }
+        "three_point_plane" => .ThreePointPlane {
+            p0: parse_vec3(j_field(kc, "p0")?, "three_point_plane.p0")?
+            p1: parse_vec3(j_field(kc, "p1")?, "three_point_plane.p1")?
+            p2: parse_vec3(j_field(kc, "p2")?, "three_point_plane.p2")?
+        }
+        "mid_plane" => .MidPlane {
+            p0: parse_vec3(j_field(kc, "p0")?, "mid_plane.p0")?
+            p1: parse_vec3(j_field(kc, "p1")?, "mid_plane.p1")?
+            normal: parse_vec3(j_field(kc, "normal")?, "mid_plane.normal")?
+        }
+        "axis_two_points" => .AxisTwoPoints {
+            p0: parse_vec3(j_field(kc, "p0")?, "axis_two_points.p0")?
+            p1: parse_vec3(j_field(kc, "p1")?, "axis_two_points.p1")?
+        }
+        "point_coords" => .PointCoords {
+            pos: parse_vec3(j_field(kc, "pos")?, "point_coords.pos")?
+        }
+        _ => fail json_err("construct_geom.kind", "unknown construction kind `$tag`")
+    }
+    ConstructGeom { id, name, kind, plane, axis_origin, axis_dir, point, visible }
+}
+
+priv fn parse_imported_solid(cur: std.json.Cursor) -> bc_brep.Solid fails { DocError } {
+    let name = j_field_str_or(cur, "name", "Imported")?
+    let is_sheet = j_field_bool_or(cur, "is_sheet", false)?
+    let positions = parse_vec3_list(j_field(cur, "positions")?, "imported_solid.positions")?
+    let indices = parse_u32_list(j_field(cur, "indices")?, "imported_solid.indices")?
+    let face_ids = parse_u32_list(j_field(cur, "face_ids")?, "imported_solid.face_ids")?
+
+    let faces: Vec<bc_brep.BRepFace> = []
+    let f_arr = j_field(cur, "faces")?
+    loop {
+        let .Some(fc) = j_next_elem(mut f_arr, "imported_solid.faces")? else { break }
+        let fid = j_field_u32(fc, "id")?
+        let fname = j_field_str_or(fc, "name", "face")?
+        let normal = parse_vec3(j_field(fc, "normal")?, "imported_solid.normal")?
+        let center = parse_vec3(j_field(fc, "center")?, "imported_solid.center")?
+        let outer = parse_vec3_list(j_field(fc, "outer")?, "imported_solid.outer")?
+        faces.push(bc_brep.BRepFace {
+            id: fid
+            name: fname
+            kind: .Planar
+            surface: .Planar(bc_math.Plane.from_origin_normal(center, normal))
+            outer
+            holes: []
+            normal
+            area: 0.0
+            center
+            cyl_origin: .None
+            cyl_axis: .None
+            cyl_radius: .None
+        })
+    }
+
+    let mesh = bc_geom.TriMesh {
+        positions
+        normals: []
+        uvs: []
+        indices
+        face_ids
+    }
+    mesh.compute_smooth_normals()
+    let solid = bc_brep.Solid {
+        id: 1u64
+        name
+        faces
+        edges: []
+        mesh
+        is_sheet
+        is_valid: false
+    }
+    bc_brep.rebuild_edges_and_mesh(mut solid, 0.05)
+    solid
+}
+
+priv fn parse_feature_kind(cur: std.json.Cursor) -> FeatureKind fails { DocError } {
+    let tag = j_field_str(cur, "type")?
+    match tag {
+        "box" => .Box {
+            length_expr: j_field_str(cur, "length_expr")?
+            width_expr: j_field_str(cur, "width_expr")?
+            height_expr: j_field_str(cur, "height_expr")?
+            origin: parse_vec3(j_field(cur, "origin")?, "box.origin")?
+            centered: j_field_bool_or(cur, "centered", false)?
+            op: parse_solid_op_json(cur, "op")?
+            target_body: j_field_opt_str(cur, "target_body")?
+        }
+        "cylinder" => .Cylinder {
+            radius_expr: j_field_str(cur, "radius_expr")?
+            height_expr: j_field_str(cur, "height_expr")?
+            base_center: parse_vec3(j_field(cur, "base_center")?, "cylinder.base_center")?
+            axis: parse_vec3(j_field(cur, "axis")?, "cylinder.axis")?
+            op: parse_solid_op_json(cur, "op")?
+            target_body: j_field_opt_str(cur, "target_body")?
+        }
+        "sphere" => .Sphere {
+            radius_expr: j_field_str(cur, "radius_expr")?
+            center: parse_vec3(j_field(cur, "center")?, "sphere.center")?
+            op: parse_solid_op_json(cur, "op")?
+            target_body: j_field_opt_str(cur, "target_body")?
+        }
+        "cone" => .Cone {
+            r_bottom_expr: j_field_str(cur, "r_bottom_expr")?
+            r_top_expr: j_field_str(cur, "r_top_expr")?
+            height_expr: j_field_str(cur, "height_expr")?
+            base_center: parse_vec3(j_field(cur, "base_center")?, "cone.base_center")?
+            axis: parse_vec3(j_field(cur, "axis")?, "cone.axis")?
+            op: parse_solid_op_json(cur, "op")?
+            target_body: j_field_opt_str(cur, "target_body")?
+        }
+        "torus" => .Torus {
+            major_r_expr: j_field_str(cur, "major_r_expr")?
+            minor_r_expr: j_field_str(cur, "minor_r_expr")?
+            plane: parse_plane(j_field(cur, "plane")?, "torus.plane")?
+            op: parse_solid_op_json(cur, "op")?
+            target_body: j_field_opt_str(cur, "target_body")?
+        }
+        "coil" => .Coil {
+            major_r_expr: j_field_str(cur, "major_r_expr")?
+            section_r_expr: j_field_str(cur, "section_r_expr")?
+            pitch_expr: j_field_str(cur, "pitch_expr")?
+            turns_expr: j_field_str(cur, "turns_expr")?
+            base_center: parse_vec3(j_field(cur, "base_center")?, "coil.base_center")?
+            op: parse_solid_op_json(cur, "op")?
+        }
+        "pipe" => .Pipe {
+            outer_r_expr: j_field_str(cur, "outer_r_expr")?
+            inner_r_expr: j_field_str(cur, "inner_r_expr")?
+            height_expr: j_field_str(cur, "height_expr")?
+            base_center: parse_vec3(j_field(cur, "base_center")?, "pipe.base_center")?
+            axis: parse_vec3(j_field(cur, "axis")?, "pipe.axis")?
+            op: parse_solid_op_json(cur, "op")?
+        }
+        "sketch_ref" => .SketchRef {
+            sketch_id: j_field_u64(cur, "sketch_id")?
+        }
+        "extrude" => .Extrude {
+            sketch_id: j_field_u64(cur, "sketch_id")?
+            profile_index: j_field_u64_or(cur, "profile_index", 0)?
+            dist_pos_expr: j_field_str(cur, "dist_pos_expr")?
+            dist_neg_expr: j_field_str_or(cur, "dist_neg_expr", "")?
+            symmetric: j_field_bool_or(cur, "symmetric", false)?
+            taper_deg_expr: j_field_str_or(cur, "taper_deg_expr", "")?
+            thin_wall_expr: j_field_str_or(cur, "thin_wall_expr", "")?
+            op: parse_solid_op_json(cur, "op")?
+            target_body: j_field_opt_str(cur, "target_body")?
+        }
+        "revolve" => .Revolve {
+            sketch_id: j_field_u64(cur, "sketch_id")?
+            profile_index: j_field_u64_or(cur, "profile_index", 0)?
+            axis_origin: parse_vec3(j_field(cur, "axis_origin")?, "revolve.axis_origin")?
+            axis_dir: parse_vec3(j_field(cur, "axis_dir")?, "revolve.axis_dir")?
+            angle_deg_expr: j_field_str(cur, "angle_deg_expr")?
+            op: parse_solid_op_json(cur, "op")?
+            target_body: j_field_opt_str(cur, "target_body")?
+        }
+        "sweep" => .Sweep {
+            sketch_id: j_field_u64(cur, "sketch_id")?
+            profile_index: j_field_u64_or(cur, "profile_index", 0)?
+            path_points: parse_vec3_list(j_field(cur, "path_points")?, "sweep.path_points")?
+            twist_deg_expr: j_field_str_or(cur, "twist_deg_expr", "")?
+            op: parse_solid_op_json(cur, "op")?
+        }
+        "loft" => .Loft {
+            sketch_ids: parse_u64_list(j_field(cur, "sketch_ids")?, "loft.sketch_ids")?
+            op: parse_solid_op_json(cur, "op")?
+        }
+        "combine" => {
+            let bop_str = j_field_str(cur, "op")?
+            let .Some(bop) = parse_bool_op_str(bop_str) else {
+                fail json_err("combine.op", "unknown boolean op `$bop_str`")
+            }
+            .Combine {
+                target_body: j_field_str(cur, "target_body")?
+                tool_bodies: parse_str_list(j_field(cur, "tool_bodies")?, "combine.tool_bodies")?
+                op: bop
+                keep_tools: j_field_bool_or(cur, "keep_tools", false)?
+            }
+        }
+        "split_body" => .SplitBody {
+            target_body: j_field_str(cur, "target_body")?
+            plane: parse_plane(j_field(cur, "plane")?, "split_body.plane")?
+        }
+        "fillet" => .Fillet {
+            target_body: j_field_str(cur, "target_body")?
+            edge_picks: parse_vec3_list(j_field(cur, "edge_picks")?, "fillet.edge_picks")?
+            radius_expr: j_field_str(cur, "radius_expr")?
+        }
+        "chamfer" => .Chamfer {
+            target_body: j_field_str(cur, "target_body")?
+            edge_picks: parse_vec3_list(j_field(cur, "edge_picks")?, "chamfer.edge_picks")?
+            d1_expr: j_field_str(cur, "d1_expr")?
+            d2_expr: j_field_str_or(cur, "d2_expr", "")?
+        }
+        "shell" => .Shell {
+            target_body: j_field_str(cur, "target_body")?
+            open_face_picks: parse_vec3_list(j_field(cur, "open_face_picks")?, "shell.open_face_picks")?
+            thickness_expr: j_field_str(cur, "thickness_expr")?
+            outward: j_field_bool_or(cur, "outward", false)?
+        }
+        "draft" => .Draft {
+            target_body: j_field_str(cur, "target_body")?
+            face_picks: parse_vec3_list(j_field(cur, "face_picks")?, "draft.face_picks")?
+            pull_dir: parse_vec3(j_field(cur, "pull_dir")?, "draft.pull_dir")?
+            neutral_plane: parse_plane(j_field(cur, "neutral_plane")?, "draft.neutral_plane")?
+            angle_deg_expr: j_field_str(cur, "angle_deg_expr")?
+        }
+        "offset_face" => .OffsetFace {
+            target_body: j_field_str(cur, "target_body")?
+            face_picks: parse_vec3_list(j_field(cur, "face_picks")?, "offset_face.face_picks")?
+            distance_expr: j_field_str(cur, "distance_expr")?
+        }
+        "hole" => .Hole {
+            target_body: j_field_str(cur, "target_body")?
+            origin: parse_vec3(j_field(cur, "origin")?, "hole.origin")?
+            axis: parse_vec3(j_field(cur, "axis")?, "hole.axis")?
+            dia_expr: j_field_str_or(cur, "dia_expr", "")?
+            depth_expr: j_field_str_or(cur, "depth_expr", "")?
+            through_all: j_field_bool_or(cur, "through_all", false)?
+            standard: j_field_str_or(cur, "standard", "")?
+            cbore_dia_expr: j_field_str_or(cur, "cbore_dia_expr", "")?
+            cbore_depth_expr: j_field_str_or(cur, "cbore_depth_expr", "")?
+            csink_dia_expr: j_field_str_or(cur, "csink_dia_expr", "")?
+            csink_angle_deg: j_field_f64_or(cur, "csink_angle_deg", 90.0)?
+        }
+        "pattern_rect" => .PatternRect {
+            target_body: j_field_str(cur, "target_body")?
+            dir1: parse_vec3(j_field(cur, "dir1")?, "pattern_rect.dir1")?
+            count1: j_field_u64(cur, "count1")?
+            spacing1_expr: j_field_str(cur, "spacing1_expr")?
+            dir2: parse_vec3(j_field(cur, "dir2")?, "pattern_rect.dir2")?
+            count2: j_field_u64(cur, "count2")?
+            spacing2_expr: j_field_str(cur, "spacing2_expr")?
+        }
+        "pattern_circ" => .PatternCirc {
+            target_body: j_field_str(cur, "target_body")?
+            axis_origin: parse_vec3(j_field(cur, "axis_origin")?, "pattern_circ.axis_origin")?
+            axis_dir: parse_vec3(j_field(cur, "axis_dir")?, "pattern_circ.axis_dir")?
+            count: j_field_u64(cur, "count")?
+            total_angle_deg_expr: j_field_str_or(cur, "total_angle_deg_expr", "360")?
+        }
+        "mirror" => .Mirror {
+            target_body: j_field_str(cur, "target_body")?
+            plane: parse_plane(j_field(cur, "plane")?, "mirror.plane")?
+            join: j_field_bool_or(cur, "join", false)?
+        }
+        "move_copy" => .MoveCopy {
+            target_body: j_field_str(cur, "target_body")?
+            translation: parse_vec3(j_field(cur, "translation")?, "move_copy.translation")?
+            rotation_deg: parse_vec3(j_field(cur, "rotation_deg")?, "move_copy.rotation_deg")?
+            copy: j_field_bool_or(cur, "copy", false)?
+        }
+        "scale" => .Scale {
+            target_body: j_field_str(cur, "target_body")?
+            sx_expr: j_field_str(cur, "sx_expr")?
+            sy_expr: j_field_str_or(cur, "sy_expr", "")?
+            sz_expr: j_field_str_or(cur, "sz_expr", "")?
+            pivot: parse_vec3(j_field(cur, "pivot")?, "scale.pivot")?
+        }
+        "thicken" => .Thicken {
+            target_body: j_field_str(cur, "target_body")?
+            thickness_expr: j_field_str(cur, "thickness_expr")?
+            symmetric: j_field_bool_or(cur, "symmetric", false)?
+        }
+        "construct" => .Construct {
+            geom_id: j_field_u64(cur, "geom_id")?
+        }
+        "imported_solid" => .ImportedSolid {
+            solid: parse_imported_solid(j_field(cur, "solid")?)?
+        }
+        _ => fail json_err("feature.kind", "unknown feature type `$tag`")
+    }
+}
+
+priv struct RawParamRow {
+    priv name: str
+    priv expr_src: str
+    priv dim: bc_expr.UnitDim
+    priv comment: str
+    priv is_favorite: bool
+    priv is_feature_param: bool
+}
+
+priv struct SavedAppearanceRow {
+    priv body_name: str
+    priv material_id: str
+    priv visible: bool
+    priv component_id: Option<u64>
+    priv appearance: bc_color.Appearance
+}
+
+/// Inserts deserialized parameters preserving exact saved order while resolving arbitrary
+/// forward references atomically via `ParamTable.set_batch`.
+priv fn load_param_table(rows: Vec<RawParamRow>) -> bc_expr.ParamTable fails { DocError } {
+    let table = bc_expr.ParamTable.new()
+    if rows.is_empty() {
+        return table
+    }
+    let updates: Vec<(str, str)> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        let r = rows[i]
+        try {
+            table.add(r.name, "0", r.dim, r.comment)?
+            if r.is_favorite {
+                table.set_favorite(r.name, true)?
+            }
+            if r.is_feature_param {
+                table.set_feature_param(r.name, true)?
+            }
+        } catch {
+            e => fail DocError { code: "param_error", message: "failed to load parameter `${r.name}`: ${e.message}" }
+        }
+        updates.push((r.name.clone(), r.expr_src.clone()))
+    }
+    try {
+        table.set_batch(updates)?
+    } catch {
+        e => fail DocError { code: "param_error", message: "failed to evaluate parameters: ${e.message}" }
+    }
+    table
+}
+
+/// Loads a `Document` from native BloodCraft JSON, validates schema compatibility,
+/// rebuilds all geometry cleanly, and restores body materials & appearances.
+pub fn load_design_json(json: str) -> Document fails { DocError } {
+    let root_cur = std.json.Cursor.new(json)
+    let doc_opt: Option<std.json.Cursor> = try {
+        root_cur.next_doc()?
+    } catch {
+        e => fail json_err("root", e.format())
+    }
+    let .Some(root) = doc_opt else {
+        fail json_err("root", "empty JSON input")
+    }
+    if j_kind(root, "root")? != .Object {
+        fail json_err("root", "expected JSON object at document root")
+    }
+
+    let schema_version = j_field_u32(root, "schema_version")?
+    if schema_version == 0u32 || schema_version > CURRENT_SCHEMA_VERSION {
+        fail DocError {
+            code: "unsupported_schema"
+            message: "unsupported schema_version $schema_version (max supported: $CURRENT_SCHEMA_VERSION)"
+        }
+    }
+
+    let doc = Document.new("Untitled")
+    doc.metadata.schema_version = schema_version
+
+    if j_opt_field(root, "metadata")? is .Some(mc) {
+        doc.metadata.name = j_field_str_or(mc, "name", "Untitled")?
+        doc.metadata.author = j_field_str_or(mc, "author", "")?
+        doc.metadata.description = j_field_str_or(mc, "description", "")?
+        doc.metadata.part_number = j_field_str_or(mc, "part_number", "")?
+        doc.metadata.revision = j_field_str_or(mc, "revision", "A")?
+        if j_opt_field(mc, "units")? is .Some(uc) {
+            let l_str = j_field_str_or(uc, "length", "mm")?
+            let a_str = j_field_str_or(uc, "angle", "deg")?
+            let m_str = j_field_str_or(uc, "mass", "g")?
+            let prec = j_field_u64_or(uc, "precision", 2)?
+            let len_u = bc_color.parse_length_unit(l_str) ?? .Mm
+            let ang_u: bc_color.DisplayAngle = if std.text.eq_ignore_ascii_case(a_str, "rad") { .Rad } else { .Deg }
+            let mass_u = bc_color.parse_mass_unit(m_str) ?? .G
+            doc.metadata.units = bc_color.DisplayUnits {
+                length: len_u
+                angle: ang_u
+                mass: mass_u
+                precision: (if prec > 8u64 { 8u64 } else { prec }).to_u8()
+            }
+        }
+    }
+
+    let max_id: u64 = j_field_u64_or(root, "next_id", 1)?
+    doc.active_config = j_field_str_or(root, "active_config", "")?
+    doc.rollback_index = j_field_opt_u64(root, "rollback_index")?
+
+    // Parameters
+    if j_opt_field(root, "params")? is .Some(pa) {
+        let raw_params: Vec<RawParamRow> = []
+        let arr = pa
+        loop {
+            let .Some(pc) = j_next_elem(mut arr, "params")? else { break }
+            raw_params.push(RawParamRow {
+                name: j_field_str(pc, "name")?
+                expr_src: j_field_str(pc, "expr_src")?
+                dim: parse_unit_dim_str(j_field_str_or(pc, "dim", "scalar")?)?
+                comment: j_field_str_or(pc, "comment", "")?
+                is_favorite: j_field_bool_or(pc, "is_favorite", false)?
+                is_feature_param: j_field_bool_or(pc, "is_feature_param", false)?
+            })
+        }
+        doc.params = load_param_table(raw_params)?
+    }
+
+    // Sketches
+    if j_opt_field(root, "sketches")? is .Some(sa) {
+        let arr = sa
+        loop {
+            let .Some(sc) = j_next_elem(mut arr, "sketches")? else { break }
+            let sk = parse_sketch(sc)?
+            if sk.id >= max_id { max_id = sk.id + 1 }
+            doc.sketches.push(move sk)
+        }
+    }
+
+    // Construction Geometry
+    if j_opt_field(root, "construct_geoms")? is .Some(ca) {
+        let arr = ca
+        loop {
+            let .Some(cc) = j_next_elem(mut arr, "construct_geoms")? else { break }
+            let cg = parse_construct_geom(cc)?
+            if cg.id >= max_id { max_id = cg.id + 1 }
+            doc.construct_geoms.push(move cg)
+        }
+    }
+
+    // Features
+    if j_opt_field(root, "features")? is .Some(fa) {
+        let arr = fa
+        loop {
+            let .Some(fc) = j_next_elem(mut arr, "features")? else { break }
+            let fid = j_field_u64(fc, "id")?
+            if fid >= max_id { max_id = fid + 1 }
+            doc.features.push(Feature {
+                id: fid
+                name: j_field_str(fc, "name")?
+                kind: parse_feature_kind(j_field(fc, "kind")?)?
+                body_name: j_field_str_or(fc, "body_name", "")?
+                suppressed: j_field_bool_or(fc, "suppressed", false)?
+                status: .Ok
+                error_msg: ""
+                produced_bodies: []
+            })
+        }
+    }
+
+    // Configurations
+    if j_opt_field(root, "configs")? is .Some(cfa) {
+        let arr = cfa
+        loop {
+            let .Some(cc) = j_next_elem(mut arr, "configs")? else { break }
+            let overrides: Vec<(str, str)> = []
+            if j_opt_field(cc, "param_overrides")? is .Some(oa) {
+                let oarr = oa
+                loop {
+                    let .Some(pair) = j_next_elem(mut oarr, "param_overrides")? else { break }
+                    let pcur = pair
+                    let .Some(k) = j_next_elem(mut pcur, "param_overrides")? else { fail json_err("param_overrides", "expected [name, expr]") }
+                    let k_str = j_str(k, "param_overrides")?
+                    let .Some(v) = j_next_elem(mut pcur, "param_overrides")? else { fail json_err("param_overrides", "expected [name, expr]") }
+                    let v_str = j_str(v, "param_overrides")?
+                    overrides.push((move k_str, move v_str))
+                }
+            }
+            let sup: Vec<u64> = match j_opt_field(cc, "suppressed_features")? {
+                .Some(sf) => parse_u64_list(sf, "suppressed_features")?
+                .None => []
+            }
+            doc.configs.push(ConfigRow {
+                name: j_field_str(cc, "name")?
+                param_overrides: move overrides
+                suppressed_features: move sup
+            })
+        }
+    }
+
+    // Notes
+    if j_opt_field(root, "notes")? is .Some(na) {
+        let arr = na
+        loop {
+            let .Some(nc) = j_next_elem(mut arr, "notes")? else { break }
+            let nid = j_field_u64(nc, "id")?
+            if nid >= max_id { max_id = nid + 1 }
+            let anchor: Option<bc_math.Vec3> = match j_opt_field(nc, "anchor")? {
+                .Some(ac) => {
+                    if j_kind(ac, "note.anchor")? == .Null { .None }
+                    else { .Some(parse_vec3(ac, "note.anchor")?) }
+                }
+                .None => .None
+            }
+            doc.notes.push(DesignNote {
+                id: nid
+                title: j_field_str_or(nc, "title", "")?
+                text: j_field_str_or(nc, "text", "")?
+                anchor
+                resolved: j_field_bool_or(nc, "resolved", false)?
+            })
+        }
+    }
+
+    // Saved Views
+    if j_opt_field(root, "saved_views")? is .Some(va) {
+        let arr = va
+        loop {
+            let .Some(vc) = j_next_elem(mut arr, "saved_views")? else { break }
+            doc.saved_views.push(SavedView {
+                name: j_field_str(vc, "name")?
+                target: parse_vec3(j_field(vc, "target")?, "saved_view.target")?
+                yaw: j_field_f64(vc, "yaw")?
+                pitch: j_field_f64(vc, "pitch")?
+                distance: j_field_f64(vc, "distance")?
+            })
+        }
+    }
+
+    // Canvases
+    if j_opt_field(root, "canvases")? is .Some(cva) {
+        let arr = cva
+        loop {
+            let .Some(cvc) = j_next_elem(mut arr, "canvases")? else { break }
+            let cid = j_field_u64(cvc, "id")?
+            if cid >= max_id { max_id = cid + 1 }
+            doc.canvases.push(CanvasImage {
+                id: cid
+                name: j_field_str(cvc, "name")?
+                plane: parse_plane(j_field(cvc, "plane")?, "canvas.plane")?
+                width_mm: j_field_f64(cvc, "width_mm")?
+                height_mm: j_field_f64(cvc, "height_mm")?
+                opacity: j_field_f64_or(cvc, "opacity", 1.0)?
+                visible: j_field_bool_or(cvc, "visible", true)?
+            })
+        }
+    }
+
+    // Saved Appearances / Body Styles
+    let saved_apps: Vec<SavedAppearanceRow> = []
+    if j_opt_field(root, "appearances")? is .Some(aa) {
+        let arr = aa
+        loop {
+            let .Some(ac) = j_next_elem(mut arr, "appearances")? else { break }
+            saved_apps.push(SavedAppearanceRow {
+                body_name: j_field_str(ac, "body_name")?
+                material_id: j_field_str_or(ac, "material_id", bc_color.default_steel().id)?
+                visible: j_field_bool_or(ac, "visible", true)?
+                component_id: j_field_opt_u64(ac, "component_id")?
+                appearance: parse_appearance(j_field(ac, "appearance")?)?
+            })
+        }
+    }
+
+    if !root_cur.at_end() {
+        fail json_err("root", "unexpected trailing characters after JSON document")
+    }
+
+    doc.next_id = if max_id == 0u64 { 1u64 } else { max_id }
+
+    // Rebuild exact B-Rep geometry cleanly from parameters, sketches, and timeline.
+    let _ = rebuild(mut doc)
+
+    // Restore body material, appearance, visibility, and component assignments.
+    for i in 0..saved_apps.len() {
+        let sa = saved_apps[i]
+        if doc.find_body_index(sa.body_name) is .Some(bidx) {
+            doc.bodies[bidx].material_id = sa.material_id.clone()
+            doc.bodies[bidx].appearance = sa.appearance.clone()
+            doc.bodies[bidx].visible = sa.visible
+            doc.bodies[bidx].component_id = sa.component_id
+        }
+    }
+
+    doc.dirty = false
+    doc
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Git `textconv` Formatter
+// ---------------------------------------------------------------------------
+
+/// Formats a deterministic, diff-friendly plain-text summary of `doc`
+/// matching `solidcraft-cli textconv`.
+pub fn format_textconv(doc: Document) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("BloodCraft Design (schema v${doc.metadata.schema_version})\n")
+    out.push_str("Name: ${doc.metadata.name}\n")
+    if !doc.metadata.part_number.is_empty() {
+        out.push_str("Part Number: ${doc.metadata.part_number}\n")
+    }
+    if !doc.metadata.revision.is_empty() {
+        out.push_str("Revision: ${doc.metadata.revision}\n")
+    }
+    if !doc.metadata.author.is_empty() {
+        out.push_str("Author: ${doc.metadata.author}\n")
+    }
+    if !doc.metadata.description.is_empty() {
+        out.push_str("Description: ${doc.metadata.description}\n")
+    }
+    let u = doc.metadata.units
+    out.push_str("Units: ${display_length_str(u.length)} / ${display_angle_str(u.angle)} / ${display_mass_str(u.mass)}\n")
+    if !doc.active_config.is_empty() {
+        out.push_str("Active Configuration: ${doc.active_config}\n")
+    }
+
+    // Parameters (sorted by name for canonical, diff-friendly output)
+    let plist = doc.params.list()
+    plist.sort_by { a, b => a.name.cmp(b.name) }
+    out.push_str("\nParameters (${plist.len()}):\n")
+    for i in 0..plist.len() {
+        let p = plist[i]
+        let val_s = std.text.fmt_f64_fixed(p.value, 4)
+        let unit_s = p.dim.canonical_unit()
+        out.push_str("  ${p.name} = ${p.expr_src}  // = $val_s")
+        if !unit_s.is_empty() {
+            out.push_str(" $unit_s")
+        }
+        if !p.comment.is_empty() {
+            out.push_str(" (${p.comment})")
+        }
+        out.push_byte('\n')
+    }
+
+    // Sketches
+    if !doc.sketches.is_empty() {
+        out.push_str("\nSketches (${doc.sketches.len()}):\n")
+        for i in 0..doc.sketches.len() {
+            let sk = doc.sketches[i]
+            let mode = if sk.is_3d { "3D" } else { "2D" }
+            out.push_str("  [#${sk.id}] ${sk.name} ($mode, ${sk.points.len()} pts, ${sk.curves.len()} curves, ${sk.constraints.len()} constraints)\n")
+        }
+    }
+
+    // Construction Geometry
+    if !doc.construct_geoms.is_empty() {
+        out.push_str("\nConstruction Geometry (${doc.construct_geoms.len()}):\n")
+        for i in 0..doc.construct_geoms.len() {
+            let cg = doc.construct_geoms[i]
+            out.push_str("  [#${cg.id}] ${cg.name} (${cg.kind.kind_name()})\n")
+        }
+    }
+
+    // Feature Timeline
+    out.push_str("\nTimeline (${doc.features.len()} features):\n")
+    for i in 0..doc.features.len() {
+        if doc.rollback_index is .Some(rb) && rb == i {
+            out.push_str("  --- ROLLBACK MARKER ---\n")
+        }
+        let f = doc.features[i]
+        let kname = f.kind.kind_name()
+        let st = f.status.to_name()
+        out.push_str("  ${i + 1}. [#${f.id}] ${f.name} ($kname)")
+        if !f.body_name.is_empty() {
+            out.push_str(" -> ${f.body_name}")
+        }
+        out.push_str(" [$st]")
+        let kv = inspect_feature(f)
+        let details: Vec<str> = []
+        for j in 0..kv.len() {
+            let key = kv[j].0
+            let val = kv[j].1
+            if key != "id" && key != "name" && key != "kind" && key != "body_name" && key != "suppressed" && key != "status" && !val.is_empty() {
+                details.push("$key=$val")
+            }
+        }
+        if !details.is_empty() {
+            out.push_str(" { ")
+            out.push_str(std.text.join(details, ", "))
+            out.push_str(" }")
+        }
+        out.push_byte('\n')
+    }
+    if doc.rollback_index is .Some(rb) && rb >= doc.features.len() {
+        out.push_str("  --- ROLLBACK MARKER ---\n")
+    }
+
+    // Bodies
+    out.push_str("\nBodies (${doc.bodies.len()}):\n")
+    for i in 0..doc.bodies.len() {
+        let b = doc.bodies[i]
+        let mp = b.solid.mass_properties()
+        let vol_s = std.text.fmt_f64_fixed(mp.volume, 3)
+        let area_s = std.text.fmt_f64_fixed(mp.surface_area, 3)
+        out.push_str("  ${b.name}: vol=$vol_s mm3, area=$area_s mm2, material=${b.material_id}, appearance=${b.appearance.name}, faces=${b.solid.faces.len()}, edges=${b.solid.edges.len()}, valid=${fmt_bool(b.solid.is_valid)}\n")
+    }
+
+    // Configurations
+    if !doc.configs.is_empty() {
+        out.push_str("\nConfigurations (${doc.configs.len()}):\n")
+        for i in 0..doc.configs.len() {
+            let c = doc.configs[i]
+            let mark = if c.name == doc.active_config { "*" } else { "" }
+            out.push_str("  ${c.name}$mark: overrides=[")
+            for j in 0..c.param_overrides.len() {
+                if j > 0 { out.push_str(", ") }
+                out.push_str("${c.param_overrides[j].0}=${c.param_overrides[j].1}")
+            }
+            out.push_str("], suppressed=[")
+            for j in 0..c.suppressed_features.len() {
+                if j > 0 { out.push_str(", ") }
+                out.push_str("${c.suppressed_features[j]}")
+            }
+            out.push_str("]\n")
+        }
+    }
+
+    // Notes
+    if !doc.notes.is_empty() {
+        out.push_str("\nNotes (${doc.notes.len()}):\n")
+        for i in 0..doc.notes.len() {
+            let n = doc.notes[i]
+            let state = if n.resolved { "resolved" } else { "open" }
+            out.push_str("  [#${n.id}] ${n.title} [$state]: ${n.text}\n")
+        }
+    }
+
+    // Saved Views
+    if !doc.saved_views.is_empty() {
+        out.push_str("\nSaved Views (${doc.saved_views.len()}):\n")
+        for i in 0..doc.saved_views.len() {
+            let v = doc.saved_views[i]
+            let yaw_s = std.text.fmt_f64_fixed(v.yaw, 2)
+            let pitch_s = std.text.fmt_f64_fixed(v.pitch, 2)
+            let dist_s = std.text.fmt_f64_fixed(v.distance, 2)
+            out.push_str("  ${v.name}: target=${fmt_vec3_short(v.target)}, yaw=$yaw_s, pitch=$pitch_s, dist=$dist_s\n")
+        }
+    }
+
+    out.to_str() ?? ""
+}

@@ -1,0 +1,1773 @@
+/// ISO-10303-21 STEP (AP203 / AP214 / AP242) exact B-Rep exporter and importer.
+namespace bc_io_cad
+
+/// Typed error returned by CAD file parsers and importers.
+@derive(Eq, Show)
+pub struct CadIoError {
+    pub format: str
+    pub message: str
+}
+
+/// Named B-Rep solid body paired with an optional sRGB display color.
+pub struct StepBody {
+    pub name: str
+    pub solid: bc_brep.Solid
+    pub color: Option<bc_color.Rgba>
+}
+
+/// Builds a `StepBody`.
+pub fn StepBody.new(name: str, solid: bc_brep.Solid, color: Option<bc_color.Rgba>) -> StepBody {
+    StepBody { name: name.clone(), solid: solid.clone(), color }
+}
+
+/// Configuration options for ISO-10303-21 STEP export.
+pub struct StepOptions {
+    pub schema: str
+    pub product_name: str
+    pub author: str
+    pub include_colors: bool
+}
+
+/// Returns default AP214/AP242 STEP export options.
+pub fn StepOptions.default() -> StepOptions {
+    StepOptions {
+        schema: "AUTOMOTIVE_DESIGN"
+        product_name: "BloodCraft Part"
+        author: "BloodCraft"
+        include_colors: true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// STEP Writer Helpers
+// ---------------------------------------------------------------------------
+
+/// Accumulator for sequential `#id = ENTITY(...);` records.
+priv struct StepWriter {
+    priv buf: std.bytes.Bytes
+    priv next_id: u64
+}
+
+/// Appends a STEP single-quoted string with escaped quotes and backslashes.
+priv fn step_push_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_byte('\'')
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '\'' {
+            b.push_str("''")
+        } else if c == '\\' {
+            b.push_str("\\\\")
+        } else if c >= 32u8 && c <= 126u8 {
+            b.push_byte(c)
+        } else {
+            b.push_byte(' ')
+        }
+    }
+    b.push_byte('\'')
+}
+
+/// Appends a STEP boolean enum literal (`.T.` or `.F.`).
+priv fn step_push_bool(mut b: std.bytes.Bytes, v: bool) {
+    if v { b.push_str(".T.") } else { b.push_str(".F.") }
+}
+
+/// Allocates the next entity ID and appends `#id = <body>;\n`.
+priv fn sw_emit(mut w: StepWriter, body: str) -> u64 {
+    let id = w.next_id
+    w.next_id += 1
+    w.buf.push_byte('#')
+    w.buf.push_u64(id)
+    w.buf.push_str(" = ")
+    w.buf.push_str(body)
+    w.buf.push_str(";\n")
+    id
+}
+
+/// Emits a `CARTESIAN_POINT` entity in millimeters.
+priv fn sw_point(mut w: StepWriter, name: str, p: bc_math.Vec3) -> u64 {
+    let b = std.bytes.Bytes.new()
+    b.push_str("CARTESIAN_POINT(")
+    step_push_str(mut b, name)
+    b.push_str(",(")
+    bytes_push_step_real(mut b, p.x)
+    b.push_byte(',')
+    bytes_push_step_real(mut b, p.y)
+    b.push_byte(',')
+    bytes_push_step_real(mut b, p.z)
+    b.push_str("))")
+    sw_emit(mut w, bytes_into_string(move b))
+}
+
+/// Emits a `DIRECTION` entity.
+priv fn sw_dir(mut w: StepWriter, name: str, d: bc_math.Vec3) -> u64 {
+    let u = d.try_normalize() ?? bc_math.Vec3.unit_z()
+    let b = std.bytes.Bytes.new()
+    b.push_str("DIRECTION(")
+    step_push_str(mut b, name)
+    b.push_str(",(")
+    bytes_push_step_real(mut b, u.x)
+    b.push_byte(',')
+    bytes_push_step_real(mut b, u.y)
+    b.push_byte(',')
+    bytes_push_step_real(mut b, u.z)
+    b.push_str("))")
+    sw_emit(mut w, bytes_into_string(move b))
+}
+
+/// Emits an `AXIS2_PLACEMENT_3D` entity for `pl`.
+priv fn sw_axis2(mut w: StepWriter, name: str, pl: bc_math.Plane) -> u64 {
+    let pt_id = sw_point(mut w, "", pl.origin)
+    let ax_id = sw_dir(mut w, "", pl.normal)
+    let ref_id = sw_dir(mut w, "", pl.x_axis)
+    let b = std.bytes.Bytes.new()
+    b.push_str("AXIS2_PLACEMENT_3D(")
+    step_push_str(mut b, name)
+    b.push_str(",#")
+    b.push_u64(pt_id)
+    b.push_str(",#")
+    b.push_u64(ax_id)
+    b.push_str(",#")
+    b.push_u64(ref_id)
+    b.push_byte(')')
+    sw_emit(mut w, bytes_into_string(move b))
+}
+
+/// Looks up or emits a deduplicated `VERTEX_POINT` for `p` within `1e-6` mm.
+priv fn sw_vertex(
+    mut w: StepWriter,
+    mut v_pts: Vec<bc_math.Vec3>,
+    mut v_ids: Vec<u64>,
+    p: bc_math.Vec3,
+) -> u64 {
+    let tol_sq = 1.0e-12
+    for i in 0..v_pts.len() {
+        if v_pts[i].dist_sq(p) <= tol_sq {
+            return v_ids[i]
+        }
+    }
+    let cp_id = sw_point(mut w, "", p)
+    let vp_id = sw_emit(mut w, "VERTEX_POINT('',#$cp_id)")
+    v_pts.push(p)
+    v_ids.push(vp_id)
+    vp_id
+}
+
+/// Emits an `EDGE_LOOP` of linear `EDGE_CURVE` segments for closed polygon `pts`.
+priv fn sw_poly_loop(
+    mut w: StepWriter,
+    mut v_pts: Vec<bc_math.Vec3>,
+    mut v_ids: Vec<u64>,
+    pts: [bc_math.Vec3],
+) -> Option<u64> {
+    let n = pts.len()
+    if n < 3 { return .None }
+    let oe_ids = Vec.with_capacity<u64>(n)
+    for i in 0..n {
+        let p0 = pts[i]
+        let p1 = pts[(i + 1) % n]
+        let diff = p1.sub(p0)
+        let seg_len = diff.len()
+        if seg_len <= 1.0e-9 { continue }
+        let v0 = sw_vertex(mut w, mut v_pts, mut v_ids, p0)
+        let v1 = sw_vertex(mut w, mut v_pts, mut v_ids, p1)
+        let lp_id = sw_point(mut w, "", p0)
+        let ld_id = sw_dir(mut w, "", diff)
+        let vec_b = std.bytes.Bytes.new()
+        vec_b.push_str("VECTOR('',#")
+        vec_b.push_u64(ld_id)
+        vec_b.push_byte(',')
+        bytes_push_step_real(mut vec_b, 1.0)
+        vec_b.push_byte(')')
+        let vec_id = sw_emit(mut w, bytes_into_string(move vec_b))
+        let line_id = sw_emit(mut w, "LINE('',#$lp_id,#$vec_id)")
+        let ec_id = sw_emit(mut w, "EDGE_CURVE('',#$v0,#$v1,#$line_id,.T.)")
+        let oe_id = sw_emit(mut w, "ORIENTED_EDGE('',*,*,#$ec_id,.T.)")
+        oe_ids.push(oe_id)
+    }
+    if oe_ids.is_empty() { return .None }
+    let lb = std.bytes.Bytes.new()
+    lb.push_str("EDGE_LOOP('',(")
+    for i in 0..oe_ids.len() {
+        if i > 0 { lb.push_byte(',') }
+        lb.push_byte('#')
+        lb.push_u64(oe_ids[i])
+    }
+    lb.push_str("))")
+    .Some(sw_emit(mut w, bytes_into_string(move lb)))
+}
+
+/// Emits a closed circular `EDGE_LOOP` on plane `pl` with radius `radius` and orientation `sense`.
+priv fn sw_circle_loop(
+    mut w: StepWriter,
+    mut v_pts: Vec<bc_math.Vec3>,
+    mut v_ids: Vec<u64>,
+    pl: bc_math.Plane,
+    radius: f64,
+    sense: bool,
+) -> u64 {
+    let p0 = pl.origin.add(pl.x_axis.scale(radius))
+    let v0 = sw_vertex(mut w, mut v_pts, mut v_ids, p0)
+    let ax_id = sw_axis2(mut w, "", pl)
+    let cb = std.bytes.Bytes.new()
+    cb.push_str("CIRCLE('',#")
+    cb.push_u64(ax_id)
+    cb.push_byte(',')
+    bytes_push_step_real(mut cb, radius)
+    cb.push_byte(')')
+    let circ_id = sw_emit(mut w, bytes_into_string(move cb))
+    let ec_id = sw_emit(mut w, "EDGE_CURVE('',#$v0,#$v0,#$circ_id,.T.)")
+    let ob = std.bytes.Bytes.new()
+    ob.push_str("ORIENTED_EDGE('',*,*,#")
+    ob.push_u64(ec_id)
+    ob.push_byte(',')
+    step_push_bool(mut ob, sense)
+    ob.push_byte(')')
+    let oe_id = sw_emit(mut w, bytes_into_string(move ob))
+    sw_emit(mut w, "EDGE_LOOP('',(#$oe_id))")
+}
+
+/// Compresses a B-spline knot vector into `(multiplicities, unique_knots)`.
+priv fn compress_knots(knots: [f64]) -> (Vec<u64>, Vec<f64>) {
+    let mults: Vec<u64> = []
+    let uniq: Vec<f64> = []
+    for i in 0..knots.len() {
+        let k = knots[i]
+        if !uniq.is_empty() && std.f64.abs(uniq[uniq.len() - 1] - k) <= 1.0e-10 {
+            let last = mults.len() - 1
+            mults[last] = mults[last] + 1
+        } else {
+            uniq.push(k)
+            mults.push(1)
+        }
+    }
+    (mults, uniq)
+}
+
+/// Emits a `B_SPLINE_SURFACE_WITH_KNOTS` (or rational complex entity) for `ns`.
+priv fn sw_nurbs_surface(mut w: StepWriter, name: str, ns: bc_geom.NurbsSurface) -> u64 {
+    let cp_ids = Vec.with_capacity<u64>(ns.ctrl.len())
+    for i in 0..ns.ctrl.len() {
+        cp_ids.push(sw_point(mut w, "", ns.ctrl[i]))
+    }
+    let (mu, ku) = compress_knots(ns.knots_u.view_of())
+    let (mv, kv) = compress_knots(ns.knots_v.view_of())
+
+    let is_rational = for i in 0..ns.weights.len() {
+        if std.f64.abs(ns.weights[i] - 1.0) > 1.0e-9 {
+            break true
+        }
+    } else {
+        false
+    }
+
+    let b = std.bytes.Bytes.new()
+    if !is_rational {
+        b.push_str("B_SPLINE_SURFACE_WITH_KNOTS(")
+        step_push_str(mut b, name)
+        b.push_byte(',')
+        b.push_u64(ns.deg_u)
+        b.push_byte(',')
+        b.push_u64(ns.deg_v)
+        b.push_str(",(")
+        for iu in 0..ns.nu {
+            if iu > 0 { b.push_byte(',') }
+            b.push_byte('(')
+            for iv in 0..ns.nv {
+                if iv > 0 { b.push_byte(',') }
+                b.push_byte('#')
+                b.push_u64(cp_ids[iu * ns.nv + iv])
+            }
+            b.push_byte(')')
+        }
+        b.push_str("),.UNSPECIFIED.,.F.,.F.,.F.,(")
+        for i in 0..mu.len() {
+            if i > 0 { b.push_byte(',') }
+            b.push_u64(mu[i])
+        }
+        b.push_str("),(")
+        for i in 0..mv.len() {
+            if i > 0 { b.push_byte(',') }
+            b.push_u64(mv[i])
+        }
+        b.push_str("),(")
+        for i in 0..ku.len() {
+            if i > 0 { b.push_byte(',') }
+            bytes_push_step_real(mut b, ku[i])
+        }
+        b.push_str("),(")
+        for i in 0..kv.len() {
+            if i > 0 { b.push_byte(',') }
+            bytes_push_step_real(mut b, kv[i])
+        }
+        b.push_str("),.UNSPECIFIED.)")
+    } else {
+        b.push_str("(BOUNDED_SURFACE() B_SPLINE_SURFACE(")
+        b.push_u64(ns.deg_u)
+        b.push_byte(',')
+        b.push_u64(ns.deg_v)
+        b.push_str(",(")
+        for iu in 0..ns.nu {
+            if iu > 0 { b.push_byte(',') }
+            b.push_byte('(')
+            for iv in 0..ns.nv {
+                if iv > 0 { b.push_byte(',') }
+                b.push_byte('#')
+                b.push_u64(cp_ids[iu * ns.nv + iv])
+            }
+            b.push_byte(')')
+        }
+        b.push_str("),.UNSPECIFIED.,.F.,.F.,.F.) B_SPLINE_SURFACE_WITH_KNOTS((")
+        for i in 0..mu.len() {
+            if i > 0 { b.push_byte(',') }
+            b.push_u64(mu[i])
+        }
+        b.push_str("),(")
+        for i in 0..mv.len() {
+            if i > 0 { b.push_byte(',') }
+            b.push_u64(mv[i])
+        }
+        b.push_str("),(")
+        for i in 0..ku.len() {
+            if i > 0 { b.push_byte(',') }
+            bytes_push_step_real(mut b, ku[i])
+        }
+        b.push_str("),(")
+        for i in 0..kv.len() {
+            if i > 0 { b.push_byte(',') }
+            bytes_push_step_real(mut b, kv[i])
+        }
+        b.push_str("),.UNSPECIFIED.) GEOMETRIC_REPRESENTATION_ITEM() RATIONAL_B_SPLINE_SURFACE((")
+        for iu in 0..ns.nu {
+            if iu > 0 { b.push_byte(',') }
+            b.push_byte('(')
+            for iv in 0..ns.nv {
+                if iv > 0 { b.push_byte(',') }
+                let idx = iu * ns.nv + iv
+                let wt = if idx < ns.weights.len() { ns.weights[idx] } else { 1.0 }
+                bytes_push_step_real(mut b, wt)
+            }
+            b.push_byte(')')
+        }
+        b.push_str(")) REPRESENTATION_ITEM(")
+        step_push_str(mut b, name)
+        b.push_str(") SURFACE())")
+    }
+    sw_emit(mut w, bytes_into_string(move b))
+}
+
+/// Emits one `ADVANCED_FACE` entity and its surface and boundary entities.
+priv fn sw_face(
+    mut w: StepWriter,
+    mut v_pts: Vec<bc_math.Vec3>,
+    mut v_ids: Vec<u64>,
+    face: bc_brep.BRepFace,
+) -> u64 {
+    let bound_ids: Vec<u64> = []
+    let surf_id: u64 = 0
+    let same_sense = true
+
+    match face.surface {
+        .Planar(pl_raw) => {
+            let pl = if pl_raw.normal.dot(face.normal) < 0.0 { pl_raw.flip() } else { pl_raw }
+            let ax_id = sw_axis2(mut w, "", pl)
+            let pb = std.bytes.Bytes.new()
+            pb.push_str("PLANE(")
+            step_push_str(mut pb, face.name)
+            pb.push_str(",#")
+            pb.push_u64(ax_id)
+            pb.push_byte(')')
+            surf_id = sw_emit(mut w, bytes_into_string(move pb))
+
+            if sw_poly_loop(mut w, mut v_pts, mut v_ids, face.outer.view_of()) is .Some(ol_id) {
+                bound_ids.push(sw_emit(mut w, "FACE_OUTER_BOUND('',#$ol_id,.T.)"))
+            }
+            for h in 0..face.holes.len() {
+                if sw_poly_loop(mut w, mut v_pts, mut v_ids, face.holes[h].view_of()) is .Some(hl_id) {
+                    bound_ids.push(sw_emit(mut w, "FACE_BOUND('',#$hl_id,.T.)"))
+                }
+            }
+        }
+        .Cylinder(cyl) => {
+            let r = std.f64.abs(cyl.radius)
+            same_sense = cyl.radius >= 0.0
+            let ax_id = sw_axis2(mut w, "", cyl.plane)
+            let sb = std.bytes.Bytes.new()
+            sb.push_str("CYLINDRICAL_SURFACE(")
+            step_push_str(mut sb, face.name)
+            sb.push_str(",#")
+            sb.push_u64(ax_id)
+            sb.push_byte(',')
+            bytes_push_step_real(mut sb, r)
+            sb.push_byte(')')
+            surf_id = sw_emit(mut w, bytes_into_string(move sb))
+
+            let bot_loop = sw_circle_loop(mut w, mut v_pts, mut v_ids, cyl.plane, r, true)
+            bound_ids.push(sw_emit(mut w, "FACE_OUTER_BOUND('',#$bot_loop,.T.)"))
+            let top_pl = cyl.plane.offset(cyl.height)
+            let top_loop = sw_circle_loop(mut w, mut v_pts, mut v_ids, top_pl, r, false)
+            bound_ids.push(sw_emit(mut w, "FACE_BOUND('',#$top_loop,.T.)"))
+        }
+        .Cone(cone) => {
+            let h = cone.height
+            let rb = cone.radius_bottom
+            let rt = cone.radius_top
+            let (cone_pl, base_r, semi_angle) = if rt >= rb {
+                (cone.plane, rb, std.f64.atan2(rt - rb, h))
+            } else {
+                let top_origin = cone.plane.origin.add(cone.plane.normal.scale(h))
+                let flipped = bc_math.Plane {
+                    origin: top_origin
+                    normal: cone.plane.normal.neg()
+                    x_axis: cone.plane.x_axis
+                    y_axis: cone.plane.y_axis.neg()
+                }
+                (flipped, rt, std.f64.atan2(rb - rt, h))
+            }
+            let ax_id = sw_axis2(mut w, "", cone_pl)
+            let sb = std.bytes.Bytes.new()
+            sb.push_str("CONICAL_SURFACE(")
+            step_push_str(mut sb, face.name)
+            sb.push_str(",#")
+            sb.push_u64(ax_id)
+            sb.push_byte(',')
+            bytes_push_step_real(mut sb, base_r)
+            sb.push_byte(',')
+            bytes_push_step_real(mut sb, semi_angle)
+            sb.push_byte(')')
+            surf_id = sw_emit(mut w, bytes_into_string(move sb))
+
+            if rb > bc_math.DIST_TOL {
+                let bl = sw_circle_loop(mut w, mut v_pts, mut v_ids, cone.plane, rb, true)
+                bound_ids.push(sw_emit(mut w, "FACE_OUTER_BOUND('',#$bl,.T.)"))
+            } else {
+                let vp = sw_vertex(mut w, mut v_pts, mut v_ids, cone.plane.origin)
+                let vl = sw_emit(mut w, "VERTEX_LOOP('',#$vp)")
+                bound_ids.push(sw_emit(mut w, "FACE_BOUND('',#$vl,.T.)"))
+            }
+            let top_pl = cone.plane.offset(h)
+            if rt > bc_math.DIST_TOL {
+                let tl = sw_circle_loop(mut w, mut v_pts, mut v_ids, top_pl, rt, false)
+                bound_ids.push(sw_emit(mut w, "FACE_BOUND('',#$tl,.T.)"))
+            } else {
+                let vp = sw_vertex(mut w, mut v_pts, mut v_ids, top_pl.origin)
+                let vl = sw_emit(mut w, "VERTEX_LOOP('',#$vp)")
+                bound_ids.push(sw_emit(mut w, "FACE_BOUND('',#$vl,.T.)"))
+            }
+        }
+        .Sphere(sp) => {
+            let r = std.f64.abs(sp.radius)
+            same_sense = sp.radius >= 0.0
+            let sp_pl = bc_math.Plane {
+                origin: sp.center
+                normal: bc_math.Vec3.unit_z()
+                x_axis: bc_math.Vec3.unit_x()
+                y_axis: bc_math.Vec3.unit_y()
+            }
+            let ax_id = sw_axis2(mut w, "", sp_pl)
+            let sb = std.bytes.Bytes.new()
+            sb.push_str("SPHERICAL_SURFACE(")
+            step_push_str(mut sb, face.name)
+            sb.push_str(",#")
+            sb.push_u64(ax_id)
+            sb.push_byte(',')
+            bytes_push_step_real(mut sb, r)
+            sb.push_byte(')')
+            surf_id = sw_emit(mut w, bytes_into_string(move sb))
+        }
+        .Torus(tor) => {
+            let ax_id = sw_axis2(mut w, "", tor.plane)
+            let sb = std.bytes.Bytes.new()
+            sb.push_str("TOROIDAL_SURFACE(")
+            step_push_str(mut sb, face.name)
+            sb.push_str(",#")
+            sb.push_u64(ax_id)
+            sb.push_byte(',')
+            bytes_push_step_real(mut sb, tor.major_radius)
+            sb.push_byte(',')
+            bytes_push_step_real(mut sb, tor.minor_radius)
+            sb.push_byte(')')
+            surf_id = sw_emit(mut w, bytes_into_string(move sb))
+        }
+        .Nurbs(ns) => {
+            surf_id = sw_nurbs_surface(mut w, face.name, ns)
+            if sw_poly_loop(mut w, mut v_pts, mut v_ids, face.outer.view_of()) is .Some(ol_id) {
+                bound_ids.push(sw_emit(mut w, "FACE_OUTER_BOUND('',#$ol_id,.T.)"))
+            }
+        }
+    }
+
+    let fb = std.bytes.Bytes.new()
+    fb.push_str("ADVANCED_FACE(")
+    step_push_str(mut fb, face.name)
+    fb.push_str(",(")
+    for i in 0..bound_ids.len() {
+        if i > 0 { fb.push_byte(',') }
+        fb.push_byte('#')
+        fb.push_u64(bound_ids[i])
+    }
+    fb.push_str("),#")
+    fb.push_u64(surf_id)
+    fb.push_byte(',')
+    step_push_bool(mut fb, same_sense)
+    fb.push_byte(')')
+    sw_emit(mut w, bytes_into_string(move fb))
+}
+
+/// Emits AP214/AP242 `COLOUR_RGB` and `STYLED_ITEM` entities attached to `item_id`.
+priv fn sw_color_style(mut w: StepWriter, item_id: u64, rgba: bc_color.Rgba) {
+    let cb = std.bytes.Bytes.new()
+    cb.push_str("COLOUR_RGB('',")
+    bytes_push_step_real(mut cb, bc_math.clamp_f64(rgba.r.to_f64(), 0.0, 1.0))
+    cb.push_byte(',')
+    bytes_push_step_real(mut cb, bc_math.clamp_f64(rgba.g.to_f64(), 0.0, 1.0))
+    cb.push_byte(',')
+    bytes_push_step_real(mut cb, bc_math.clamp_f64(rgba.b.to_f64(), 0.0, 1.0))
+    cb.push_byte(')')
+    let col_id = sw_emit(mut w, bytes_into_string(move cb))
+    let fasc_id = sw_emit(mut w, "FILL_AREA_STYLE_COLOUR('',#$col_id)")
+    let fas_id = sw_emit(mut w, "FILL_AREA_STYLE('',(#$fasc_id))")
+    let ssfa_id = sw_emit(mut w, "SURFACE_STYLE_FILL_AREA(#$fas_id)")
+    let sss_id = sw_emit(mut w, "SURFACE_SIDE_STYLE('',(#$ssfa_id))")
+    let ssu_id = sw_emit(mut w, "SURFACE_STYLE_USAGE(.BOTH.,#$sss_id)")
+    let psa_id = sw_emit(mut w, "PRESENTATION_STYLE_ASSIGNMENT((#$ssu_id))")
+    let _ = sw_emit(mut w, "STYLED_ITEM('',(#$psa_id),#$item_id)")
+}
+
+/// Exports `bodies` to an ISO-10303-21 Part 21 STEP string in millimeters.
+pub fn export_step(bodies: [StepBody], options: StepOptions) -> str {
+    let schema = if options.schema.is_empty() { "AUTOMOTIVE_DESIGN" } else { options.schema }
+    let prod_name = if options.product_name.is_empty() { "BloodCraft Part" } else { options.product_name }
+    let author = if options.author.is_empty() { "BloodCraft" } else { options.author }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("ISO-10303-21;\n")
+    out.push_str("HEADER;\n")
+    out.push_str("FILE_DESCRIPTION(('BloodCraft STEP AP214/AP242 Export'),'2;1');\n")
+    out.push_str("FILE_NAME(")
+    step_push_str(mut out, "${prod_name}.stp")
+    out.push_str(",'2026-12-24T00:00:00',(")
+    step_push_str(mut out, author)
+    out.push_str("),('BloodCraft'),'BloodCraft STEP Writer','BloodCraft','');\n")
+    out.push_str("FILE_SCHEMA((")
+    step_push_str(mut out, schema)
+    out.push_str("));\n")
+    out.push_str("ENDSEC;\n")
+    out.push_str("DATA;\n")
+
+    let w = StepWriter { buf: out, next_id: 1u64 }
+
+    // Product, application protocol, and millimeter geometric representation context.
+    let ac_id = sw_emit(mut w, "APPLICATION_CONTEXT('automotive design')")
+    let _ = sw_emit(mut w, "APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2010,#$ac_id)")
+    let pc_id = sw_emit(mut w, "PRODUCT_CONTEXT('',#${ac_id},'mechanical')")
+
+    let prod_b = std.bytes.Bytes.new()
+    prod_b.push_str("PRODUCT(")
+    step_push_str(mut prod_b, prod_name)
+    prod_b.push_byte(',')
+    step_push_str(mut prod_b, prod_name)
+    prod_b.push_str(",'',(#")
+    prod_b.push_u64(pc_id)
+    prod_b.push_str("))")
+    let prod_id = sw_emit(mut w, bytes_into_string(move prod_b))
+
+    let pdf_id = sw_emit(mut w, "PRODUCT_DEFINITION_FORMATION('','',#$prod_id)")
+    let pdc_id = sw_emit(mut w, "PRODUCT_DEFINITION_CONTEXT('part definition',#$ac_id,'design')")
+    let pd_id = sw_emit(mut w, "PRODUCT_DEFINITION('design','',#$pdf_id,#$pdc_id)")
+    let pds_id = sw_emit(mut w, "PRODUCT_DEFINITION_SHAPE('','',#$pd_id)")
+
+    let len_u = sw_emit(mut w, "(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.))")
+    let ang_u = sw_emit(mut w, "(NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.))")
+    let sa_u = sw_emit(mut w, "(NAMED_UNIT(*) SOLID_ANGLE_UNIT() SI_UNIT($,.STERADIAN.))")
+    let unc_id = sw_emit(mut w, "UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.0E-06),#$len_u,'distance_accuracy_value','confusion accuracy')")
+    let ctx_id = sw_emit(mut w, "(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#$unc_id)) GLOBAL_UNIT_ASSIGNED_CONTEXT((#$len_u,#$ang_u,#$sa_u)) REPRESENTATION_CONTEXT('Context3D','3D Context with UNIT and UNCERTAINTY'))")
+
+    let origin_ax = sw_axis2(mut w, "Origin", bc_math.Plane.xy())
+
+    // Emit each body as MANIFOLD_SOLID_BREP or SHELL_BASED_SURFACE_MODEL.
+    let rep_items: Vec<u64> = [origin_ax]
+    for bi in 0..bodies.len() {
+        let body = bodies[bi]
+        let bname = if body.name.is_empty() { body.solid.name } else { body.name }
+        let v_pts: Vec<bc_math.Vec3> = []
+        let v_ids: Vec<u64> = []
+        let face_ids = Vec.with_capacity<u64>(body.solid.faces.len())
+        for fi in 0..body.solid.faces.len() {
+            face_ids.push(sw_face(mut w, mut v_pts, mut v_ids, body.solid.faces[fi]))
+        }
+
+        let sh_b = std.bytes.Bytes.new()
+        if body.solid.is_sheet {
+            sh_b.push_str("OPEN_SHELL(")
+        } else {
+            sh_b.push_str("CLOSED_SHELL(")
+        }
+        step_push_str(mut sh_b, bname)
+        sh_b.push_str(",(")
+        for fi in 0..face_ids.len() {
+            if fi > 0 { sh_b.push_byte(',') }
+            sh_b.push_byte('#')
+            sh_b.push_u64(face_ids[fi])
+        }
+        sh_b.push_str("))")
+        let shell_id = sw_emit(mut w, bytes_into_string(move sh_b))
+
+        let item_id = if body.solid.is_sheet {
+            let sb = std.bytes.Bytes.new()
+            sb.push_str("SHELL_BASED_SURFACE_MODEL(")
+            step_push_str(mut sb, bname)
+            sb.push_str(",(#")
+            sb.push_u64(shell_id)
+            sb.push_str("))")
+            sw_emit(mut w, bytes_into_string(move sb))
+        } else {
+            let mb = std.bytes.Bytes.new()
+            mb.push_str("MANIFOLD_SOLID_BREP(")
+            step_push_str(mut mb, bname)
+            mb.push_str(",#")
+            mb.push_u64(shell_id)
+            mb.push_byte(')')
+            sw_emit(mut w, bytes_into_string(move mb))
+        }
+
+        rep_items.push(item_id)
+        if options.include_colors {
+            if body.color is .Some(rgba) {
+                sw_color_style(mut w, item_id, rgba)
+            }
+        }
+    }
+
+    let absr_b = std.bytes.Bytes.new()
+    absr_b.push_str("ADVANCED_BREP_SHAPE_REPRESENTATION(")
+    step_push_str(mut absr_b, prod_name)
+    absr_b.push_str(",(")
+    for i in 0..rep_items.len() {
+        if i > 0 { absr_b.push_byte(',') }
+        absr_b.push_byte('#')
+        absr_b.push_u64(rep_items[i])
+    }
+    absr_b.push_str("),#")
+    absr_b.push_u64(ctx_id)
+    absr_b.push_byte(')')
+    let absr_id = sw_emit(mut w, bytes_into_string(move absr_b))
+    let _ = sw_emit(mut w, "SHAPE_DEFINITION_REPRESENTATION(#$pds_id,#$absr_id)")
+
+    w.buf.push_str("ENDSEC;\nEND-ISO-10303-21;\n")
+    bytes_into_string(move w.buf)
+}
+
+// ---------------------------------------------------------------------------
+// STEP Part 21 Lexer & AST Parser
+// ---------------------------------------------------------------------------
+
+/// Parsed value inside a STEP Part 21 parameter list.
+priv enum StepVal {
+    Ref(u64)
+    Str(str)
+    Real(f64)
+    Int(i64)
+    Enum(str)
+    Null
+    Derived
+    List(Vec<StepVal>)
+    Typed(str, Vec<StepVal>)
+}
+
+/// One parsed STEP `#id = ENTITY(args);` record.
+priv struct StepEntity {
+    priv id: u64
+    priv name: str
+    priv args: Vec<StepVal>
+    priv parts: Vec<(str, Vec<StepVal>)>
+}
+
+/// Strips `/* ... */` block comments outside `'...'` strings from STEP text.
+priv fn step_strip_comments(text: str) -> str {
+    let n = text.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    let in_str = false
+    while i < n {
+        let c = text.byte(i)
+        if in_str {
+            out.push_byte(c)
+            if c == '\'' {
+                if i + 1 < n && text.byte(i + 1) == '\'' {
+                    out.push_byte('\'')
+                    i += 2
+                    continue
+                }
+                in_str = false
+            }
+            i += 1
+        } else if c == '\'' {
+            in_str = true
+            out.push_byte(c)
+            i += 1
+        } else if c == '/' && i + 1 < n && text.byte(i + 1) == '*' {
+            i += 2
+            while i + 1 < n && !(text.byte(i) == '*' && text.byte(i + 1) == '/') {
+                i += 1
+            }
+            if i + 1 < n { i += 2 }
+            out.push_byte(' ')
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    bytes_into_string(move out)
+}
+
+/// Cursor over cleaned STEP DATA text.
+priv struct StepCursor {
+    priv s: str
+    priv pos: u64
+}
+
+priv fn sc_skip_ws(mut cur: StepCursor) {
+    let n = cur.s.len()
+    while cur.pos < n && is_ascii_ws(cur.s.byte(cur.pos)) {
+        cur.pos += 1
+    }
+}
+
+priv fn sc_peek(cur: StepCursor) -> u8 {
+    if cur.pos < cur.s.len() { cur.s.byte(cur.pos) } else { 0u8 }
+}
+
+priv fn sc_read_ident(mut cur: StepCursor) -> str {
+    let n = cur.s.len()
+    let start = cur.pos
+    while cur.pos < n {
+        let c = cur.s.byte(cur.pos)
+        if is_ascii_alpha(c) || is_ascii_digit(c) || c == '_' {
+            cur.pos += 1
+        } else {
+            break
+        }
+    }
+    let v: view str = cur.s[start..cur.pos]
+    std.text.ascii_upper_str(v.to_owned())
+}
+
+priv fn sc_read_string(mut cur: StepCursor) -> str fails { CadIoError } {
+    let n = cur.s.len()
+    if cur.pos >= n || cur.s.byte(cur.pos) != '\'' {
+        fail cad_err("STEP", "Expected single-quoted string")
+    }
+    cur.pos += 1
+    let b = std.bytes.Bytes.new()
+    while cur.pos < n {
+        let c = cur.s.byte(cur.pos)
+        if c == '\'' {
+            if cur.pos + 1 < n && cur.s.byte(cur.pos + 1) == '\'' {
+                b.push_byte('\'')
+                cur.pos += 2
+            } else {
+                cur.pos += 1
+                return bytes_into_string(move b)
+            }
+        } else if c == '\\' && cur.pos + 1 < n && cur.s.byte(cur.pos + 1) == '\\' {
+            b.push_byte('\\')
+            cur.pos += 2
+        } else {
+            b.push_byte(c)
+            cur.pos += 1
+        }
+    }
+    fail cad_err("STEP", "Unterminated STEP string literal")
+}
+
+priv fn sc_read_uint(mut cur: StepCursor) -> u64 fails { CadIoError } {
+    let n = cur.s.len()
+    let start = cur.pos
+    while cur.pos < n && is_ascii_digit(cur.s.byte(cur.pos)) {
+        cur.pos += 1
+    }
+    if cur.pos == start {
+        fail cad_err("STEP", "Expected entity number")
+    }
+    let v: view str = cur.s[start..cur.pos]
+    parse_u64_cad(v.to_owned(), "STEP")?
+}
+
+priv fn sc_read_arg_list(mut cur: StepCursor, depth: u64) -> Vec<StepVal> fails { CadIoError } {
+    if depth > 64 {
+        fail cad_err("STEP", "STEP nesting limit exceeded")
+    }
+    sc_skip_ws(mut cur)
+    if sc_peek(cur) != '(' {
+        fail cad_err("STEP", "Expected '(' for parameter list")
+    }
+    cur.pos += 1
+    let out: Vec<StepVal> = []
+    sc_skip_ws(mut cur)
+    if sc_peek(cur) == ')' {
+        cur.pos += 1
+        return out
+    }
+    while cur.pos < cur.s.len() {
+        out.push(sc_read_val(mut cur, depth + 1)?)
+        sc_skip_ws(mut cur)
+        let c = sc_peek(cur)
+        if c == ',' {
+            cur.pos += 1
+            continue
+        }
+        if c == ')' {
+            cur.pos += 1
+            return out
+        }
+        fail cad_err("STEP", "Expected ',' or ')' in STEP argument list")
+    }
+    fail cad_err("STEP", "Unterminated STEP argument list")
+}
+
+priv fn sc_read_val(mut cur: StepCursor, depth: u64) -> StepVal fails { CadIoError } {
+    if depth > 64 {
+        fail cad_err("STEP", "STEP nesting limit exceeded")
+    }
+    sc_skip_ws(mut cur)
+    let c = sc_peek(cur)
+    if c == 0u8 {
+        fail cad_err("STEP", "Unexpected end of STEP input")
+    }
+    if c == '#' {
+        cur.pos += 1
+        return .Ref(sc_read_uint(mut cur)?)
+    }
+    if c == '\'' {
+        return .Str(sc_read_string(mut cur)?)
+    }
+    if c == '$' {
+        cur.pos += 1
+        return .Null
+    }
+    if c == '*' {
+        cur.pos += 1
+        return .Derived
+    }
+    if c == '(' {
+        return .List(sc_read_arg_list(mut cur, depth + 1)?)
+    }
+    if c == '.' {
+        cur.pos += 1
+        let start = cur.pos
+        while cur.pos < cur.s.len() && cur.s.byte(cur.pos) != '.' {
+            cur.pos += 1
+        }
+        if cur.pos >= cur.s.len() {
+            fail cad_err("STEP", "Unterminated STEP enum literal")
+        }
+        let v: view str = cur.s[start..cur.pos]
+        cur.pos += 1
+        return .Enum(std.text.ascii_upper_str(v.to_owned()))
+    }
+    if is_ascii_alpha(c) || c == '_' {
+        let name = sc_read_ident(mut cur)
+        sc_skip_ws(mut cur)
+        if sc_peek(cur) == '(' {
+            let args = sc_read_arg_list(mut cur, depth + 1)?
+            return .Typed(name, args)
+        }
+        return .Enum(name)
+    }
+    // Number: integer or real (supports trailing decimal like `0.` and scientific notation).
+    let start = cur.pos
+    let is_real = false
+    if c == '+' || c == '-' {
+        cur.pos += 1
+    }
+    while cur.pos < cur.s.len() {
+        let ch = cur.s.byte(cur.pos)
+        if is_ascii_digit(ch) {
+            cur.pos += 1
+        } else if ch == '.' {
+            is_real = true
+            cur.pos += 1
+        } else if ch == 'e' || ch == 'E' || ch == 'd' || ch == 'D' {
+            is_real = true
+            cur.pos += 1
+            if cur.pos < cur.s.len() && (cur.s.byte(cur.pos) == '+' || cur.s.byte(cur.pos) == '-') {
+                cur.pos += 1
+            }
+        } else {
+            break
+        }
+    }
+    if cur.pos == start {
+        fail cad_err("STEP", "Unexpected character in STEP value")
+    }
+    let raw_v: view str = cur.s[start..cur.pos]
+    let raw = raw_v.to_owned()
+    if is_real {
+        // Normalize trailing dot like `10.` or Fortran `D` exponent for `parse_f64`.
+        let nb = std.bytes.Bytes.with_capacity(raw.len() + 2)
+        for k in 0..raw.len() {
+            let ch = raw.byte(k)
+            if ch == 'D' || ch == 'd' { nb.push_byte('e') } else { nb.push_byte(ch) }
+        }
+        if raw.byte(raw.len() - 1) == '.' {
+            nb.push_byte('0')
+        }
+        let f = parse_f64_cad(bytes_into_string(move nb), "STEP")?
+        .Real(f)
+    } else {
+        let iv = parse_i64_cad(raw, "STEP")?
+        .Int(iv)
+    }
+}
+
+/// Parses all `#id = ...;` entities from the STEP `DATA;` section.
+priv fn parse_step_entities(cleaned: str) -> (Map<u64, StepEntity>, Vec<u64>) fails { CadIoError } {
+    let upper = std.text.ascii_upper_str(cleaned)
+    if find_substr_from(upper, "ISO-10303-21", 0) is .None {
+        fail cad_err("STEP", "Missing ISO-10303-21 header")
+    }
+    let .Some(data_pos) = find_substr_from(upper, "DATA;", 0) else {
+        fail cad_err("STEP", "Missing STEP DATA; section")
+    }
+    let end_pos = find_substr_from(upper, "ENDSEC;", data_pos + 5) ?? cleaned.len()
+    let data_view: view str = cleaned[(data_pos + 5)..end_pos]
+    let cur = StepCursor { s: data_view.to_owned(), pos: 0 }
+
+    let entities: Map<u64, StepEntity> = Map.new()
+    let order: Vec<u64> = []
+
+    while cur.pos < cur.s.len() {
+        sc_skip_ws(mut cur)
+        if cur.pos >= cur.s.len() { break }
+        if sc_peek(cur) != '#' {
+            // Skip stray tokens until next ';'
+            while cur.pos < cur.s.len() && cur.s.byte(cur.pos) != ';' { cur.pos += 1 }
+            if cur.pos < cur.s.len() { cur.pos += 1 }
+            continue
+        }
+        cur.pos += 1
+        let id = sc_read_uint(mut cur)?
+        sc_skip_ws(mut cur)
+        if sc_peek(cur) != '=' {
+            fail cad_err("STEP", "Expected '=' after #$id")
+        }
+        cur.pos += 1
+        sc_skip_ws(mut cur)
+
+        if sc_peek(cur) == '(' {
+            // Complex entity instance: `( ENT1(...) ENT2(...) )`.
+            cur.pos += 1
+            let parts: Vec<(str, Vec<StepVal>)> = []
+            while cur.pos < cur.s.len() {
+                sc_skip_ws(mut cur)
+                if sc_peek(cur) == ')' {
+                    cur.pos += 1
+                    break
+                }
+                let sub_name = sc_read_ident(mut cur)
+                let sub_args = sc_read_arg_list(mut cur, 1)?
+                parts.push((move sub_name, move sub_args))
+            }
+            sc_skip_ws(mut cur)
+            if sc_peek(cur) == ';' { cur.pos += 1 }
+            let ent = StepEntity { id, name: "COMPLEX", args: [], parts }
+            let _ = entities.insert(id, move ent)
+            order.push(id)
+        } else {
+            let name = sc_read_ident(mut cur)
+            let args = sc_read_arg_list(mut cur, 1)?
+            sc_skip_ws(mut cur)
+            if sc_peek(cur) == ';' { cur.pos += 1 }
+            let ent = StepEntity { id, name, args, parts: [] }
+            let _ = entities.insert(id, move ent)
+            order.push(id)
+        }
+    }
+    (entities, order)
+}
+
+// ---------------------------------------------------------------------------
+// STEP AST Value Accessors
+// ---------------------------------------------------------------------------
+
+priv fn sv_ref(v: StepVal) -> Option<u64> {
+    match v { .Ref(id) => .Some(id), _ => .None }
+}
+
+priv fn sv_str(v: StepVal) -> Option<str> {
+    match v { .Str(s) => .Some(s.clone()), _ => .None }
+}
+
+priv fn sv_f64(v: StepVal) -> Option<f64> {
+    match v {
+        .Real(r) => .Some(r)
+        .Int(i) => .Some(i.to_f64())
+        _ => .None
+    }
+}
+
+priv fn sv_u64(v: StepVal) -> Option<u64> {
+    match v {
+        .Int(i) => if i >= 0 { .Some(i.to_u64()) } else { .None }
+        .Real(r) => if r >= 0.0 { .Some(r.to_u64()) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn sv_bool(v: StepVal, fallback: bool) -> bool {
+    match v {
+        .Enum(e) => {
+            if e == "T" || e == "TRUE" { true }
+            else if e == "F" || e == "FALSE" { false }
+            else { fallback }
+        }
+        _ => fallback
+    }
+}
+
+priv fn sv_list_refs(v: StepVal) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if v is .List(items) {
+        for i in 0..items.len() {
+            if items[i] is .Ref(id) { out.push(id) }
+        }
+    }
+    out
+}
+
+priv fn sv_vec3(v: StepVal) -> Option<bc_math.Vec3> {
+    if v is .List(items) {
+        if items.len() >= 3 {
+            let x = sv_f64(items[0])?
+            let y = sv_f64(items[1])?
+            let z = sv_f64(items[2])?
+            return .Some(bc_math.Vec3.new(x, y, z))
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// STEP Geometry & Topology Reconstruction
+// ---------------------------------------------------------------------------
+
+/// Detects the length scale factor to convert STEP coordinates into millimeters.
+priv fn step_detect_unit_scale(entities: Map<u64, StepEntity>, order: [u64]) -> f64 {
+    for i in 0..order.len() {
+        let .Some(ent) = entities.get_view(order[i]) else { continue }
+        if ent.name == "CONVERSION_BASED_UNIT" && !ent.args.is_empty() {
+            if sv_str(ent.args[0]) is .Some(uname) {
+                let u = std.text.ascii_upper_str(uname)
+                if u == "INCH" || u == "INCHES" { return 25.4 }
+                if u == "FOOT" || u == "FEET" { return 304.8 }
+            }
+        }
+        if ent.name == "COMPLEX" {
+            let is_len = false
+            let prefix = ""
+            let unit = ""
+            for p in 0..ent.parts.len() {
+                let (pn, pa) = ent.parts[p]
+                if pn == "LENGTH_UNIT" { is_len = true }
+                if pn == "SI_UNIT" && pa.len() >= 2 {
+                    if pa[0] is .Enum(ep) { prefix = ep.clone() }
+                    if pa[1] is .Enum(eu) { unit = eu.clone() }
+                }
+            }
+            if is_len && unit == "METRE" {
+                if prefix == "MILLI" { return 1.0 }
+                if prefix == "CENTI" { return 10.0 }
+                if prefix == "MICRO" { return 0.001 }
+                if prefix.is_empty() { return 1000.0 }
+            }
+        }
+    }
+    1.0
+}
+
+/// Resolves a `COLOUR_RGB` or `DRAUGHTING_PRE_DEFINED_COLOUR` entity to `Rgba`.
+priv fn step_resolve_color(entities: Map<u64, StepEntity>, id: u64, depth: u64) -> Option<bc_color.Rgba> {
+    if depth > 12 { return .None }
+    let ent = entities.get_cloned(id)?
+    if ent.name == "COLOUR_RGB" && ent.args.len() >= 4 {
+        let r = sv_f64(ent.args[1])?
+        let g = sv_f64(ent.args[2])?
+        let b = sv_f64(ent.args[3])?
+        return .Some(bc_color.from_rgb(
+            bc_math.clamp_f64(r, 0.0, 1.0).to_f32(),
+            bc_math.clamp_f64(g, 0.0, 1.0).to_f32(),
+            bc_math.clamp_f64(b, 0.0, 1.0).to_f32(),
+        ))
+    }
+    if ent.name == "DRAUGHTING_PRE_DEFINED_COLOUR" && !ent.args.is_empty() {
+        if sv_str(ent.args[0]) is .Some(cn) {
+            let low = std.text.ascii_lower_str(cn)
+            if low == "red" { return .Some(bc_color.from_rgb(1.0, 0.0, 0.0)) }
+            if low == "green" { return .Some(bc_color.from_rgb(0.0, 1.0, 0.0)) }
+            if low == "blue" { return .Some(bc_color.from_rgb(0.0, 0.0, 1.0)) }
+            if low == "yellow" { return .Some(bc_color.from_rgb(1.0, 1.0, 0.0)) }
+            if low == "white" { return .Some(bc_color.from_rgb(1.0, 1.0, 1.0)) }
+            if low == "black" { return .Some(bc_color.from_rgb(0.0, 0.0, 0.0)) }
+            if low == "cyan" { return .Some(bc_color.from_rgb(0.0, 1.0, 1.0)) }
+            if low == "magenta" { return .Some(bc_color.from_rgb(1.0, 0.0, 1.0)) }
+        }
+    }
+    // Follow nested style references (PRESENTATION_STYLE_ASSIGNMENT, SURFACE_STYLE_USAGE, etc.).
+    for i in 0..ent.args.len() {
+        match ent.args[i] {
+            .Ref(r) => {
+                if step_resolve_color(entities, r, depth + 1) is .Some(c) { return .Some(c) }
+            }
+            .List(items) => {
+                for k in 0..items.len() {
+                    if items[k] is .Ref(r) {
+                        if step_resolve_color(entities, r, depth + 1) is .Some(c) { return .Some(c) }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    .None
+}
+
+/// Builds a map from STEP item entity IDs to their assigned `Rgba` color from `STYLED_ITEM`.
+priv fn step_build_color_map(entities: Map<u64, StepEntity>, order: [u64]) -> Map<u64, bc_color.Rgba> {
+    let cmap: Map<u64, bc_color.Rgba> = Map.new()
+    for i in 0..order.len() {
+        let .Some(ent) = entities.get_cloned(order[i]) else { continue }
+        if ent.name == "STYLED_ITEM" && ent.args.len() >= 3 {
+            let .Some(target_id) = sv_ref(ent.args[2]) else { continue }
+            let style_refs = sv_list_refs(ent.args[1])
+            for k in 0..style_refs.len() {
+                if step_resolve_color(entities, style_refs[k], 0) is .Some(c) {
+                    let _ = cmap.insert(target_id, c)
+                    break
+                }
+            }
+        }
+    }
+    cmap
+}
+
+/// Resolves a `CARTESIAN_POINT` entity to `Vec3` in millimeters.
+priv fn step_get_point(entities: Map<u64, StepEntity>, id: u64, scale: f64) -> Option<bc_math.Vec3> {
+    let ent = entities.get_cloned(id)?
+    if ent.name == "CARTESIAN_POINT" && ent.args.len() >= 2 {
+        let p = sv_vec3(ent.args[1])?
+        return .Some(p.scale(scale))
+    }
+    if ent.name == "VERTEX_POINT" && ent.args.len() >= 2 {
+        let pid = sv_ref(ent.args[1])?
+        return step_get_point(entities, pid, scale)
+    }
+    .None
+}
+
+/// Resolves a `DIRECTION` entity to a unit `Vec3`.
+priv fn step_get_dir(entities: Map<u64, StepEntity>, id: u64) -> Option<bc_math.Vec3> {
+    let ent = entities.get_cloned(id)?
+    if ent.name == "DIRECTION" && ent.args.len() >= 2 {
+        let v = sv_vec3(ent.args[1])?
+        return v.try_normalize()
+    }
+    .None
+}
+
+/// Resolves an `AXIS2_PLACEMENT_3D` entity to a right-handed `bc_math.Plane`.
+priv fn step_get_axis2(entities: Map<u64, StepEntity>, id: u64, scale: f64) -> Option<bc_math.Plane> {
+    let ent = entities.get_cloned(id)?
+    if ent.name != "AXIS2_PLACEMENT_3D" || ent.args.len() < 2 { return .None }
+    let orig_id = sv_ref(ent.args[1])?
+    let origin = step_get_point(entities, orig_id, scale)?
+    let z_dir = if ent.args.len() >= 3 {
+        match sv_ref(ent.args[2]) {
+            .Some(did) => step_get_dir(entities, did) ?? bc_math.Vec3.unit_z()
+            .None => bc_math.Vec3.unit_z()
+        }
+    } else {
+        bc_math.Vec3.unit_z()
+    }
+    let ref_opt: Option<bc_math.Vec3> = if ent.args.len() >= 4 {
+        match sv_ref(ent.args[3]) {
+            .Some(rid) => step_get_dir(entities, rid)
+            .None => .None
+        }
+    } else {
+        .None
+    }
+    let x_dir = match ref_opt {
+        .Some(rd) => {
+            let proj = rd.sub(z_dir.scale(rd.dot(z_dir)))
+            proj.try_normalize() ?? bc_math.Plane.from_origin_normal(origin, z_dir).x_axis
+        }
+        .None => bc_math.Plane.from_origin_normal(origin, z_dir).x_axis
+    }
+    let y_dir = z_dir.cross(x_dir).normalize()
+    .Some(bc_math.Plane { origin, normal: z_dir, x_axis: x_dir, y_axis: y_dir })
+}
+
+/// Samples points along a STEP `EDGE_CURVE` oriented according to `oe_sense`.
+priv fn step_sample_edge_curve(
+    entities: Map<u64, StepEntity>,
+    ec_id: u64,
+    oe_sense: bool,
+    scale: f64,
+) -> Vec<bc_math.Vec3> {
+    let .Some(ec) = entities.get_view(ec_id) else { return [] }
+    if ec.name != "EDGE_CURVE" || ec.args.len() < 5 { return [] }
+    let p_start = match sv_ref(ec.args[1]) {
+        .Some(vid) => step_get_point(entities, vid, scale) ?? bc_math.Vec3.zero()
+        .None => bc_math.Vec3.zero()
+    }
+    let p_end = match sv_ref(ec.args[2]) {
+        .Some(vid) => step_get_point(entities, vid, scale) ?? p_start
+        .None => p_start
+    }
+    let curve_sense = sv_bool(ec.args[4], true)
+    let pts: Vec<bc_math.Vec3> = []
+
+    if sv_ref(ec.args[3]) is .Some(cid) {
+        if entities.get_view(cid) is .Some(cent) {
+            if cent.name == "CIRCLE" && cent.args.len() >= 3 {
+                if sv_ref(cent.args[1]) is .Some(ax_id) {
+                    if step_get_axis2(entities, ax_id, scale) is .Some(cpl) {
+                        let r = (sv_f64(cent.args[2]) ?? 0.0) * scale
+                        if r > bc_math.DIST_TOL {
+                            let is_full = p_start.dist(p_end) <= 1.0e-5
+                            let segs: u64 = 48
+                            if is_full {
+                                let p0_2d = cpl.project_to_2d(p_start)
+                                let a0 = std.f64.atan2(p0_2d.y, p0_2d.x)
+                                let dir_s = if curve_sense { 1.0 } else { -1.0 }
+                                for k in 0..segs {
+                                    let ang = a0 + dir_s * std.f64.TAU * (k.to_f64() / segs.to_f64())
+                                    let (sa, ca) = std.f64.sin_cos(ang)
+                                    pts.push(cpl.unproject_2d(bc_math.Vec2.new(r * ca, r * sa)))
+                                }
+                            } else {
+                                let s2 = cpl.project_to_2d(p_start)
+                                let e2 = cpl.project_to_2d(p_end)
+                                let a0 = std.f64.atan2(s2.y, s2.x)
+                                let a1 = std.f64.atan2(e2.y, e2.x)
+                                let delta = a1 - a0
+                                if curve_sense {
+                                    while delta <= 0.0 { delta += std.f64.TAU }
+                                } else {
+                                    while delta >= 0.0 { delta -= std.f64.TAU }
+                                }
+                                let steps = std.f64.ceil(std.f64.abs(delta) / (std.f64.TAU / 48.0)).to_u64()
+                                let n_st = if steps < 2 { 2 } else { steps }
+                                for k in 0..n_st {
+                                    let ang = a0 + delta * (k.to_f64() / n_st.to_f64())
+                                    let (sa, ca) = std.f64.sin_cos(ang)
+                                    pts.push(cpl.unproject_2d(bc_math.Vec2.new(r * ca, r * sa)))
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if cent.name == "B_SPLINE_CURVE_WITH_KNOTS" && cent.args.len() >= 3 {
+                let cp_refs = sv_list_refs(cent.args[2])
+                for k in 0..cp_refs.len() {
+                    if step_get_point(entities, cp_refs[k], scale) is .Some(pt) {
+                        pts.push(pt)
+                    }
+                }
+            }
+        }
+    }
+
+    if pts.is_empty() {
+        pts.push(p_start)
+        pts.push(p_end)
+    }
+
+    if !oe_sense {
+        reverse_vec3_loop(mut pts)
+    }
+    pts
+}
+
+/// Extracts a closed 3D vertex loop from an `EDGE_LOOP` or `VERTEX_LOOP`.
+priv fn step_extract_loop(
+    entities: Map<u64, StepEntity>,
+    loop_id: u64,
+    scale: f64,
+) -> Vec<bc_math.Vec3> {
+    let .Some(lent) = entities.get_cloned(loop_id) else { return [] }
+    if lent.name == "VERTEX_LOOP" && lent.args.len() >= 2 {
+        if sv_ref(lent.args[1]) is .Some(vid) {
+            if step_get_point(entities, vid, scale) is .Some(pt) {
+                return [pt]
+            }
+        }
+        return []
+    }
+    if lent.name != "EDGE_LOOP" || lent.args.len() < 2 { return [] }
+    let oe_refs = sv_list_refs(lent.args[1])
+    let pts: Vec<bc_math.Vec3> = []
+    for i in 0..oe_refs.len() {
+        let .Some(oe) = entities.get_view(oe_refs[i]) else { continue }
+        if oe.name == "ORIENTED_EDGE" && oe.args.len() >= 5 {
+            let .Some(ec_id) = sv_ref(oe.args[3]) else { continue }
+            let oe_sense = sv_bool(oe.args[4], true)
+            let seg = step_sample_edge_curve(entities, ec_id, oe_sense, scale)
+            let take = if oe_refs.len() == 1 { seg.len() } else if seg.len() > 1 { seg.len() - 1 } else { seg.len() }
+            for k in 0..take {
+                pts.push(seg[k])
+            }
+        } else if oe.name == "EDGE_CURVE" {
+            let seg = step_sample_edge_curve(entities, oe_refs[i], true, scale)
+            let take = if oe_refs.len() == 1 { seg.len() } else if seg.len() > 1 { seg.len() - 1 } else { seg.len() }
+            for k in 0..take {
+                pts.push(seg[k])
+            }
+        }
+    }
+    clean_polygon_loop(pts.view_of(), 1.0e-6)
+}
+
+/// Expands STEP `(multiplicities, unique_knots)` into a flat knot vector.
+priv fn expand_knots(mults: [u64], uniq: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let n = if mults.len() < uniq.len() { mults.len() } else { uniq.len() }
+    for i in 0..n {
+        for _ in 0..mults[i] {
+            out.push(uniq[i])
+        }
+    }
+    out
+}
+
+/// Reconstructs a `bc_geom.NurbsSurface` from a STEP B-spline surface entity.
+priv fn step_extract_nurbs_surface(
+    entities: Map<u64, StepEntity>,
+    surf: StepEntity,
+    scale: f64,
+) -> Option<bc_geom.NurbsSurface> {
+    let deg_u: u64 = 1
+    let deg_v: u64 = 1
+    let cp_rows_val: Option<StepVal> = .None
+    let mu_val: Option<StepVal> = .None
+    let mv_val: Option<StepVal> = .None
+    let ku_val: Option<StepVal> = .None
+    let kv_val: Option<StepVal> = .None
+    let wt_rows_val: Option<StepVal> = .None
+
+    if surf.name == "B_SPLINE_SURFACE_WITH_KNOTS" && surf.args.len() >= 12 {
+        deg_u = sv_u64(surf.args[1])?
+        deg_v = sv_u64(surf.args[2])?
+        cp_rows_val = .Some(surf.args[3].clone())
+        mu_val = .Some(surf.args[8].clone())
+        mv_val = .Some(surf.args[9].clone())
+        ku_val = .Some(surf.args[10].clone())
+        kv_val = .Some(surf.args[11].clone())
+    } else if surf.name == "COMPLEX" {
+        for p in 0..surf.parts.len() {
+            let (pn, pa) = surf.parts[p]
+            if pn == "B_SPLINE_SURFACE" && pa.len() >= 3 {
+                deg_u = sv_u64(pa[0]) ?? 1
+                deg_v = sv_u64(pa[1]) ?? 1
+                cp_rows_val = .Some(pa[2].clone())
+            } else if pn == "B_SPLINE_SURFACE_WITH_KNOTS" && pa.len() >= 4 {
+                mu_val = .Some(pa[0].clone())
+                mv_val = .Some(pa[1].clone())
+                ku_val = .Some(pa[2].clone())
+                kv_val = .Some(pa[3].clone())
+            } else if pn == "RATIONAL_B_SPLINE_SURFACE" && !pa.is_empty() {
+                wt_rows_val = .Some(pa[0].clone())
+            }
+        }
+    } else {
+        return .None
+    }
+
+    let .Some(.List(rows)) = cp_rows_val else { return .None }
+    let nu = rows.len()
+    if nu == 0 { return .None }
+    let nv: u64 = 0
+    let ctrl: Vec<bc_math.Vec3> = []
+    for iu in 0..nu {
+        let refs = sv_list_refs(rows[iu])
+        if iu == 0 { nv = refs.len() }
+        if refs.len() != nv || nv == 0 { return .None }
+        for iv in 0..nv {
+            ctrl.push(step_get_point(entities, refs[iv], scale) ?? bc_math.Vec3.zero())
+        }
+    }
+
+    let mu: Vec<u64> = []
+    if mu_val is .Some(.List(items)) {
+        for i in 0..items.len() { mu.push(sv_u64(items[i]) ?? 1) }
+    }
+    let mv: Vec<u64> = []
+    if mv_val is .Some(.List(items)) {
+        for i in 0..items.len() { mv.push(sv_u64(items[i]) ?? 1) }
+    }
+    let ku: Vec<f64> = []
+    if ku_val is .Some(.List(items)) {
+        for i in 0..items.len() { ku.push(sv_f64(items[i]) ?? 0.0) }
+    }
+    let kv: Vec<f64> = []
+    if kv_val is .Some(.List(items)) {
+        for i in 0..items.len() { kv.push(sv_f64(items[i]) ?? 0.0) }
+    }
+    let knots_u = expand_knots(mu.view_of(), ku.view_of())
+    let knots_v = expand_knots(mv.view_of(), kv.view_of())
+
+    let weights: Vec<f64> = []
+    if wt_rows_val is .Some(.List(wrows)) {
+        for iu in 0..wrows.len() {
+            if wrows[iu] is .List(wcols) {
+                for iv in 0..wcols.len() {
+                    weights.push(sv_f64(wcols[iv]) ?? 1.0)
+                }
+            }
+        }
+    }
+    if weights.len() != ctrl.len() {
+        weights = Vec.filled<f64>(ctrl.len(), 1.0)
+    }
+
+    .Some(bc_geom.NurbsSurface {
+        deg_u
+        deg_v
+        knots_u
+        knots_v
+        nu
+        nv
+        ctrl
+        weights
+    })
+}
+
+/// Reconstructs one `bc_brep.BRepFace` from a STEP `ADVANCED_FACE` entity.
+priv fn step_reconstruct_face(
+    entities: Map<u64, StepEntity>,
+    face_id: u64,
+    fid: u32,
+    scale: f64,
+) -> Option<bc_brep.BRepFace> {
+    let fent = entities.get_cloned(face_id)?
+    if fent.name != "ADVANCED_FACE" && fent.name != "FACE_SURFACE" { return .None }
+    if fent.args.len() < 4 { return .None }
+
+    let fname_raw = sv_str(fent.args[0]) ?? ""
+    let fname = if fname_raw.is_empty() { "face_$fid" } else { fname_raw }
+    let bound_refs = sv_list_refs(fent.args[1])
+    let surf_ref = sv_ref(fent.args[2])?
+    let face_sense = sv_bool(fent.args[3], true)
+    let surf = entities.get_cloned(surf_ref)?
+
+    // Collect outer bound and inner hole bounds.
+    let outer_loop: Vec<bc_math.Vec3> = []
+    let hole_loops: Vec<Vec<bc_math.Vec3>> = []
+    let all_bound_pts: Vec<bc_math.Vec3> = []
+
+    for bi in 0..bound_refs.len() {
+        let .Some(bent) = entities.get_view(bound_refs[bi]) else { continue }
+        if bent.args.len() < 3 { continue }
+        let .Some(lid) = sv_ref(bent.args[1]) else { continue }
+        let b_sense = sv_bool(bent.args[2], true)
+        let pts = step_extract_loop(entities, lid, scale)
+        if !b_sense { reverse_vec3_loop(mut pts) }
+        for k in 0..pts.len() { all_bound_pts.push(pts[k]) }
+        if bent.name == "FACE_OUTER_BOUND" && outer_loop.is_empty() {
+            outer_loop = pts
+        } else if pts.len() >= 3 {
+            hole_loops.push(move pts)
+        }
+    }
+
+    // If no explicit FACE_OUTER_BOUND was given, pick the loop with largest area as outer.
+    if outer_loop.is_empty() && !hole_loops.is_empty() {
+        let best_i: u64 = 0
+        let best_a: f64 = -1.0
+        for i in 0..hole_loops.len() {
+            let (a, _, _) = polygon_3d_props(hole_loops[i].view_of())
+            if a > best_a {
+                best_a = a
+                best_i = i
+            }
+        }
+        outer_loop = hole_loops[best_i].clone()
+        let rem: Vec<Vec<bc_math.Vec3>> = []
+        for i in 0..hole_loops.len() {
+            if i != best_i { rem.push(hole_loops[i].clone()) }
+        }
+        hole_loops = rem
+    }
+
+    if surf.name == "PLANE" && surf.args.len() >= 2 {
+        let ax_id = sv_ref(surf.args[1])?
+        let pl_raw = step_get_axis2(entities, ax_id, scale)?
+        let pl = if face_sense { pl_raw } else { pl_raw.flip() }
+        if outer_loop.len() < 3 { return .None }
+        return .Some(make_planar_brep_face(fid, fname, outer_loop, hole_loops, .Some(pl.normal)))
+    }
+
+    if surf.name == "CYLINDRICAL_SURFACE" && surf.args.len() >= 3 {
+        let ax_id = sv_ref(surf.args[1])?
+        let pl = step_get_axis2(entities, ax_id, scale)?
+        let r_abs = (sv_f64(surf.args[2]) ?? 1.0) * scale
+        let z_min = std.f64.INFINITY
+        let z_max = std.f64.NEG_INFINITY
+        for k in 0..all_bound_pts.len() {
+            let z = all_bound_pts[k].sub(pl.origin).dot(pl.normal)
+            if z < z_min { z_min = z }
+            if z > z_max { z_max = z }
+        }
+        let (base_z, height): (f64, f64) = if std.f64.is_finite(z_min) && z_max > z_min + bc_math.DIST_TOL {
+            (z_min, z_max - z_min)
+        } else {
+            (0.0, 1.0)
+        }
+        let base_pl = pl.offset(base_z)
+        let signed_r = if face_sense { r_abs } else { -r_abs }
+        let cyl = bc_geom.CylinderSurf.new(base_pl, signed_r, height)
+        return .Some(bc_brep.BRepFace {
+            id: fid
+            name: fname
+            kind: .Cylindrical
+            surface: .Cylinder(cyl)
+            outer: outer_loop
+            holes: []
+            normal: if face_sense { base_pl.x_axis } else { base_pl.x_axis.neg() }
+            area: std.f64.TAU * r_abs * height
+            center: base_pl.origin.add(base_pl.normal.scale(0.5 * height))
+            cyl_origin: .Some(base_pl.origin)
+            cyl_axis: .Some(base_pl.normal)
+            cyl_radius: .Some(r_abs)
+        })
+    }
+
+    if surf.name == "CONICAL_SURFACE" && surf.args.len() >= 4 {
+        let ax_id = sv_ref(surf.args[1])?
+        let pl = step_get_axis2(entities, ax_id, scale)?
+        let base_r = (sv_f64(surf.args[2]) ?? 0.0) * scale
+        let semi_angle = sv_f64(surf.args[3]) ?? 0.0
+        let z_min = std.f64.INFINITY
+        let z_max = std.f64.NEG_INFINITY
+        for k in 0..all_bound_pts.len() {
+            let z = all_bound_pts[k].sub(pl.origin).dot(pl.normal)
+            if z < z_min { z_min = z }
+            if z > z_max { z_max = z }
+        }
+        let (z0, z1): (f64, f64) = if std.f64.is_finite(z_min) && z_max > z_min + bc_math.DIST_TOL {
+            (z_min, z_max)
+        } else {
+            (0.0, 1.0)
+        }
+        let tan_a = std.f64.tan(semi_angle)
+        let r0 = std.f64.max(0.0, base_r + z0 * tan_a)
+        let r1 = std.f64.max(0.0, base_r + z1 * tan_a)
+        let h = z1 - z0
+        let base_pl = pl.offset(z0)
+        let cone = bc_geom.ConeSurf.new(base_pl, r0, r1, h)
+        let cone_n = cone.normal(0.0, 0.5 * h)
+        let slant = std.f64.hypot(r0 - r1, h)
+        return .Some(bc_brep.BRepFace {
+            id: fid
+            name: fname
+            kind: .Conical
+            surface: .Cone(cone)
+            outer: outer_loop
+            holes: []
+            normal: cone_n
+            area: std.f64.PI * (r0 + r1) * slant
+            center: base_pl.origin.add(base_pl.normal.scale(0.5 * h))
+            cyl_origin: .Some(base_pl.origin)
+            cyl_axis: .Some(base_pl.normal)
+            cyl_radius: .Some(std.f64.max(r0, r1))
+        })
+    }
+
+    if surf.name == "SPHERICAL_SURFACE" && surf.args.len() >= 3 {
+        let ax_id = sv_ref(surf.args[1])?
+        let pl = step_get_axis2(entities, ax_id, scale)?
+        let r = (sv_f64(surf.args[2]) ?? 1.0) * scale
+        let sp = bc_geom.SphereSurf.new(pl.origin, if face_sense { r } else { -r })
+        return .Some(bc_brep.BRepFace {
+            id: fid
+            name: fname
+            kind: .Spherical
+            surface: .Sphere(sp)
+            outer: outer_loop
+            holes: []
+            normal: bc_math.Vec3.unit_z()
+            area: 4.0 * std.f64.PI * r * r
+            center: pl.origin
+            cyl_origin: .Some(pl.origin)
+            cyl_axis: .None
+            cyl_radius: .Some(r)
+        })
+    }
+
+    if surf.name == "TOROIDAL_SURFACE" && surf.args.len() >= 4 {
+        let ax_id = sv_ref(surf.args[1])?
+        let pl = step_get_axis2(entities, ax_id, scale)?
+        let r_maj = (sv_f64(surf.args[2]) ?? 2.0) * scale
+        let r_min = (sv_f64(surf.args[3]) ?? 1.0) * scale
+        let tor = bc_geom.TorusSurf.new(pl, r_maj, r_min)
+        return .Some(bc_brep.BRepFace {
+            id: fid
+            name: fname
+            kind: .Toroidal
+            surface: .Torus(tor)
+            outer: outer_loop
+            holes: []
+            normal: pl.normal
+            area: 4.0 * std.f64.PI * std.f64.PI * r_maj * r_min
+            center: pl.origin
+            cyl_origin: .Some(pl.origin)
+            cyl_axis: .Some(pl.normal)
+            cyl_radius: .Some(r_min)
+        })
+    }
+
+    if step_extract_nurbs_surface(entities, surf, scale) is .Some(ns) {
+        let (u0, u1) = ns.domain_u()
+        let (v0, v1) = ns.domain_v()
+        let um = 0.5 * (u0 + u1)
+        let vm = 0.5 * (v0 + v1)
+        let n_mid = ns.normal(um, vm)
+        let c_mid = ns.eval(um, vm)
+        return .Some(bc_brep.BRepFace {
+            id: fid
+            name: fname
+            kind: .Freeform
+            surface: .Nurbs(ns)
+            outer: outer_loop
+            holes: []
+            normal: n_mid
+            area: 0.0
+            center: c_mid
+            cyl_origin: .None
+            cyl_axis: .None
+            cyl_radius: .None
+        })
+    }
+
+    .None
+}
+
+/// Reconstructs all faces inside a STEP shell entity and collects optional face colors.
+priv fn step_reconstruct_shell_faces(
+    entities: Map<u64, StepEntity>,
+    cmap: Map<u64, bc_color.Rgba>,
+    shell_id: u64,
+    scale: f64,
+    mut next_fid: u32,
+) -> (Vec<bc_brep.BRepFace>, Option<bc_color.Rgba>) {
+    let .Some(shent) = entities.get_cloned(shell_id) else { return ([], .None) }
+    if shent.args.len() < 2 { return ([], .None) }
+    let face_refs = sv_list_refs(shent.args[1])
+    let faces: Vec<bc_brep.BRepFace> = []
+    let color: Option<bc_color.Rgba> = cmap.get_cloned(shell_id)
+    for i in 0..face_refs.len() {
+        let fref = face_refs[i]
+        if color is .None {
+            if cmap.get_cloned(fref) is .Some(fc) { color = .Some(fc) }
+        }
+        if step_reconstruct_face(entities, fref, next_fid, scale) is .Some(f) {
+            faces.push(move f)
+            next_fid += 1
+        }
+    }
+    (faces, color)
+}
+
+/// Imports ISO-10303-21 STEP text into exact `bc_brep.Solid` bodies with optional colors.
+pub fn import_step(text: str) -> Vec<StepBody> fails { CadIoError } {
+    let trimmed: view str = text.trim_view()
+    if trimmed.is_empty() {
+        fail cad_err("STEP", "STEP input is empty")
+    }
+    let cleaned = step_strip_comments(text)
+    let (entities, order) = parse_step_entities(cleaned)?
+    let scale = step_detect_unit_scale(entities, order.view_of())
+    let cmap = step_build_color_map(entities, order.view_of())
+
+    let bodies: Vec<StepBody> = []
+    let used_shells: Set<u64> = Set.new()
+
+    // First pass: MANIFOLD_SOLID_BREP, BREP_WITH_VOIDS, and SHELL_BASED_SURFACE_MODEL.
+    for i in 0..order.len() {
+        let eid = order[i]
+        let .Some(ent) = entities.get_cloned(eid) else { continue }
+        if ent.name == "MANIFOLD_SOLID_BREP" && ent.args.len() >= 2 {
+            let .Some(sh_id) = sv_ref(ent.args[1]) else { continue }
+            let _ = used_shells.insert(sh_id)
+            let bname_raw = sv_str(ent.args[0]) ?? ""
+            let bname = if bname_raw.is_empty() { "step_body_${bodies.len()}" } else { bname_raw }
+            let next_fid: u32 = 0
+            let (faces, sh_color) = step_reconstruct_shell_faces(entities, cmap, sh_id, scale, mut next_fid)
+            if faces.is_empty() { continue }
+            let color: Option<bc_color.Rgba> = match cmap.get_cloned(eid) {
+                .Some(c) => .Some(c)
+                .None => sh_color
+            }
+            let solid = build_imported_solid(bname, move faces, false)
+            bodies.push(StepBody { name: bname, solid, color })
+        } else if ent.name == "BREP_WITH_VOIDS" && ent.args.len() >= 3 {
+            let .Some(outer_sh) = sv_ref(ent.args[1]) else { continue }
+            let _ = used_shells.insert(outer_sh)
+            let bname_raw = sv_str(ent.args[0]) ?? ""
+            let bname = if bname_raw.is_empty() { "step_body_${bodies.len()}" } else { bname_raw }
+            let next_fid: u32 = 0
+            let (faces, sh_color) = step_reconstruct_shell_faces(entities, cmap, outer_sh, scale, mut next_fid)
+            let void_refs = sv_list_refs(ent.args[2])
+            for vi in 0..void_refs.len() {
+                let _ = used_shells.insert(void_refs[vi])
+                let (vfaces, _) = step_reconstruct_shell_faces(entities, cmap, void_refs[vi], scale, mut next_fid)
+                for k in 0..vfaces.len() { faces.push(vfaces[k].clone()) }
+            }
+            if faces.is_empty() { continue }
+            let color: Option<bc_color.Rgba> = match cmap.get_cloned(eid) {
+                .Some(c) => .Some(c)
+                .None => sh_color
+            }
+            let solid = build_imported_solid(bname, move faces, false)
+            bodies.push(StepBody { name: bname, solid, color })
+        } else if ent.name == "SHELL_BASED_SURFACE_MODEL" && ent.args.len() >= 2 {
+            let sh_refs = sv_list_refs(ent.args[1])
+            let bname_raw = sv_str(ent.args[0]) ?? ""
+            let bname = if bname_raw.is_empty() { "step_sheet_${bodies.len()}" } else { bname_raw }
+            let next_fid: u32 = 0
+            let all_faces: Vec<bc_brep.BRepFace> = []
+            let sh_color: Option<bc_color.Rgba> = cmap.get_cloned(eid)
+            for si in 0..sh_refs.len() {
+                let _ = used_shells.insert(sh_refs[si])
+                let (sfaces, sc) = step_reconstruct_shell_faces(entities, cmap, sh_refs[si], scale, mut next_fid)
+                if sh_color is .None { sh_color = sc }
+                for k in 0..sfaces.len() { all_faces.push(sfaces[k].clone()) }
+            }
+            if all_faces.is_empty() { continue }
+            let solid = build_imported_solid(bname, move all_faces, true)
+            bodies.push(StepBody { name: bname, solid, color: sh_color })
+        }
+    }
+
+    // Second pass: standalone CLOSED_SHELL or OPEN_SHELL not referenced by a solid wrapper.
+    for i in 0..order.len() {
+        let eid = order[i]
+        if used_shells.contains(eid) { continue }
+        let .Some(ent) = entities.get_cloned(eid) else { continue }
+        if ent.name == "CLOSED_SHELL" || ent.name == "OPEN_SHELL" {
+            let is_sheet = ent.name == "OPEN_SHELL"
+            let bname_raw = if !ent.args.is_empty() { sv_str(ent.args[0]) ?? "" } else { "" }
+            let bname = if bname_raw.is_empty() { "step_shell_${bodies.len()}" } else { bname_raw }
+            let next_fid: u32 = 0
+            let (faces, color) = step_reconstruct_shell_faces(entities, cmap, eid, scale, mut next_fid)
+            if faces.is_empty() { continue }
+            let solid = build_imported_solid(bname, move faces, is_sheet)
+            bodies.push(StepBody { name: bname, solid, color })
+        }
+    }
+
+    if bodies.is_empty() {
+        fail cad_err("STEP", "No B-Rep solids or shells found in STEP data")
+    }
+    bodies
+}

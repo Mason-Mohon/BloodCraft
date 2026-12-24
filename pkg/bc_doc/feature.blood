@@ -1,0 +1,579 @@
+/// Parametric CAD feature timeline types, construction geometry, and feature inspection.
+namespace bc_doc
+
+/// Typed error returned by document, timeline, rebuild, and serialization operations.
+@derive(Eq, Show)
+pub struct DocError {
+    pub code: str
+    pub message: str
+}
+
+/// Constructs a `DocError`.
+pub fn DocError.new(code: str, message: str) -> DocError {
+    DocError { code: code.clone(), message: message.clone() }
+}
+
+/// Boolean combination mode for solid-creating features.
+@derive(Copy, Eq, Show)
+pub enum SolidOperation {
+    NewBody
+    Join
+    Cut
+    Intersect
+}
+
+/// Canonical string name of a `SolidOperation`.
+pub fn SolidOperation.to_name(op: SolidOperation) -> str {
+    match op {
+        .NewBody => "new_body"
+        .Join => "join"
+        .Cut => "cut"
+        .Intersect => "intersect"
+    }
+}
+
+/// Parses a `SolidOperation` from common CAD operation names (case-insensitive).
+pub fn parse_solid_operation(s: str) -> Option<SolidOperation> {
+    let key = std.text.ascii_lower_str(s.trim_view().to_owned())
+    match key {
+        "new" | "new_body" | "newbody" => .Some(.NewBody)
+        "join" | "union" | "add" => .Some(.Join)
+        "cut" | "subtract" | "diff" | "difference" => .Some(.Cut)
+        "intersect" | "intersection" => .Some(.Intersect)
+        _ => .None
+    }
+}
+
+/// Evaluation state of a feature after the most recent rebuild.
+@derive(Copy, Eq, Show)
+pub enum FeatureStatus {
+    Ok
+    Suppressed
+    Failed
+    RolledBack
+}
+
+/// Canonical string name of a `FeatureStatus`.
+pub fn FeatureStatus.to_name(st: FeatureStatus) -> str {
+    match st {
+        .Ok => "ok"
+        .Suppressed => "suppressed"
+        .Failed => "failed"
+        .RolledBack => "rolled_back"
+    }
+}
+
+/// Parametric recipe for construction datum planes, axes, and points.
+pub enum ConstructGeomKind {
+    OffsetPlane { base_plane: str, offset_expr: str }
+    AnglePlane { base_plane: str, axis: bc_math.Vec3, angle_expr: str }
+    ThreePointPlane { p0: bc_math.Vec3, p1: bc_math.Vec3, p2: bc_math.Vec3 }
+    MidPlane { p0: bc_math.Vec3, p1: bc_math.Vec3, normal: bc_math.Vec3 }
+    AxisTwoPoints { p0: bc_math.Vec3, p1: bc_math.Vec3 }
+    PointCoords { pos: bc_math.Vec3 }
+}
+
+/// Short kind tag for a `ConstructGeomKind`.
+pub fn ConstructGeomKind.kind_name(k: ConstructGeomKind) -> str {
+    match k {
+        .OffsetPlane { .. } => "offset_plane"
+        .AnglePlane { .. } => "angle_plane"
+        .ThreePointPlane { .. } => "three_point_plane"
+        .MidPlane { .. } => "mid_plane"
+        .AxisTwoPoints { .. } => "axis_two_points"
+        .PointCoords { .. } => "point_coords"
+    }
+}
+
+/// Construction datum plane, axis, or point stored in a `Document`.
+pub struct ConstructGeom {
+    pub id: u64
+    pub name: str
+    pub kind: ConstructGeomKind
+    pub plane: bc_math.Plane
+    pub axis_origin: bc_math.Vec3
+    pub axis_dir: bc_math.Vec3
+    pub point: bc_math.Vec3
+    pub visible: bool
+}
+
+/// Creates a `ConstructGeom` with default evaluated geometry prior to rebuild.
+pub fn ConstructGeom.new(id: u64, name: str, kind: ConstructGeomKind) -> ConstructGeom {
+    ConstructGeom {
+        id
+        name: name.clone()
+        kind: kind.clone()
+        plane: bc_math.Plane.xy()
+        axis_origin: bc_math.Vec3.zero()
+        axis_dir: bc_math.Vec3.unit_z()
+        point: bc_math.Vec3.zero()
+        visible: true
+    }
+}
+
+/// Parametric modeling operation stored as a single step in the feature timeline.
+///
+/// For `Extrude`, when `symmetric` is `true`, `dist_pos_expr` is mirrored equally on both sides
+/// of the sketch plane (`+dist_pos` and `-dist_pos`).
+pub enum FeatureKind {
+    Box {
+        length_expr: str
+        width_expr: str
+        height_expr: str
+        origin: bc_math.Vec3
+        centered: bool
+        op: SolidOperation
+        target_body: Option<str>
+    }
+    Cylinder {
+        radius_expr: str
+        height_expr: str
+        base_center: bc_math.Vec3
+        axis: bc_math.Vec3
+        op: SolidOperation
+        target_body: Option<str>
+    }
+    Sphere {
+        radius_expr: str
+        center: bc_math.Vec3
+        op: SolidOperation
+        target_body: Option<str>
+    }
+    Cone {
+        r_bottom_expr: str
+        r_top_expr: str
+        height_expr: str
+        base_center: bc_math.Vec3
+        axis: bc_math.Vec3
+        op: SolidOperation
+        target_body: Option<str>
+    }
+    Torus {
+        major_r_expr: str
+        minor_r_expr: str
+        plane: bc_math.Plane
+        op: SolidOperation
+        target_body: Option<str>
+    }
+    Coil {
+        major_r_expr: str
+        section_r_expr: str
+        pitch_expr: str
+        turns_expr: str
+        base_center: bc_math.Vec3
+        op: SolidOperation
+    }
+    Pipe {
+        outer_r_expr: str
+        inner_r_expr: str
+        height_expr: str
+        base_center: bc_math.Vec3
+        axis: bc_math.Vec3
+        op: SolidOperation
+    }
+    SketchRef {
+        sketch_id: u64
+    }
+    Extrude {
+        sketch_id: u64
+        profile_index: u64
+        dist_pos_expr: str
+        dist_neg_expr: str
+        symmetric: bool
+        taper_deg_expr: str
+        thin_wall_expr: str
+        op: SolidOperation
+        target_body: Option<str>
+    }
+    Revolve {
+        sketch_id: u64
+        profile_index: u64
+        axis_origin: bc_math.Vec3
+        axis_dir: bc_math.Vec3
+        angle_deg_expr: str
+        op: SolidOperation
+        target_body: Option<str>
+    }
+    Sweep {
+        sketch_id: u64
+        profile_index: u64
+        path_points: Vec<bc_math.Vec3>
+        twist_deg_expr: str
+        op: SolidOperation
+    }
+    Loft {
+        sketch_ids: Vec<u64>
+        op: SolidOperation
+    }
+    Combine {
+        target_body: str
+        tool_bodies: Vec<str>
+        op: bc_brep.BoolOp
+        keep_tools: bool
+    }
+    SplitBody {
+        target_body: str
+        plane: bc_math.Plane
+    }
+    Fillet {
+        target_body: str
+        edge_picks: Vec<bc_math.Vec3>
+        radius_expr: str
+    }
+    Chamfer {
+        target_body: str
+        edge_picks: Vec<bc_math.Vec3>
+        d1_expr: str
+        d2_expr: str
+    }
+    Shell {
+        target_body: str
+        open_face_picks: Vec<bc_math.Vec3>
+        thickness_expr: str
+        outward: bool
+    }
+    Draft {
+        target_body: str
+        face_picks: Vec<bc_math.Vec3>
+        pull_dir: bc_math.Vec3
+        neutral_plane: bc_math.Plane
+        angle_deg_expr: str
+    }
+    OffsetFace {
+        target_body: str
+        face_picks: Vec<bc_math.Vec3>
+        distance_expr: str
+    }
+    Hole {
+        target_body: str
+        origin: bc_math.Vec3
+        axis: bc_math.Vec3
+        dia_expr: str
+        depth_expr: str
+        through_all: bool
+        standard: str
+        cbore_dia_expr: str
+        cbore_depth_expr: str
+        csink_dia_expr: str
+        csink_angle_deg: f64
+    }
+    PatternRect {
+        target_body: str
+        dir1: bc_math.Vec3
+        count1: u64
+        spacing1_expr: str
+        dir2: bc_math.Vec3
+        count2: u64
+        spacing2_expr: str
+    }
+    PatternCirc {
+        target_body: str
+        axis_origin: bc_math.Vec3
+        axis_dir: bc_math.Vec3
+        count: u64
+        total_angle_deg_expr: str
+    }
+    Mirror {
+        target_body: str
+        plane: bc_math.Plane
+        join: bool
+    }
+    MoveCopy {
+        target_body: str
+        translation: bc_math.Vec3
+        rotation_deg: bc_math.Vec3
+        copy: bool
+    }
+    Scale {
+        target_body: str
+        sx_expr: str
+        sy_expr: str
+        sz_expr: str
+        pivot: bc_math.Vec3
+    }
+    Thicken {
+        target_body: str
+        thickness_expr: str
+        symmetric: bool
+    }
+    Construct {
+        geom_id: u64
+    }
+    ImportedSolid {
+        solid: bc_brep.Solid
+    }
+}
+
+/// Canonical lowercase kind tag for a `FeatureKind`.
+pub fn FeatureKind.kind_name(k: FeatureKind) -> str {
+    match k {
+        .Box { .. } => "box"
+        .Cylinder { .. } => "cylinder"
+        .Sphere { .. } => "sphere"
+        .Cone { .. } => "cone"
+        .Torus { .. } => "torus"
+        .Coil { .. } => "coil"
+        .Pipe { .. } => "pipe"
+        .SketchRef { .. } => "sketch_ref"
+        .Extrude { .. } => "extrude"
+        .Revolve { .. } => "revolve"
+        .Sweep { .. } => "sweep"
+        .Loft { .. } => "loft"
+        .Combine { .. } => "combine"
+        .SplitBody { .. } => "split_body"
+        .Fillet { .. } => "fillet"
+        .Chamfer { .. } => "chamfer"
+        .Shell { .. } => "shell"
+        .Draft { .. } => "draft"
+        .OffsetFace { .. } => "offset_face"
+        .Hole { .. } => "hole"
+        .PatternRect { .. } => "pattern_rect"
+        .PatternCirc { .. } => "pattern_circ"
+        .Mirror { .. } => "mirror"
+        .MoveCopy { .. } => "move_copy"
+        .Scale { .. } => "scale"
+        .Thicken { .. } => "thicken"
+        .Construct { .. } => "construct"
+        .ImportedSolid { .. } => "imported_solid"
+    }
+}
+
+/// A single entry in the parametric feature timeline.
+pub struct Feature {
+    pub id: u64
+    pub name: str
+    pub kind: FeatureKind
+    pub body_name: str
+    pub suppressed: bool
+    pub status: FeatureStatus
+    pub error_msg: str
+    pub produced_bodies: Vec<str>
+}
+
+priv fn fmt_bool(b: bool) -> str {
+    if b { "true" } else { "false" }
+}
+
+priv fn fmt_opt_str(o: Option<str>) -> str {
+    match o {
+        .Some(s) => s.clone()
+        .None => ""
+    }
+}
+
+priv fn fmt_vec3_short(v: bc_math.Vec3) -> str {
+    let x = std.text.fmt_f64_fixed(v.x, 3)
+    let y = std.text.fmt_f64_fixed(v.y, 3)
+    let z = std.text.fmt_f64_fixed(v.z, 3)
+    "($x, $y, $z)"
+}
+
+priv fn bool_op_name(op: bc_brep.BoolOp) -> str {
+    match op {
+        .Union => "union"
+        .Subtract => "subtract"
+        .Intersect => "intersect"
+    }
+}
+
+/// Returns the editable/inspectable key-value pairs of a timeline `Feature`
+/// (matching SolidCraft's `timeline.inspect`).
+pub fn inspect_feature(f: Feature) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [
+        ("id", "${f.id}"),
+        ("name", f.name.clone()),
+        ("kind", f.kind.kind_name()),
+        ("body_name", f.body_name.clone()),
+        ("suppressed", fmt_bool(f.suppressed)),
+        ("status", f.status.to_name()),
+    ]
+    match f.kind {
+        .Box { length_expr, width_expr, height_expr, origin, centered, op, target_body } => {
+            out.push(("length_expr", length_expr.clone()))
+            out.push(("width_expr", width_expr.clone()))
+            out.push(("height_expr", height_expr.clone()))
+            out.push(("origin", fmt_vec3_short(origin)))
+            out.push(("centered", fmt_bool(centered)))
+            out.push(("op", op.to_name()))
+            out.push(("target_body", fmt_opt_str(target_body)))
+        }
+        .Cylinder { radius_expr, height_expr, base_center, axis, op, target_body } => {
+            out.push(("radius_expr", radius_expr.clone()))
+            out.push(("height_expr", height_expr.clone()))
+            out.push(("base_center", fmt_vec3_short(base_center)))
+            out.push(("axis", fmt_vec3_short(axis)))
+            out.push(("op", op.to_name()))
+            out.push(("target_body", fmt_opt_str(target_body)))
+        }
+        .Sphere { radius_expr, center, op, target_body } => {
+            out.push(("radius_expr", radius_expr.clone()))
+            out.push(("center", fmt_vec3_short(center)))
+            out.push(("op", op.to_name()))
+            out.push(("target_body", fmt_opt_str(target_body)))
+        }
+        .Cone { r_bottom_expr, r_top_expr, height_expr, base_center, axis, op, target_body } => {
+            out.push(("r_bottom_expr", r_bottom_expr.clone()))
+            out.push(("r_top_expr", r_top_expr.clone()))
+            out.push(("height_expr", height_expr.clone()))
+            out.push(("base_center", fmt_vec3_short(base_center)))
+            out.push(("axis", fmt_vec3_short(axis)))
+            out.push(("op", op.to_name()))
+            out.push(("target_body", fmt_opt_str(target_body)))
+        }
+        .Torus { major_r_expr, minor_r_expr, plane, op, target_body } => {
+            out.push(("major_r_expr", major_r_expr.clone()))
+            out.push(("minor_r_expr", minor_r_expr.clone()))
+            out.push(("origin", fmt_vec3_short(plane.origin)))
+            out.push(("op", op.to_name()))
+            out.push(("target_body", fmt_opt_str(target_body)))
+        }
+        .Coil { major_r_expr, section_r_expr, pitch_expr, turns_expr, base_center, op } => {
+            out.push(("major_r_expr", major_r_expr.clone()))
+            out.push(("section_r_expr", section_r_expr.clone()))
+            out.push(("pitch_expr", pitch_expr.clone()))
+            out.push(("turns_expr", turns_expr.clone()))
+            out.push(("base_center", fmt_vec3_short(base_center)))
+            out.push(("op", op.to_name()))
+        }
+        .Pipe { outer_r_expr, inner_r_expr, height_expr, base_center, axis, op } => {
+            out.push(("outer_r_expr", outer_r_expr.clone()))
+            out.push(("inner_r_expr", inner_r_expr.clone()))
+            out.push(("height_expr", height_expr.clone()))
+            out.push(("base_center", fmt_vec3_short(base_center)))
+            out.push(("axis", fmt_vec3_short(axis)))
+            out.push(("op", op.to_name()))
+        }
+        .SketchRef { sketch_id } => {
+            out.push(("sketch_id", "$sketch_id"))
+        }
+        .Extrude { sketch_id, profile_index, dist_pos_expr, dist_neg_expr, symmetric, taper_deg_expr, thin_wall_expr, op, target_body } => {
+            out.push(("sketch_id", "$sketch_id"))
+            out.push(("profile_index", "$profile_index"))
+            out.push(("dist_pos_expr", dist_pos_expr.clone()))
+            out.push(("dist_neg_expr", dist_neg_expr.clone()))
+            out.push(("symmetric", fmt_bool(symmetric)))
+            out.push(("taper_deg_expr", taper_deg_expr.clone()))
+            out.push(("thin_wall_expr", thin_wall_expr.clone()))
+            out.push(("op", op.to_name()))
+            out.push(("target_body", fmt_opt_str(target_body)))
+        }
+        .Revolve { sketch_id, profile_index, axis_origin, axis_dir, angle_deg_expr, op, target_body } => {
+            out.push(("sketch_id", "$sketch_id"))
+            out.push(("profile_index", "$profile_index"))
+            out.push(("axis_origin", fmt_vec3_short(axis_origin)))
+            out.push(("axis_dir", fmt_vec3_short(axis_dir)))
+            out.push(("angle_deg_expr", angle_deg_expr.clone()))
+            out.push(("op", op.to_name()))
+            out.push(("target_body", fmt_opt_str(target_body)))
+        }
+        .Sweep { sketch_id, profile_index, path_points, twist_deg_expr, op } => {
+            out.push(("sketch_id", "$sketch_id"))
+            out.push(("profile_index", "$profile_index"))
+            out.push(("path_point_count", "${path_points.len()}"))
+            out.push(("twist_deg_expr", twist_deg_expr.clone()))
+            out.push(("op", op.to_name()))
+        }
+        .Loft { sketch_ids, op } => {
+            out.push(("section_count", "${sketch_ids.len()}"))
+            out.push(("op", op.to_name()))
+        }
+        .Combine { target_body, tool_bodies, op, keep_tools } => {
+            out.push(("target_body", target_body.clone()))
+            out.push(("tool_bodies", std.text.join(tool_bodies, ",")))
+            out.push(("op", bool_op_name(op)))
+            out.push(("keep_tools", fmt_bool(keep_tools)))
+        }
+        .SplitBody { target_body, plane } => {
+            out.push(("target_body", target_body.clone()))
+            out.push(("plane_origin", fmt_vec3_short(plane.origin)))
+            out.push(("plane_normal", fmt_vec3_short(plane.normal)))
+        }
+        .Fillet { target_body, edge_picks, radius_expr } => {
+            out.push(("target_body", target_body.clone()))
+            out.push(("edge_count", "${edge_picks.len()}"))
+            out.push(("radius_expr", radius_expr.clone()))
+        }
+        .Chamfer { target_body, edge_picks, d1_expr, d2_expr } => {
+            out.push(("target_body", target_body.clone()))
+            out.push(("edge_count", "${edge_picks.len()}"))
+            out.push(("d1_expr", d1_expr.clone()))
+            out.push(("d2_expr", d2_expr.clone()))
+        }
+        .Shell { target_body, open_face_picks, thickness_expr, outward } => {
+            out.push(("target_body", target_body.clone()))
+            out.push(("open_face_count", "${open_face_picks.len()}"))
+            out.push(("thickness_expr", thickness_expr.clone()))
+            out.push(("outward", fmt_bool(outward)))
+        }
+        .Draft { target_body, face_picks, pull_dir, angle_deg_expr, .. } => {
+            out.push(("target_body", target_body.clone()))
+            out.push(("face_count", "${face_picks.len()}"))
+            out.push(("pull_dir", fmt_vec3_short(pull_dir)))
+            out.push(("angle_deg_expr", angle_deg_expr.clone()))
+        }
+        .OffsetFace { target_body, face_picks, distance_expr } => {
+            out.push(("target_body", target_body.clone()))
+            out.push(("face_count", "${face_picks.len()}"))
+            out.push(("distance_expr", distance_expr.clone()))
+        }
+        .Hole { target_body, origin, axis, dia_expr, depth_expr, through_all, standard, cbore_dia_expr, cbore_depth_expr, csink_dia_expr, csink_angle_deg } => {
+            out.push(("target_body", target_body.clone()))
+            out.push(("origin", fmt_vec3_short(origin)))
+            out.push(("axis", fmt_vec3_short(axis)))
+            out.push(("dia_expr", dia_expr.clone()))
+            out.push(("depth_expr", depth_expr.clone()))
+            out.push(("through_all", fmt_bool(through_all)))
+            out.push(("standard", standard.clone()))
+            out.push(("cbore_dia_expr", cbore_dia_expr.clone()))
+            out.push(("cbore_depth_expr", cbore_depth_expr.clone()))
+            out.push(("csink_dia_expr", csink_dia_expr.clone()))
+            out.push(("csink_angle_deg", std.text.fmt_f64_fixed(csink_angle_deg, 2)))
+        }
+        .PatternRect { target_body, count1, spacing1_expr, count2, spacing2_expr, .. } => {
+            out.push(("target_body", target_body.clone()))
+            out.push(("count1", "$count1"))
+            out.push(("spacing1_expr", spacing1_expr.clone()))
+            out.push(("count2", "$count2"))
+            out.push(("spacing2_expr", spacing2_expr.clone()))
+        }
+        .PatternCirc { target_body, axis_origin, axis_dir, count, total_angle_deg_expr } => {
+            out.push(("target_body", target_body.clone()))
+            out.push(("axis_origin", fmt_vec3_short(axis_origin)))
+            out.push(("axis_dir", fmt_vec3_short(axis_dir)))
+            out.push(("count", "$count"))
+            out.push(("total_angle_deg_expr", total_angle_deg_expr.clone()))
+        }
+        .Mirror { target_body, plane, join } => {
+            out.push(("target_body", target_body.clone()))
+            out.push(("plane_origin", fmt_vec3_short(plane.origin)))
+            out.push(("plane_normal", fmt_vec3_short(plane.normal)))
+            out.push(("join", fmt_bool(join)))
+        }
+        .MoveCopy { target_body, translation, rotation_deg, copy } => {
+            out.push(("target_body", target_body.clone()))
+            out.push(("translation", fmt_vec3_short(translation)))
+            out.push(("rotation_deg", fmt_vec3_short(rotation_deg)))
+            out.push(("copy", fmt_bool(copy)))
+        }
+        .Scale { target_body, sx_expr, sy_expr, sz_expr, pivot } => {
+            out.push(("target_body", target_body.clone()))
+            out.push(("sx_expr", sx_expr.clone()))
+            out.push(("sy_expr", sy_expr.clone()))
+            out.push(("sz_expr", sz_expr.clone()))
+            out.push(("pivot", fmt_vec3_short(pivot)))
+        }
+        .Thicken { target_body, thickness_expr, symmetric } => {
+            out.push(("target_body", target_body.clone()))
+            out.push(("thickness_expr", thickness_expr.clone()))
+            out.push(("symmetric", fmt_bool(symmetric)))
+        }
+        .Construct { geom_id } => {
+            out.push(("geom_id", "$geom_id"))
+        }
+        .ImportedSolid { solid } => {
+            out.push(("solid_name", solid.name.clone()))
+            out.push(("face_count", "${solid.faces.len()}"))
+        }
+    }
+    out
+}

@@ -1,0 +1,168 @@
+namespace bc_features
+
+/// Extrude the standards package's involute flanks, cutter roots and lands.
+/// The explicit bore overrides the one in the gear parameters, including zero.
+pub fn build_spur_gear_solid(name: str, p: bc_standards.SpurGearParams, face_width_mm: f64,
+    bore_dia_mm: f64) -> bc_brep.Solid fails { FeatureError } {
+    let gear = p
+    gear.bore_dia_mm = bore_dia_mm
+    let outline = bc_standards.generate_spur_gear_profile(gear, 8)
+    toothed_body(name, outline.view_of(), face_width_mm, bore_dia_mm)?
+}
+
+/// Basic-size DIN 5480 external involute spline along +Z.
+pub fn build_spline_shaft_solid(name: str, module_mm: f64, teeth: u32,
+    length_mm: f64) -> bc_brep.Solid fails { FeatureError } {
+    let p = bc_standards.SplineParams { standard: .Din5480, module_mm, teeth: teeth.to_u64() }
+    let outline = bc_standards.generate_involute_spline_profile(p, 8)
+    toothed_body(name, outline.view_of(), length_mm, 0.0)?
+}
+
+/// Timing pulley for GT2, MXL, HTD 3M or HTD 5M belts, with optional through bore.
+pub fn build_pulley_solid(name: str, profile_name: str, teeth: u32, belt_width_mm: f64,
+    bore_dia_mm: f64) -> bc_brep.Solid fails { FeatureError } {
+    let belt: bc_standards.TimingBelt = match std.text.ascii_lower_str(profile_name).replace("-", "").replace(" ", "") {
+        "gt2" => .Gt2
+        "mxl" => .Mxl
+        "htd3m" => .Htd3M
+        "htd5m" => .Htd5M
+        _ => fail FeatureError { message: "Unknown belt $profile_name" }
+    }
+    let .Some(p) = bc_standards.timing_pulley_dimensions(belt, teeth.to_u64()) else {
+        fail FeatureError { message: "Invalid timing pulley tooth count" }
+    }
+    if !(bore_dia_mm >= 0.0 && bore_dia_mm < p.root_dia_mm) {
+        fail FeatureError { message: "Pulley bore must fit within tooth roots" }
+    }
+    let outline = bc_standards.generate_timing_pulley_profile(belt, teeth.to_u64(), 8)
+    toothed_body(name, outline.view_of(), belt_width_mm, bore_dia_mm)?
+}
+
+priv fn toothed_body(name: str, outline: [(f64, f64)], width: f64, bore: f64) -> bc_brep.Solid fails { FeatureError } {
+    if outline.len() < 4 { fail FeatureError { message: "Invalid tooth geometry or bore" } }
+    let shape = bc_brep.Profile2D { outer: contour(outline), holes: [] }
+    if bore == 0.0 { return extrude(name, bc_math.Plane.xy(), shape, width)? }
+    let radius = bore * 0.5
+    let circle = bc_brep.Profile2D.circle(0.0, 0.0, radius, 96)
+    let wall = RoundWall { first: shape.outer.len(), count: circle.outer.len(), center: bc_math.Vec2.zero(), radius }
+    shape.holes.push(move circle.outer)
+    round_extrusion(name, bc_math.Plane.xy(), shape, width, [wall])?
+}
+
+/// Nominal thread envelope from Z=0 to the underside of a catalog head.
+/// The hex socket is a blind recess half the head height.
+pub fn build_fastener_solid(name: str, designation: str, length_mm: f64,
+    is_hex_head: bool) -> bc_brep.Solid fails { FeatureError } {
+    dimensions([length_mm])?
+    let .Some(thread) = bc_standards.lookup_thread(designation) else {
+        fail FeatureError { message: "Unknown thread $designation" }
+    }
+    let .Some(size) = bc_standards.lookup_fastener(designation) else {
+        fail FeatureError { message: "No head dimensions for $designation" }
+    }
+    let s = shell()
+    let base = bc_math.Plane.xy()
+    let shoulder = base.offset(length_mm)
+    let shank = thread.major_mm * 0.5
+    round_shaft(mut s, base, length_mm, shank)
+    screw_cap(mut s, base.flip(), shank, SIDES, 0.0, 0)
+    if is_hex_head {
+        let r = size.across_flats_mm / std.f64.sqrt(3.0)
+        let top = shoulder.offset(size.bolt_head_height_mm)
+        screw_cap(mut s, shoulder.flip(), r, 6, shank, SIDES)
+        hex_walls(mut s, shoulder, top, r)
+        screw_cap(mut s, top, r, 6, 0.0, 0)
+    } else {
+        let r = size.shcs_head_dia_mm * 0.5
+        let socket = size.shcs_socket_mm / std.f64.sqrt(3.0)
+        let h = size.shcs_head_height_mm
+        let top = shoulder.offset(h)
+        let floor = shoulder.offset(0.5 * h)
+        screw_cap(mut s, shoulder.flip(), r, SIDES, shank, SIDES)
+        round_shaft(mut s, shoulder, h, r)
+        screw_cap(mut s, top, r, SIDES, socket, 6)
+        hex_walls(mut s, top, floor, socket)
+        screw_cap(mut s, floor, socket, 6, 0.0, 0)
+    }
+    close_shell(name, move s)?
+}
+
+/// Deep-groove bearing envelope with the catalog bore, OD and width.
+pub fn build_bearing_solid(name: str, bearing_code: str) -> bc_brep.Solid fails { FeatureError } {
+    let .Some(b) = bc_standards.lookup_bearing(bearing_code) else {
+        fail FeatureError { message: "Unknown bearing $bearing_code" }
+    }
+    kernel(try bc_brep.new_pipe(name, b.outer_mm * 0.5, b.inner_mm * 0.5, b.width_mm,
+        bc_math.Vec3.zero(), bc_math.Vec3.unit_z(), 96))?
+}
+
+/// Sweep a circular annulus along tangent lines and circular fillets.
+/// Bend radius is measured at the centreline. Reject overlapping setbacks.
+pub fn build_tube_route(name: str, waypoints: Vec<bc_math.Vec3>, outer_dia: f64,
+    wall_mm: f64, bend_radius: f64) -> bc_brep.Solid fails { FeatureError } {
+    let outer = outer_dia * 0.5
+    let inner = outer - wall_mm
+    dimensions([outer, inner, wall_mm])?
+    if waypoints.len() < 2 || !(bend_radius >= 0.0 && bend_radius < 1.0e9) {
+        fail FeatureError { message: "Invalid tube path or bend radius" }
+    }
+    for p in waypoints { point(p)? }
+    let tangent = direction(waypoints[1].sub(waypoints[0]))?
+    let pl = bc_math.Plane.from_origin_normal(waypoints[0], tangent)
+    let s = shell()
+    tube_cap(mut s, pl, outer, inner, false)
+    for i in 1..waypoints.len() {
+        let corner = waypoints[i]
+        let incoming = direction(corner.sub(waypoints[i - 1]))?
+        let outgoing = if i + 1 < waypoints.len() { direction(waypoints[i + 1].sub(corner))? } else { incoming }
+        let turn = incoming.cross(outgoing)
+        let angle = std.f64.atan2(turn.len(), incoming.dot(outgoing))
+        if angle > std.f64.PI - 1.0e-7 || (angle > 1.0e-8 && bend_radius <= outer) {
+            fail FeatureError { message: "Tube reverses or its inside bend collapses" }
+        }
+        let offset = bend_radius * std.f64.tan(0.5 * angle)
+        let entry = corner.sub(incoming.scale(offset))
+        let straight = entry.sub(pl.origin).dot(incoming)
+        if straight < -bc_math.DIST_TOL { fail FeatureError { message: "Insufficient run between tube bends" } }
+        if straight > bc_math.DIST_TOL {
+            let next = pl.offset(straight)
+            for r in [outer, inner] {
+                let cyl = bc_geom.CylinderSurf.new(pl, r, straight)
+                let id = face(mut s, .Cylindrical, .Cylinder(cyl), pl.x_axis, [])
+                bridge_rings(mut s.mesh, id, pl, next, r, r == inner)
+            }
+            pl = next
+        }
+        if angle <= 1.0e-8 { continue }
+        let axis = turn.normalize()
+        let center = entry.add(axis.cross(incoming).scale(bend_radius))
+        let bend_plane = bc_math.Plane.from_origin_normal(center, axis)
+        let first = pl
+        let count = std.f64.ceil(angle * 48.0 / std.f64.PI).to_u64()
+        for r in [outer, inner] {
+            let torus = bc_geom.TorusSurf.new(bend_plane, bend_radius, r)
+            let id = face(mut s, .Toroidal, .Torus(torus), first.x_axis, [])
+            pl = first
+            for k in 1..=count {
+                let q = bc_math.Quat.from_axis_angle(axis, angle * k.to_f64() / count.to_f64())
+                let next = bc_math.Plane { origin: center.add(q.rotate_vec3(entry.sub(center))),
+                    x_axis: q.rotate_vec3(first.x_axis), y_axis: q.rotate_vec3(first.y_axis), normal: q.rotate_vec3(incoming) }
+                bridge_rings(mut s.mesh, id, pl, next, r, r == inner)
+                pl = next
+            }
+        }
+    }
+    tube_cap(mut s, pl, outer, inner, true)
+    close_shell(name, move s)?
+}
+
+/// Use the CAM segment network and shared junctions, with no coincident internal caps.
+pub fn build_strut_lattice_solid(name: str, kind: bc_cam.LatticeKind, nx: u64, ny: u64,
+    nz: u64, cell_mm: f64, strut_r: f64) -> bc_brep.Solid fails { FeatureError } {
+    dimensions([cell_mm, strut_r, cell_mm - 2.0 * strut_r])?
+    if nx == 0 || ny == 0 || nz == 0 || nx > 4096 || ny > 4096 / nx || nz > 4096 / (nx * ny) {
+        fail FeatureError { message: "Expected a grid of 1 to 4096 cells" }
+    }
+    let segments = bc_cam.generate_strut_lattice_segments(kind, nx, ny, nz, cell_mm)
+    lattice(name, segments.view_of(), strut_r)?
+}

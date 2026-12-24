@@ -1,0 +1,314 @@
+namespace bc_features
+
+/// Invalid design parameters, catalog misses and failed or open kernel solids.
+@derive(Eq, Show)
+pub struct FeatureError {
+    pub message: str
+}
+
+/// Neutral-axis midpoint on the blank. Direction is relative to the preceding leg.
+@derive(Copy)
+pub struct BendLine {
+    pub start: bc_math.Vec2
+    pub end: bc_math.Vec2
+    pub angle_deg: f64
+    pub radius_mm: f64
+    pub is_up: bool
+}
+
+/// Open vertex lists with implicit closure, in millimetres from the lower left.
+pub struct FlatPattern {
+    pub outer: Vec<bc_math.Vec2>
+    pub holes: Vec<Vec<bc_math.Vec2>>
+    pub bend_lines: Vec<BendLine>
+    pub width_mm: f64
+    pub height_mm: f64
+    pub bend_allowance_total_mm: f64
+}
+
+/// Edges run counterclockwise from the bottom (+X). Repeated edges form successive bends.
+@derive(Copy)
+pub struct FlangeSpec {
+    pub edge_index: u32
+    pub length_mm: f64
+    pub angle_deg: f64
+    pub radius_mm: f64
+    pub is_hem: bool
+    pub hem_gap_mm: f64
+}
+
+/// Dimensions reach the outside virtual sharp. Hems use straight tangent lengths.
+pub struct SheetMetalPart {
+    pub name: str
+    pub rule: bc_standards.SheetMetalRule
+    pub base_width_mm: f64
+    pub base_length_mm: f64
+    pub flanges: Vec<FlangeSpec>
+    pub unfolded: bool
+}
+
+/// Start with rectangular stock in XY, thickness along +Z.
+pub fn SheetMetalPart.new(name: str, rule: bc_standards.SheetMetalRule, width_mm: f64, length_mm: f64) -> SheetMetalPart {
+    SheetMetalPart { name: name.clone(), rule: rule.clone(), base_width_mm: width_mm,
+        base_length_mm: length_mm, flanges: [], unfolded: false }
+}
+
+/// Append a signed turn in degrees. Positive turns bend up.
+pub fn add_edge_flange(mut p: SheetMetalPart, edge_idx: u32, length_mm: f64, angle_deg: f64) {
+    p.flanges.push(FlangeSpec { edge_index: edge_idx, length_mm, angle_deg,
+        radius_mm: p.rule.bend_radius_mm, is_hem: false, hem_gap_mm: 0.0 })
+}
+
+/// Return the edge 180 degrees with a specified air gap between inside faces.
+pub fn add_hem(mut p: SheetMetalPart, edge_idx: u32, length_mm: f64, gap_mm: f64) {
+    p.flanges.push(FlangeSpec { edge_index: edge_idx, length_mm, angle_deg: 180.0,
+        radius_mm: gap_mm * 0.5, is_hem: true, hem_gap_mm: gap_mm })
+}
+
+/// Fuse a rectangular tab centred at the work plane origin, extending along its normal.
+pub fn add_tab(solid: bc_brep.Solid, plane: bc_math.Plane, width: f64, length: f64, thickness: f64) -> bc_brep.Solid fails { FeatureError } {
+    dimensions([width, length, thickness])?
+    let tab = extrude("tab", plane, bc_brep.Profile2D.rect(0.0, 0.0, width, length), thickness)?
+    combine(solid.name, solid, tab, .Union)?
+}
+
+/// Split the base length at midspan and offset its +Y half by two opposing bends.
+/// A positive offset raises the far half. An impossible rise fails at build time.
+pub fn add_jog(mut p: SheetMetalPart, offset_mm: f64, angle_deg: f64) {
+    let turn = std.f64.copysign(std.f64.abs(angle_deg), offset_mm)
+    let a = radians(std.f64.abs(turn))
+    let r = p.rule.bend_radius_mm
+    let t = p.rule.thickness_mm
+    let rise = std.f64.abs(offset_mm) - (2.0 * r + t) * (1.0 - std.f64.cos(a))
+    let setback = bc_standards.outside_setback(t, r, a)
+    let span = if a > 0.0 && a < std.f64.PI { rise / std.f64.sin(a) } else { std.f64.NAN }
+    p.base_length_mm *= 0.5
+    add_edge_flange(mut p, 2, span + 2.0 * setback, turn)
+    let tail = p.base_length_mm
+    add_edge_flange(mut p, 2, tail, -turn)
+}
+
+// One tangency layout drives both forms. Each straight loses the setbacks
+// at both of its ends, while each developed arc contributes its allowance once.
+@derive(Copy)
+priv struct Fold {
+    priv angle: f64
+    priv radius: f64
+    priv allowance: f64
+    priv straight: f64
+}
+
+priv struct Wing {
+    priv inset: f64 = 0.0
+    priv reach: f64 = 0.0
+    priv folds: Vec<Fold> = []
+}
+
+priv struct Layout {
+    priv wings: Vec<Wing>
+    priv corners: Vec<bc_math.Vec2>
+}
+
+priv fn layout(p: SheetMetalPart) -> Layout {
+    let wings = Vec.filled<Wing>(4, Wing {})
+    let t = p.rule.thickness_mm
+    for f in p.flanges {
+        if f.edge_index >= 4 { continue }
+        let i = f.edge_index.to_u64()
+        let a = radians(f.angle_deg)
+        let r = if f.is_hem { f.hem_gap_mm * 0.5 } else { f.radius_mm }
+        let setback = if f.is_hem { 0.0 } else { bc_standards.outside_setback(t, r, a) }
+        let allowance = bc_standards.bend_allowance(t, r, a, p.rule.k_factor)
+        let n = wings[i].folds.len()
+        if n == 0 {
+            wings[i].inset = setback
+        } else {
+            wings[i].folds[n - 1].straight -= setback
+            wings[i].reach -= setback
+        }
+        let straight = f.length_mm - setback
+        wings[i].reach += straight + allowance
+        wings[i].folds.push(Fold { angle: a, radius: r, allowance, straight })
+    }
+    let w = p.base_width_mm - wings[1].inset - wings[3].inset
+    let h = p.base_length_mm - wings[0].inset - wings[2].inset
+    Layout { wings, corners: bc_brep.Profile2D.rect(0.5 * w, 0.5 * h, w, h).outer }
+}
+
+/// Develop the base and its four independent wings, leaving corner notches open.
+pub fn compute_flat_pattern(p: SheetMetalPart) -> FlatPattern {
+    develop(layout(p))
+}
+
+priv fn develop(plan: Layout) -> FlatPattern {
+    let origin = bc_math.Vec2.new(plan.wings[3].reach, plan.wings[0].reach)
+    let fp = FlatPattern { outer: [], holes: [], bend_lines: [],
+        width_mm: origin.x + plan.corners[2].x + plan.wings[1].reach,
+        height_mm: origin.y + plan.corners[2].y + plan.wings[2].reach,
+        bend_allowance_total_mm: 0.0 }
+    for i in 0..4 {
+        let a = origin.add(plan.corners[i])
+        let b = origin.add(plan.corners[(i + 1) % 4])
+        let out = b.sub(a).normalize().perp().neg()
+        let reach = plan.wings[i].reach
+        if (reach > 0.0) == (plan.wings[(i + 3) % 4].reach > 0.0) { fp.outer.push(a) }
+        if reach > 0.0 {
+            fp.outer.push(a.add(out.scale(reach)))
+            fp.outer.push(b.add(out.scale(reach)))
+        }
+        let distance = 0.0
+        for fold in plan.wings[i].folds {
+            let delta = out.scale(distance + 0.5 * fold.allowance)
+            fp.bend_lines.push(BendLine { start: a.add(delta), end: b.add(delta),
+                angle_deg: std.f64.abs(fold.angle) * 180.0 / std.f64.PI,
+                radius_mm: fold.radius, is_up: fold.angle > 0.0 })
+            fp.bend_allowance_total_mm += fold.allowance
+            distance += fold.allowance + fold.straight
+        }
+    }
+    fp
+}
+
+priv fn xy(p: bc_math.Vec2) -> bc_math.Vec3 { bc_math.Vec3.new(p.x, p.y, 0.0) }
+
+priv fn bend_skin(mut s: Shell, pl: bc_math.Plane, r: f64, width: f64, normal: bc_math.Vec3) -> Option<u32> {
+    if r < bc_math.DIST_TOL { return .None }
+    .Some(face(mut s, .Cylindrical, .Cylinder(bc_geom.CylinderSurf.new(pl, r, width)), normal, []))
+}
+
+/// Sweep the two sheet skins around their common bend axis. The end fans
+/// share the skin vertices, so no internal caps remain at tangent joins.
+priv fn wing_faces(mut s: Shell, start: bc_math.Vec3, span: bc_math.Vec3, wing: Wing, t: f64) {
+    let axis = span.normalize()
+    let up = bc_math.Vec3.unit_z()
+    let lo = start
+    let hi = start.add(up.scale(t))
+    for bend in wing.folds {
+        let sign = std.f64.signum(bend.angle)
+        let center = (if sign > 0.0 { hi } else { lo }).add(up.scale(sign * bend.radius))
+        let pl = bc_math.Plane.from_origin_normal(center, axis)
+        let low_r = lo.sub(center)
+        let high_r = hi.sub(center)
+        let low_id = bend_skin(mut s, pl, low_r.len(), span.len(), up.neg())
+        let high_id = bend_skin(mut s, pl, high_r.len(), span.len(), up)
+        let steps = std.f64.ceil(std.f64.abs(bend.angle) * 48.0 / std.f64.PI).to_u64()
+        for k in 1..=steps {
+            let rotation = bc_math.Quat.from_axis_angle(axis, -bend.angle * k.to_f64() / steps.to_f64())
+            let l = center.add(rotation.rotate_vec3(low_r))
+            let h = center.add(rotation.rotate_vec3(high_r))
+            if low_id is .Some(id) { s.mesh.push_quad(lo, lo.add(span), l.add(span), l, id) }
+            if high_id is .Some(id) { s.mesh.push_quad(hi, h, h.add(span), hi.add(span), id) }
+            if low_id is .None {
+                triangle(mut s, lo, h, hi)
+                triangle(mut s, lo.add(span), hi.add(span), h.add(span))
+            } else if high_id is .None {
+                triangle(mut s, lo, l, hi)
+                triangle(mut s, lo.add(span), hi.add(span), l.add(span))
+            } else {
+                panel(mut s, lo, l, h, hi)
+                panel(mut s, lo.add(span), hi.add(span), h.add(span), l.add(span))
+            }
+            lo = l
+            hi = h
+        }
+        up = hi.sub(lo).normalize()
+        let advance = axis.cross(up).scale(bend.straight)
+        let l = lo.add(advance)
+        let h = hi.add(advance)
+        panel(mut s, lo, lo.add(span), l.add(span), l)
+        panel(mut s, hi, h, h.add(span), hi.add(span))
+        panel(mut s, lo, l, h, hi)
+        panel(mut s, lo.add(span), hi.add(span), h.add(span), l.add(span))
+        lo = l
+        hi = h
+    }
+    panel(mut s, lo, lo.add(span), hi.add(span), hi)
+}
+
+/// Build either the developed blank or the bent part with concentric cylindrical skins.
+pub fn build_sheet_solid(p: SheetMetalPart) -> bc_brep.Solid fails { FeatureError } {
+    let t = p.rule.thickness_mm
+    dimensions([p.base_width_mm, p.base_length_mm, t])?
+    if !(p.rule.k_factor >= 0.0 && p.rule.k_factor <= 1.0) {
+        fail FeatureError { message: "K factor must lie between zero and one" }
+    }
+    for f in p.flanges {
+        let angle = std.f64.abs(f.angle_deg)
+        let valid_turn = if f.is_hem { f.angle_deg == 180.0 } else { angle > 1.0e-6 && angle < 180.0 }
+        if f.edge_index >= 4 || !valid_turn {
+            fail FeatureError { message: "Invalid sheet edge or turn" }
+        }
+    }
+    let plan = layout(p)
+    dimensions([plan.corners[2].x, plan.corners[2].y])?
+    for wing in plan.wings {
+        for fold in wing.folds {
+            dimensions([fold.straight, wing.reach])?
+            if fold.radius != 0.0 { dimensions([fold.radius])? }
+        }
+    }
+    if p.unfolded {
+        let fp = develop(plan)
+        return extrude(p.name, bc_math.Plane.xy(), bc_brep.Profile2D { outer: fp.outer, holes: fp.holes }, t)?
+    }
+    let s = shell()
+    let dz = bc_math.Vec3.unit_z().scale(t)
+    let a = xy(plan.corners[0])
+    let b = xy(plan.corners[1])
+    let c = xy(plan.corners[2])
+    let d = xy(plan.corners[3])
+    panel(mut s, a, d, c, b)
+    panel(mut s, a.add(dz), b.add(dz), c.add(dz), d.add(dz))
+    let returns: Vec<bc_brep.Solid> = []
+    for i in 0..4 {
+        let start = xy(plan.corners[i])
+        let end = xy(plan.corners[(i + 1) % 4])
+        let wing: view Wing = plan.wings[i]
+        if !wing.folds.is_empty() && wing.folds[0].radius == 0.0 && wing.folds[0].angle == std.f64.PI {
+            // A closed hem shares a whole face with the sheet. Fuse it so the
+            // contact patch disappears instead of retaining coincident skins.
+            panel(mut s, start, end, end.add(dz), start.add(dz))
+            let hem = shell()
+            panel(mut hem, start, start.add(dz), end.add(dz), end)
+            wing_faces(mut hem, start, end.sub(start), wing, t)
+            returns.push(close_shell("hem", move hem)?)
+        } else {
+            wing_faces(mut s, start, end.sub(start), wing, t)
+        }
+    }
+    let body = close_shell(p.name, move s)?
+    for hem in returns { body = combine(p.name, body, hem, .Union)? }
+    body
+}
+
+priv fn dxf_line(mut text: str, layer: str, a: bc_math.Vec2, b: bc_math.Vec2) {
+    text.push("0\nLINE\n8\n$layer\n10\n")
+    std.text.push_f64_shortest(mut text, a.x)
+    text.push("\n20\n")
+    std.text.push_f64_shortest(mut text, a.y)
+    text.push("\n30\n0\n11\n")
+    std.text.push_f64_shortest(mut text, b.x)
+    text.push("\n21\n")
+    std.text.push_f64_shortest(mut text, b.y)
+    text.push("\n31\n0\n")
+}
+
+priv fn dxf_loop(mut text: str, vertices: [bc_math.Vec2]) {
+    for i in 0..vertices.len() {
+        dxf_line(mut text, "OUTER", vertices[i], vertices[(i + 1) % vertices.len()])
+    }
+}
+
+/// ASCII DXF in mm. Both external and internal cuts use OUTER.
+pub fn export_flat_pattern_dxf(fp: FlatPattern) -> str {
+    let text = "0\nSECTION\n2\nHEADER\n9\n$$INSUNITS\n70\n4\n0\nENDSEC\n"
+    text.push("0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n70\n2\n")
+    text.push("0\nLAYER\n2\nOUTER\n70\n0\n62\n7\n6\nCONTINUOUS\n")
+    text.push("0\nLAYER\n2\nBEND\n70\n0\n62\n1\n6\nCONTINUOUS\n")
+    text.push("0\nENDTAB\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n")
+    dxf_loop(mut text, fp.outer.view_of())
+    for hole in fp.holes { dxf_loop(mut text, hole.view_of()) }
+    for bend in fp.bend_lines { dxf_line(mut text, "BEND", bend.start, bend.end) }
+    text.push("0\nENDSEC\n0\nEOF\n")
+    text
+}

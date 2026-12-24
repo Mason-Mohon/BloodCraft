@@ -1,0 +1,368 @@
+namespace bc_features
+
+priv fn assert_closed(s: bc_brep.Solid) {
+    assert s.is_valid && !s.is_sheet
+    assert s.mesh.is_watertight()
+    assert s.mass_properties().volume > 0.0
+    assert bc_brep.validate_solid(s).is_empty()
+}
+
+test "sheet L and U outside dimensions neutral axis and DXF" {
+    let rules = bc_standards.default_sheet_metal_rules()
+    let p = SheetMetalPart.new("bracket", rules[0], 60.0, 80.0)
+    add_edge_flange(mut p, 0, 20.0, 90.0)
+    let ba = std.f64.HALF_PI * 1.44
+    let l = compute_flat_pattern(p)
+    assert bc_math.approx_f64(l.height_mm, bc_standards.flat_length_l_bracket(80.0, 20.0, 1.0, 1.0, std.f64.HALF_PI, 0.44), 1.0e-9)
+    assert bc_math.approx_f64(l.bend_lines[0].start.y, 18.0 + ba / 2.0, 1.0e-9)
+    assert_closed(build_sheet_solid(p)?)
+    add_edge_flange(mut p, 2, 15.0, 90.0)
+    let u = compute_flat_pattern(p)
+    assert u.outer.len() == 4 && u.bend_lines.len() == 2
+    assert u.width_mm == 60.0
+    assert bc_math.approx_f64(u.height_mm, 107.0 + 2.0 * ba, 1.0e-9)
+    assert bc_math.approx_f64(u.bend_allowance_total_mm, 2.0 * ba, 1.0e-9)
+    assert bc_math.approx_f64(u.bend_lines[1].end.y, 94.0 + 1.5 * ba, 1.0e-9)
+    let dxf = export_flat_pattern_dxf(u)
+    assert dxf.contains("8\nBEND\n") && dxf.contains("8\nOUTER\n") && dxf.ends_with("0\nEOF\n")
+    let solid = build_sheet_solid(p)?
+    assert_closed(solid)
+    assert bc_brep.body_topology_summary(solid).cylindrical_faces == 4
+    assert bc_math.approx_f64(solid.aabb().max.z, 20.0, 1.0e-8)
+    p.unfolded = true
+    let blank = build_sheet_solid(p)?
+    assert_closed(blank)
+    assert bc_math.approx_f64(blank.mass_properties().volume, 60.0 * u.height_mm, 1.0e-6)
+}
+
+test "drafted mounting boss gussets and through bore" {
+    let o = bc_math.Vec3.zero()
+    let z = bc_math.Vec3.unit_z()
+    let boss = mounting_boss("boss", o, z, 12.0, 10.0, 4.0, 1.0, 4, 1.2)?
+    assert_closed(boss)
+    assert boss.aabb().size().x > 19.9
+    let pin = bc_brep.new_cylinder("pin", 1.8, 12.0, o, z, 24)?
+    assert !bc_brep.check_interference(boss, pin).overlaps
+    let plain = mounting_boss("boss", o, z, 12.0, 10.0, 4.0, 0.0, 0, 0.0)?
+    assert_closed(plain)
+    assert std.f64.abs(plain.mass_properties().volume - 252.0 * std.f64.PI) < 3.0
+}
+
+test "snap latch lip tongue and recessed groove" {
+    let hook = snap_fit_hook("clip", bc_math.Plane.xy(), 24.0, 6.0, 2.0, 3.0, 1.5, 0.7)?
+    assert_closed(hook)
+    assert hook.aabb().size().approx_eq(bc_math.Vec3.new(24.0, 6.0, 2.975), 1.0e-6)
+    let (lip, groove) = lip_and_groove("case", 50.0, 35.0, 3.0, 2.0, 1.2, 0.2)?
+    assert_closed(lip)
+    assert_closed(groove)
+    assert lip.aabb().min.z == -2.0 && groove.aabb().min.z == -5.2
+    assert !bc_brep.check_interference(lip, groove).overlaps
+}
+
+test "moulded pad draft and vent webbing" {
+    let o = bc_math.Vec3.zero()
+    let pad = rest_pad("pad", o, 50.0, 40.0, 3.0, 4.0)?
+    assert_closed(pad)
+    assert bc_brep.body_topology_summary(pad).cylindrical_faces == 4
+    assert std.f64.abs(pad.mass_properties().volume - (2000.0 - 64.0 + 16.0 * std.f64.PI) * 3.0) < 1.0
+    let rib = plastic_rib("rib", o, bc_math.Vec3.new(20.0, 0.0, 0.0), 10.0, 2.0, 2.0)?
+    assert_closed(rib)
+    assert rib.mass_properties().volume < 400.0
+    let grill = vent_grill_cut(pad, bc_math.Vec3.new(0.0, 0.0, 3.0), 15.0, 2, 4, 2.0, 4.0)?
+    assert_closed(grill)
+    assert grill.mass_properties().volume < pad.mass_properties().volume - 500.0
+}
+
+test "rolled IPE hollow SHS miter and grouped cut list" {
+    let o = bc_math.Vec3.zero()
+    let x = bc_math.Vec3.unit_x()
+    let y = bc_math.Vec3.unit_y()
+    let beam = build_frame_member(1, "IPE100", o, x.scale(500.0), std.f64.HALF_PI)?
+    assert_closed(beam.solid)
+    assert bc_math.approx_f64(beam.solid.aabb().size().y, 100.0, 1.0e-6)
+    let a = build_frame_member(2, "SHS40x40x3", x.scale(-300.0), o, 0.0)?
+    let b = build_frame_member(3, "SHS40x40x3", o, y.scale(300.0), 0.0)?
+    assert_closed(a.solid)
+    assert a.solid.faces[0].holes.len() == 1
+    let volume = a.solid.mass_properties().volume
+    miter_members(mut a, mut b)?
+    assert_closed(a.solid)
+    assert_closed(b.solid)
+    assert bc_math.approx_f64(a.miter_end_deg, 45.0, 1.0e-6)
+    assert bc_math.approx_f64(b.miter_start_deg, 45.0, 1.0e-6)
+    assert bc_math.approx_f64(a.solid.aabb().max.x, 20.0, 1.0e-5)
+    assert bc_math.approx_f64(a.solid.mass_properties().volume, volume, 0.01)
+    let cap = build_end_cap(a, 2.0, true)?
+    assert_closed(cap)
+    assert cap.mass_properties().volume > 4000.0
+    let rows = generate_cut_list([a, b, beam.clone(), beam])
+    assert rows.len() == 3 && rows[2].quantity == 2
+    let .Some(p) = bc_standards.lookup_profile("IPE100") else {
+        assert false
+        return
+    }
+    assert bc_math.approx_f64(rows[2].mass_kg, p.mass_kg_per_m, 1.0e-8)
+}
+
+test "triangular gusset straight and curved fillets" {
+    let o = bc_math.Vec3.zero()
+    let x = bc_math.Vec3.unit_x()
+    let y = bc_math.Vec3.unit_y()
+    let z = bc_math.Vec3.unit_z()
+    let plate = build_gusset("gusset", o, x, y, 40.0, 30.0, 4.0)?
+    assert_closed(plate)
+    assert bc_math.approx_f64(plate.mass_properties().volume, 2400.0, 1.0e-6)
+    let bead = build_weld_bead("fillet", o, z.scale(40.0), x, y, 3.0)?
+    assert_closed(bead)
+    assert bc_math.approx_f64(bead.mass_properties().volume, 180.0, 1.0e-6)
+    let arc = bc_geom.Arc3.new(bc_math.Plane.xy(), 30.0, 0.0, std.f64.HALF_PI)
+    let curved = build_curved_weld_bead("fillet", .Arc(arc), x, z, 3.0)?
+    assert_closed(curved)
+    assert bc_math.approx_f64(curved.mass_properties().volume, 4.5 * 31.0 * std.f64.HALF_PI, 0.1)
+    let circle = bc_geom.Circle3.new(bc_math.Plane.xy(), 30.0)
+    let ring = build_curved_weld_bead("ring", .Circle(circle), x, z, 3.0)?
+    assert_closed(ring)
+    assert bc_brep.body_topology_summary(ring).conical_faces == 1
+    assert bc_math.approx_f64(ring.mass_properties().volume, 4.5 * 31.0 * std.f64.TAU, 0.4)
+}
+
+test "involute spur gear polygon and axial bore" {
+    let params = bc_standards.SpurGearParams { teeth: 20, module_mm: 2.0 }
+    let gear = build_spur_gear_solid("gear", params, 10.0, 8.0)?
+    assert_closed(gear)
+    assert bc_brep.body_topology_summary(gear).cylindrical_faces == 1
+    assert gear.faces[0].holes.len() == 1
+    assert gear.faces[0].outer.len() == 20 * 46
+    assert bc_math.approx_f64(gear.faces[0].holes[0][0].len(), 4.0, 1.0e-7)
+    assert gear.aabb().size().x > 43.9 && gear.aabb().size().x <= 44.0
+    let area = gear.mass_properties().volume / 10.0
+    assert area > std.f64.PI * (17.5 * 17.5 - 16.0) && area < std.f64.PI * (22.0 * 22.0 - 16.0)
+}
+
+test "spline and timing pulley use standard profiles" {
+    let shaft = build_spline_shaft_solid("spline", 1.5, 24, 80.0)?
+    assert_closed(shaft)
+    assert shaft.aabb().size().x > 36.0 && shaft.aabb().size().z == 80.0
+    let pulley = build_pulley_solid("pulley", "GT2", 20, 6.0, 5.0)?
+    assert_closed(pulley)
+    assert pulley.faces[0].holes.len() == 1 && pulley.aabb().size().x < 13.0
+}
+
+test "M6 hex and recessed socket screws" {
+    let bolt = build_fastener_solid("hex", "M6", 25.0, true)?
+    assert_closed(bolt)
+    assert bc_math.approx_f64(bolt.aabb().size().z, 29.0, 1.0e-7)
+    let screw = build_fastener_solid("cap", "M6", 25.0, false)?
+    assert_closed(screw)
+    assert screw.aabb().size().approx_eq(bc_math.Vec3.new(10.0, 10.0, 31.0), 1.0e-6)
+    let volume = std.f64.PI * (9.0 * 25.0 + 25.0 * 6.0) - 3.0 * 25.0 * std.f64.sqrt(3.0) * 0.5
+    assert std.f64.abs(screw.mass_properties().volume - volume) < 4.0
+}
+
+test "608 catalog envelope and bore" {
+    let bearing = build_bearing_solid("bearing", "608")?
+    assert_closed(bearing)
+    assert bearing.aabb().size().approx_eq(bc_math.Vec3.new(22.0, 22.0, 7.0), 1.0e-7)
+    assert std.f64.abs(bearing.mass_properties().volume - std.f64.PI * 105.0 * 7.0) < 2.0
+}
+
+test "tube through perpendicular bend planes preserves annular section" {
+    let a = bc_math.Vec3.zero()
+    let b = bc_math.Vec3.new(60.0, 0.0, 0.0)
+    let c = bc_math.Vec3.new(60.0, 60.0, 0.0)
+    let d = bc_math.Vec3.new(60.0, 60.0, 60.0)
+    let tube = build_tube_route("pipe", [a, b, c, d], 10.0, 1.0, 15.0)?
+    assert_closed(tube)
+    let props = bc_brep.body_topology_summary(tube)
+    assert props.toroidal_faces == 4 && props.cylindrical_faces == 6
+    assert props.aabb.size().approx_eq(bc_math.Vec3.new(65.0, 70.0, 65.0), 1.0e-6)
+    let expected = (120.0 + 15.0 * std.f64.PI) * 9.0 * std.f64.PI
+    assert std.f64.abs(props.volume / expected - 1.0) < 0.004
+    assert (try build_tube_route("short", [a, b, c, d], 10.0, 1.0, 35.0)) is .Err(_)
+}
+
+test "strut lattice welded nodes and CAM connectivity" {
+    let cubic = build_strut_lattice_solid("cube", .CubicStrut, 2, 1, 1, 12.0, 0.6)?
+    assert_closed(cubic)
+    assert bc_brep.body_topology_summary(cubic).cylindrical_faces == 20
+    let octet = build_strut_lattice_solid("octet", .OctetTruss, 1, 1, 1, 12.0, 0.5)?
+    assert_closed(octet)
+    assert bc_brep.body_topology_summary(octet).cylindrical_faces == 36
+}
+
+test "adjacent sheet wings notches down bend hem and jog" {
+    let rules = bc_standards.default_sheet_metal_rules()
+    let p = SheetMetalPart.new("corner", rules[0], 50.0, 80.0)
+    add_edge_flange(mut p, 1, 14.0, -90.0)
+    add_hem(mut p, 2, 10.0, 0.8)
+    let fp = compute_flat_pattern(p)
+    assert fp.outer.len() == 6
+    assert !fp.bend_lines[0].is_up && fp.bend_lines[1].angle_deg == 180.0
+    let formed = build_sheet_solid(p)?
+    assert_closed(formed)
+    assert bc_math.approx_f64(formed.aabb().max.z, 2.8, 1.0e-8)
+    p.unfolded = true
+    assert_closed(build_sheet_solid(p)?)
+    let step = SheetMetalPart.new("jog", rules[0], 40.0, 100.0)
+    add_jog(mut step, -9.0, 45.0)
+    let jog = build_sheet_solid(step)?
+    assert_closed(jog)
+    assert bc_math.approx_f64(jog.aabb().min.z, -9.0, 1.0e-7)
+    assert compute_flat_pattern(step).bend_lines.len() == 2
+}
+
+test "tab fuses stock and cope removes material" {
+    let block = bc_brep.new_box("base", 20.0, 20.0, 2.0, bc_math.Vec3.zero(), true)?
+    let tab = add_tab(block, bc_math.Plane.xy().offset(1.0), 8.0, 10.0, 1.0)?
+    assert_closed(tab)
+    assert bc_math.approx_f64(tab.mass_properties().volume, 880.0, 1.0e-6)
+    let bar = build_frame_member(1, "SHS40x40x3", bc_math.Vec3.zero(), bc_math.Vec3.unit_z().scale(150.0), 0.0)?
+    let notch = bc_brep.new_box("notch", 10.0, 14.0, 10.0, bc_math.Vec3.new(20.0, 0.0, 150.0), true)?
+    let cut = cope_member(bar, notch)?
+    assert_closed(cut)
+    assert bc_math.approx_f64(bar.solid.mass_properties().volume - cut.mass_properties().volume, 210.0, 1.0e-5)
+}
+
+test "frame miter at both ends of a rolled IPE" {
+    let a = bc_math.Vec3.zero()
+    let b = bc_math.Vec3.unit_x().scale(400.0)
+    let c = bc_math.Vec3.unit_y().scale(400.0)
+    let mid = build_frame_member(1, "IPE100", a, b, 0.25)?
+    let side = build_frame_member(2, "IPE100", a, c, 0.0)?
+    let last = build_frame_member(3, "IPE100", b, c, 0.0)?
+    miter_members(mut mid, mut side)?
+    miter_members(mut mid, mut last)?
+    assert_closed(mid.solid)
+    assert bc_math.approx_f64(mid.miter_start_deg, 45.0, 1.0e-8)
+    assert bc_math.approx_f64(mid.miter_end_deg, 67.5, 1.0e-8)
+    assert_closed(build_end_cap(mid, 2.0, false)?)
+}
+
+test "boss ribs on three and six axes" {
+    let z = bc_math.Vec3.unit_z()
+    for n in [3u64, 6u64] {
+        let boss = mounting_boss("boss", bc_math.Vec3.zero(), z, 10.0, 8.0, 3.0, 0.0, n, 1.0)?
+        assert_closed(boss)
+    }
+}
+
+test "vent with six spokes on plate" {
+    let plate = bc_brep.new_box("plate", 80.0, 80.0, 2.0, bc_math.Vec3.zero(), true)?
+    let cut = vent_grill_cut(plate, bc_math.Vec3.unit_z(), 24.0, 3, 6, 3.0, 3.0)?
+    assert_closed(cut)
+    assert cut.mass_properties().volume < 12000.0
+}
+
+test "reject invalid dimensions catalogs and degenerate geometry" {
+    let o = bc_math.Vec3.zero()
+    let z = bc_math.Vec3.unit_z()
+    assert (try mounting_boss("boss", o, z, 8.0, 6.0, 7.0, 1.0, 0, 0.0)) is .Err(_)
+    assert (try rest_pad("pad", o, 1.0, 4.0, 2.0, 1.0)) is .Err(_)
+    assert (try lip_and_groove("rim", 20.0, 20.0, 1.0, 1.0, 1.0, 0.1)) is .Err(_)
+    assert (try build_frame_member(1, "IPE100", o, o, 0.0)) is .Err(_)
+    assert (try build_frame_member(2, "XYZ", o, z, 0.0)) is .Err(_)
+    assert (try build_gusset("flat", o, z, z, 10.0, 10.0, 1.0)) is .Err(_)
+    assert (try build_bearing_solid("unknown", "xyz")) is .Err(_)
+    assert (try build_fastener_solid("unknown", "unknown", 20.0, true)) is .Err(_)
+    assert (try build_tube_route("bad", [o, z], 3.0, 2.0, 4.0)) is .Err(_)
+    assert (try build_pulley_solid("bad", "GT2", 12, 8.0, 70.0)) is .Err(_)
+    assert (try build_strut_lattice_solid("bad", .CubicStrut, 0, 1, 1, 12.0, 1.0)) is .Err(_)
+}
+
+test "closed return hem and sharp inside bend retain material" {
+    let rules = bc_standards.default_sheet_metal_rules()
+    let p = SheetMetalPart.new("hem", rules[0], 50.0, 80.0)
+    add_hem(mut p, 0, 12.0, 0.0)
+    let body = build_sheet_solid(p)?
+    assert_closed(body)
+    assert bc_math.approx_f64(body.aabb().max.z, 2.0, 1.0e-6)
+    assert bc_math.approx_f64(body.mass_properties().volume, 50.0 * (92.0 + std.f64.HALF_PI), 0.1)
+    let q = SheetMetalPart.new("sharp", rules[0], 25.0, 20.0)
+    q.rule.bend_radius_mm = 0.0
+    add_edge_flange(mut q, 3, 12.0, -90.0)
+    assert_closed(build_sheet_solid(q)?)
+}
+
+test "mixed square tube and beam trim at common start" {
+    let o = bc_math.Vec3.zero()
+    let a = build_frame_member(1, "SHS40x40x2", o, bc_math.Vec3.unit_x().scale(250.0), 0.0)?
+    let b = build_frame_member(2, "IPE80", o, bc_math.Vec3.unit_z().scale(300.0), 0.0)?
+    miter_members(mut a, mut b)?
+    assert_closed(a.solid)
+    assert_closed(b.solid)
+    assert bc_math.approx_f64(b.solid.aabb().min.z, -23.0, 1.0e-6)
+}
+
+test "multiple gear sizes and belt families" {
+    for count in [12u64, 16u64, 24u64, 36u64] {
+        let p = bc_standards.SpurGearParams { teeth: count, module_mm: 1.0 }
+        let g = build_spur_gear_solid("gear", p, 6.0, 3.0)?
+        assert_closed(g)
+    }
+    for belt in ["MXL", "HTD-3M", "HTD5M"] {
+        assert_closed(build_pulley_solid("pulley", belt, 18, 9.0, 4.0)?)
+    }
+}
+
+test "single ring continuous slot and ribbed full depth cut" {
+    let plate = bc_brep.new_box("plate", 80.0, 80.0, 2.0, bc_math.Vec3.zero(), true)?
+    let cut = vent_grill_cut(plate, bc_math.Vec3.unit_z(), 24.0, 1, 0, 3.0, 2.0)?
+    assert_closed(cut)
+    assert cut.mass_properties().volume < 12000.0
+    let many = vent_grill_cut(plate, bc_math.Vec3.unit_z(), 24.0, 3, 8, 2.0, 2.0)?
+    assert_closed(many)
+}
+
+test "arbitrary axis drafted boss with radial ribs" {
+    let o = bc_math.Vec3.new(-4.0, 2.0, 1.0)
+    let z = bc_math.Vec3.new(1.0, 2.0, 3.0)
+    assert_closed(mounting_boss("boss", o, z, 12.0, 8.0, 3.2, 2.0, 4, 1.0)?)
+}
+
+test "annular tube on an oblique path" {
+    let a = bc_math.Vec3.zero()
+    let b = bc_math.Vec3.new(40.0, 10.0, 25.0)
+    let c = bc_math.Vec3.new(40.0, 45.0, 12.0)
+    let d = bc_math.Vec3.new(80.0, 80.0, 0.0)
+    assert_closed(build_tube_route("pipe", [a, b, c, d], 7.0, 1.2, 12.0)?)
+    assert_closed(build_tube_route("pipe", [a, b], 7.0, 1.2, 0.0)?)
+}
+
+test "full metric head catalog produces watertight fasteners" {
+    for size in bc_standards.fastener_catalog() {
+        for hex in [false, true] {
+            let part = build_fastener_solid("screw", size.thread, 3.0 * size.nominal_mm, hex)?
+            assert_closed(part)
+        }
+    }
+}
+
+test "fully radiused pads and four flange blank" {
+    let o = bc_math.Vec3.zero()
+    assert_closed(rest_pad("pill", o, 12.0, 6.0, 2.0, 3.0)?)
+    assert_closed(rest_pad("round", o, 6.0, 6.0, 2.0, 3.0)?)
+    let rules = bc_standards.default_sheet_metal_rules()
+    let p = SheetMetalPart.new("tray", rules[1], 50.0, 80.0)
+    for i in 0..4 { add_edge_flange(mut p, i.to_u32(), 15.0, 90.0) }
+    let fp = compute_flat_pattern(p)
+    assert fp.outer.len() == 12 && fp.bend_lines.len() == 4
+    assert_closed(build_sheet_solid(p)?)
+    p.unfolded = true
+    let blank = build_sheet_solid(p)?
+    assert_closed(blank)
+    let reach = 12.0 + std.f64.HALF_PI * 1.5 * 1.44
+    assert bc_math.approx_f64(blank.mass_properties().volume, 1.5 * (44.0 * 74.0 + 236.0 * reach), 1.0e-6)
+}
+
+test "CAM seed and body centered networks form closed lattices" {
+    assert_closed(build_strut_lattice_solid("seeds", .Voronoi, 1, 1, 1, 15.0, 0.4)?)
+    assert_closed(build_strut_lattice_solid("bcc", .Gyroid, 1, 1, 1, 15.0, 0.4)?)
+}
+
+test "blind ventilation cut stops at specified planes" {
+    let plate = bc_brep.new_box("plate", 60.0, 60.0, 6.0, bc_math.Vec3.zero(), true)?
+    let cut = vent_grill_cut(plate, bc_math.Vec3.zero(), 15.0, 1, 4, 2.0, 1.5)?
+    assert_closed(cut)
+    let removed = plate.mass_properties().volume - cut.mass_properties().volume
+    assert removed > 210.0 && removed < 265.0
+}

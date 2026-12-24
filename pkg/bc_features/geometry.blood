@@ -1,0 +1,175 @@
+namespace bc_features
+
+// The feature/kernel boundary owns units, checked construction and loop conventions.
+priv fn radians(deg: f64) -> f64 { deg * (std.f64.PI / 180.0) }
+
+priv fn dimensions(values: [f64]) fails { FeatureError } {
+    for v in values {
+        if !(v > bc_math.DIST_TOL && v < 1.0e9) {
+            fail FeatureError { message: "Expected a positive finite dimension in mm, got $v" }
+        }
+    }
+}
+
+priv fn direction(v: bc_math.Vec3) -> bc_math.Vec3 fails { FeatureError } {
+    dimensions([v.len()])?
+    v.normalize()
+}
+
+/// Require bounded coordinates before the kernel quantizes them into spatial cells.
+priv fn point(p: bc_math.Vec3) fails { FeatureError } {
+    if !(p.len_sq() < 1.0e18) { fail FeatureError { message: "Invalid point" } }
+}
+
+priv fn checked(move solid: bc_brep.Solid) -> bc_brep.Solid fails { FeatureError } {
+    if !solid.is_valid || solid.is_sheet {
+        let issues = bc_brep.validate_solid(solid)
+        let why = if issues.is_empty() { "Expected a closed solid" } else { issues[0].clone() }
+        fail FeatureError { message: "${solid.name} $why" }
+    }
+    solid
+}
+
+priv fn kernel(move attempt: Result<bc_brep.Solid, bc_brep.KernelError>) -> bc_brep.Solid fails { FeatureError } {
+    match attempt {
+        .Ok(s) => checked(move s)?
+        .Err(e) => fail FeatureError { message: e.message.clone() }
+    }
+}
+
+priv fn combine(name: str, a: bc_brep.Solid, b: bc_brep.Solid, op: bc_brep.BoolOp) -> bc_brep.Solid fails { FeatureError } {
+    kernel(try bc_brep.boolean_op(name, a, b, op))?
+}
+
+priv fn extrude(name: str, plane: bc_math.Plane, profile: bc_brep.Profile2D, height: f64) -> bc_brep.Solid fails { FeatureError } {
+    dimensions([height])?
+    point(plane.origin)?
+    if !(std.f64.abs(plane.x_axis.len_sq() - 1.0) < 1.0e-6
+        && std.f64.abs(plane.y_axis.len_sq() - 1.0) < 1.0e-6
+        && std.f64.abs(plane.normal.len_sq() - 1.0) < 1.0e-6
+        && plane.x_axis.cross(plane.y_axis).dist(plane.normal) < 1.0e-6) {
+        fail FeatureError { message: "Expected an orthonormal work plane" }
+    }
+    for v in profile.outer {
+        if !(v.len_sq() < 1.0e18) { fail FeatureError { message: "Invalid profile vertex" } }
+    }
+    kernel(try bc_brep.extrude_profile(name, plane, profile, height, 0.0, 0.0, .None))?
+}
+
+/// Catalog contours repeat the first vertex. Kernel profiles close implicitly.
+priv fn contour(points: [(f64, f64)]) -> Vec<bc_math.Vec2> {
+    let vertices = Vec.with_capacity<bc_math.Vec2>(points.len())
+    for (x, y) in points {
+        vertices.push(bc_math.Vec2.new(x, y))
+    }
+    let n = vertices.len()
+    if n > 1 && vertices[0].dist(vertices[n - 1]) < 1.0e-8 { vertices.truncate(n - 1) }
+    vertices
+}
+
+/// Trimmed analytic faces and their matching triangles. Keep the sampled boundary
+/// here since the kernel's generic surface mesher tessellates whole cylinders and tori.
+priv struct Shell {
+    priv mesh: bc_geom.TriMesh
+    priv faces: Vec<bc_brep.BRepFace>
+}
+
+priv fn shell() -> Shell { Shell { mesh: bc_geom.TriMesh.new(), faces: [] } }
+
+priv fn face(mut s: Shell, kind: bc_brep.FaceKind, surface: bc_geom.Surface3D,
+    normal: bc_math.Vec3, move outline: Vec<bc_math.Vec3>) -> u32 {
+    let id = s.faces.len().to_u32()
+    let f = bc_brep.BRepFace {
+        id, name: "face_$id", kind, surface: surface.clone(), outer: outline, holes: [],
+        normal, area: 0.0, center: bc_math.Vec3.zero(),
+        cyl_axis: .None, cyl_origin: .None, cyl_radius: .None
+    }
+    if surface is .Cylinder(c) {
+        f.cyl_axis = .Some(c.plane.normal)
+        f.cyl_origin = .Some(c.plane.origin)
+        f.cyl_radius = .Some(c.radius)
+    }
+    s.faces.push(move f)
+    id
+}
+
+priv fn panel(mut s: Shell, a: bc_math.Vec3, b: bc_math.Vec3, c: bc_math.Vec3, d: bc_math.Vec3) {
+    let normal = b.sub(a).cross(c.sub(a)).normalize()
+    let id = face(mut s, .Planar, .Planar(bc_math.Plane.from_origin_normal(a, normal)), normal, [a, b, c, d])
+    s.mesh.push_quad(a, b, c, d, id)
+}
+
+priv fn close_shell(name: str, move s: Shell) -> bc_brep.Solid fails { FeatureError } {
+    let body = bc_brep.Solid { id: 0, name: name.clone(), faces: s.faces, edges: [],
+        mesh: s.mesh, is_sheet: false, is_valid: false }
+    bc_brep.rebuild_edges_and_mesh(mut body, 0.01)
+    checked(move body)?
+}
+
+priv fn triangle(mut s: Shell, a: bc_math.Vec3, b: bc_math.Vec3, c: bc_math.Vec3) {
+    let n = b.sub(a).cross(c.sub(a)).normalize()
+    let id = face(mut s, .Planar, .Planar(bc_math.Plane.from_origin_normal(a, n)), n, [a, b, c])
+    s.mesh.push_tri(a, b, c, id)
+}
+
+/// A run of edges on one circular arc of an extruded profile. Indices count
+/// outer edges first and then the edges of each inner loop in order.
+@derive(Copy)
+priv struct RoundWall {
+    priv first: u64
+    priv count: u64
+    priv center: bc_math.Vec2
+    priv radius: f64
+}
+
+/// Keep the kernel's cap triangulation, but group the sampled arc chords
+/// under one analytic cylindrical face for picking, export and downstream cuts.
+priv fn round_extrusion(name: str, plane: bc_math.Plane, profile: bc_brep.Profile2D,
+    height: f64, arcs: [RoundWall]) -> bc_brep.Solid fails { FeatureError } {
+    let body = extrude(name, plane, profile, height)?
+    let faces: Vec<bc_brep.BRepFace> = []
+    let remap: Vec<u32> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    // extrude_profile emits the two caps before the wall faces.
+    while i < body.faces.len() {
+        let id = faces.len().to_u32()
+        let f = body.faces[i].clone()
+        f.id = id
+        if j < arcs.len() && arcs[j].first + 2 == i {
+            let arc = arcs[j]
+            if arc.count == 0 || arc.count > body.faces.len() - i {
+                fail FeatureError { message: "Circular wall collapsed below kernel tolerance" }
+            }
+            let pl = plane
+            pl.origin = plane.unproject_2d(arc.center)
+            f.kind = .Cylindrical
+            f.surface = .Cylinder(bc_geom.CylinderSurf.new(pl, arc.radius, height))
+            f.cyl_axis = .Some(plane.normal)
+            f.cyl_origin = .Some(pl.origin)
+            f.cyl_radius = .Some(arc.radius)
+            f.outer.clear()
+            for k in i..(i + arc.count) {
+                f.outer.push(body.faces[k].outer[0])
+                remap.push(id)
+            }
+            let last = i + arc.count - 1
+            if f.outer[0].dist(body.faces[last].outer[1]) > bc_math.DIST_TOL {
+                f.outer.push(body.faces[last].outer[1])
+                f.outer.push(body.faces[last].outer[2])
+                for k in 0..arc.count { f.outer.push(body.faces[last - k].outer[3]) }
+            }
+            i += arc.count
+            j += 1
+        } else {
+            remap.push(id)
+            i += 1
+        }
+        faces.push(move f)
+    }
+    if j != arcs.len() { fail FeatureError { message: "Incomplete circular profile" } }
+    body.faces = faces
+    for id in mut body.mesh.face_ids { id = remap[id.to_u64()] }
+    bc_brep.rebuild_edges_and_mesh(mut body, 0.01)
+    checked(move body)?
+}

@@ -1,0 +1,202 @@
+namespace bc_features
+
+/// Recover a closed body from an indexed triangle mesh. Weld coincident
+/// vertices, orient the triangles and recognize whole spheres and cylinders
+/// within tolerance_mm. Other shapes retain their connected planar patches.
+/// Missing triangles and non-manifold edges are errors.
+pub fn reconstruct_mesh(name: str, mesh: bc_geom.TriMesh, tolerance_mm: f64) -> bc_brep.Solid fails { FeatureError } {
+    dimensions([tolerance_mm])?
+    if mesh.indices.len() % 3 != 0 || mesh.tri_count() < 4 {
+        fail FeatureError { message: "Expected indexed triangles" }
+    }
+    for p in mesh.positions { point(p)? }
+    for i in mesh.indices {
+        if i.to_u64() >= mesh.positions.len() { fail FeatureError { message: "Invalid mesh vertex index" } }
+    }
+    let m = mesh.weld_vertices(std.f64.min(1.0e-6, tolerance_mm))
+    orient_mesh(mut m)?
+    let props = m.mass_properties()
+    if !props.is_watertight { fail FeatureError { message: "Mesh has an open boundary" } }
+    if props.volume < 0.0 {
+        for t in 0..m.tri_count() { flip_triangle(mut m, t) }
+    }
+    if m.vertex_count() >= 12 {
+        let center = props.centroid
+        let axes = props.principal_axes
+        for dir in [bc_math.Vec3.unit_x(), bc_math.Vec3.unit_y(), bc_math.Vec3.unit_z()] {
+            let axis = axes.mul_vec(dir)
+            if fit_round_body(name, m, center, .Some(axis), tolerance_mm) is .Some(cylinder) {
+                return checked(move cylinder)?
+            }
+        }
+        if fit_round_body(name, m, center, .None, tolerance_mm) is .Some(sphere) {
+            return checked(move sphere)?
+        }
+    }
+    planar_patches(name, m)?
+}
+
+priv fn vertex(m: bc_geom.TriMesh, t: u64, k: u64) -> bc_math.Vec3 {
+    m.positions[m.indices[3 * t + k].to_u64()]
+}
+
+priv fn flip_triangle(mut m: bc_geom.TriMesh, t: u64) {
+    let i = 3 * t
+    let a = m.indices[i]
+    m.indices[i] = m.indices[i + 1]
+    m.indices[i + 1] = a
+}
+
+priv fn edge_key(u: u32, v: u32) -> u64 { (u.to_u64() << 32) | v.to_u64() }
+
+/// Propagate winding using undirected edge incidence. This also detects
+/// holes and oversubscribed edges before following any adjacency links.
+priv fn orient_mesh(mut m: bc_geom.TriMesh) fails { FeatureError } {
+    let edges: Map<u64, (u64, bool)> = Map.new()
+    let neighbors = Vec.filled<Vec<(u64, bool)>>(m.tri_count(), [])
+    for t in 0..m.tri_count() {
+        let a = vertex(m, t, 0)
+        if vertex(m, t, 1).sub(a).cross(vertex(m, t, 2).sub(a)).len() < 1.0e-12 {
+            fail FeatureError { message: "Degenerate facet" }
+        }
+        for k in 0..3 {
+            let u = m.indices[3 * t + k]
+            let v = m.indices[3 * t + (k + 1) % 3]
+            let key = if u < v { edge_key(u, v) } else { edge_key(v, u) }
+            if edges.get_cloned(key) is .Some((other, forward)) {
+                let same = forward == (u < v)
+                neighbors[other].push((t, same))
+                neighbors[t].push((other, same))
+            } else { let _ = edges.insert(key, (t, u < v)) }
+        }
+    }
+    let visited = Vec.filled<bool>(m.tri_count(), false)
+    let reverse = Vec.filled<bool>(m.tri_count(), false)
+    for seed in 0..m.tri_count() {
+        if visited[seed] { continue }
+        let queue: Vec<u64> = [seed]
+        visited[seed] = true
+        let i: u64 = 0
+        while i < queue.len() {
+            let t = queue[i]
+            i += 1
+            if neighbors[t].len() != 3 { fail FeatureError { message: "Open or non-manifold mesh edge" } }
+            if reverse[t] { flip_triangle(mut m, t) }
+            for (other, same) in neighbors[t] {
+                if visited[other] { continue }
+                visited[other] = true
+                reverse[other] = same != reverse[t]
+                queue.push(other)
+            }
+        }
+    }
+}
+
+// A body of revolution has a principal axis through its centroid. Bound
+// the radial deviation over triangles too, so four box corners on a common
+// circle cannot turn a square prism into a cylinder.
+priv fn fit_round_body(name: str, m: bc_geom.TriMesh, center: bc_math.Vec3,
+    axis: Option<bc_math.Vec3>, tol: f64) -> Option<bc_brep.Solid> {
+    let z = axis ?? bc_math.Vec3.zero()
+    let half = 0.0
+    let r = 0.0
+    for p in m.positions {
+        let delta = p.sub(center)
+        let h = z.dot(delta)
+        r = std.f64.max(r, delta.sub(z.scale(h)).len())
+        half = std.f64.max(half, std.f64.abs(h))
+    }
+    if !(r > tol) || (axis is .Some(_) && half <= tol) { return .None }
+    let caps = [false, false]
+    for t in 0..m.tri_count() {
+        let a = vertex(m, t, 0).sub(center)
+        let b = vertex(m, t, 1).sub(center)
+        let c = vertex(m, t, 2).sub(center)
+        let n = b.sub(a).cross(c.sub(a)).normalize()
+        if axis is .Some(_) && std.f64.abs(n.dot(z)) > 0.999999 {
+            let side = std.f64.signum(n.dot(z))
+            for p in [a, b, c] {
+                if std.f64.abs(p.dot(z) - side * half) > tol { return .None }
+            }
+            if side > 0.0 { caps[1] = true } else { caps[0] = true }
+        } else {
+            let radial_normal = n.sub(z.scale(n.dot(z))).normalize()
+            for p in [a, b, c] {
+                if p.dot(radial_normal) < r - tol { return .None }
+            }
+        }
+    }
+    if axis is .Some(_) {
+        if !caps[0] || !caps[1] { return .None }
+        if (try bc_brep.new_cylinder(name, r, 2.0 * half, center.sub(z.scale(half)), z, 96)) is .Ok(body) {
+            return .Some(move body)
+        }
+    } else if (try bc_brep.new_sphere(name, r, center, 96, 48)) is .Ok(body) {
+        return .Some(move body)
+    }
+    .None
+}
+
+/// Flood only across shared edges. Disconnected coplanar patches must
+/// remain separate faces, and clockwise boundaries are holes.
+priv fn planar_patches(name: str, m: bc_geom.TriMesh) -> bc_brep.Solid fails { FeatureError } {
+    let owner: Map<u64, u64> = Map.new()
+    let planes: Vec<bc_math.Plane> = []
+    for t in 0..m.tri_count() {
+        let .Some(pl) = bc_math.Plane.from_three_points(vertex(m, t, 0), vertex(m, t, 1), vertex(m, t, 2)) else {
+            fail FeatureError { message: "Cannot fit facet plane" }
+        }
+        planes.push(pl)
+        for k in 0..3 {
+            let _ = owner.insert(edge_key(m.indices[t * 3 + k], m.indices[t * 3 + (k + 1) % 3]), t)
+        }
+    }
+    let s = shell()
+    let used = Vec.filled<bool>(m.tri_count(), false)
+    for seed in 0..m.tri_count() {
+        if used[seed] { continue }
+        let pl = planes[seed]
+        let queue: Vec<u64> = [seed]
+        used[seed] = true
+        let rim: Map<u32, u32> = Map.new()
+        let starts: Vec<u32> = []
+        let i: u64 = 0
+        while i < queue.len() {
+            let t = queue[i]
+            i += 1
+            for k in 0..3 {
+                let a = m.indices[t * 3 + k]
+                let b = m.indices[t * 3 + (k + 1) % 3]
+                let .Some(other) = owner.get_cloned(edge_key(b, a)) else {
+                    fail FeatureError { message: "Missing opposite facet" }
+                }
+                if planes[other].normal.dist(pl.normal) < 1.0e-9 && std.f64.abs(pl.signed_distance(planes[other].origin)) < 1.0e-8 {
+                    if !used[other] {
+                        used[other] = true
+                        queue.push(other)
+                    }
+                } else {
+                    let _ = rim.insert(a, b)
+                    starts.push(a)
+                }
+            }
+        }
+        let id = face(mut s, .Planar, .Planar(pl), pl.normal, []).to_u64()
+        for start in starts {
+            if !rim.contains(start) { continue }
+            let ring: Vec<bc_math.Vec3> = []
+            let a = start
+            let area = 0.0
+            while rim.get_cloned(a) is .Some(b) {
+                let p = m.positions[a.to_u64()]
+                ring.push(p)
+                area += pl.project_to_2d(p).cross(pl.project_to_2d(m.positions[b.to_u64()]))
+                let _ = rim.remove(a)
+                a = b
+            }
+            if a != start { fail FeatureError { message: "Ambiguous patch boundary" } }
+            if area > 0.0 { s.faces[id].outer = ring } else { s.faces[id].holes.push(move ring) }
+        }
+    }
+    close_shell(name, move s)?
+}

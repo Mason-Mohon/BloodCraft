@@ -1,0 +1,195 @@
+/// Serialization round-trip, schema validation, out-of-order parameter DAG loading,
+/// and deterministic `format_textconv` verification tests for `bc_doc`.
+namespace bc_doc
+
+test "json round trip preserves out of order param dependencies imperial units canvases and rollback" {
+    let doc = Document.new("ImperialPart")
+    doc.metadata.units = bc_color.DisplayUnits {
+        length: .In
+        angle: .Rad
+        mass: .Lb
+        precision: 3u8
+    }
+
+    // Add A first, then B, then make A depend on B so A appears before B in insertion order.
+    doc.add_param("A", "10 mm", .Length, "dependent first")?
+    doc.add_param("B", "15 mm", .Length, "base param")?
+    doc.set_param("A", "B * 2")?
+    doc.params.set_feature_param("B", true)?
+
+    let (_, _) = doc.add_construct_geom(
+        "OffP",
+        .OffsetPlane { base_plane: "XY", offset_expr: "B" },
+    )
+    let (_, _) = doc.add_construct_geom(
+        "AngP",
+        .AnglePlane { base_plane: "XY", axis: bc_math.Vec3.unit_y(), angle_expr: "30 deg" },
+    )
+    let (_, _) = doc.add_construct_geom(
+        "TriP",
+        .ThreePointPlane {
+            p0: bc_math.Vec3.zero()
+            p1: bc_math.Vec3.new(5.0, 0.0, 0.0)
+            p2: bc_math.Vec3.new(0.0, 5.0, 0.0)
+        },
+    )
+    let (_, _) = doc.add_construct_geom(
+        "MidP",
+        .MidPlane {
+            p0: bc_math.Vec3.zero()
+            p1: bc_math.Vec3.new(0.0, 0.0, 12.0)
+            normal: bc_math.Vec3.unit_z()
+        },
+    )
+    let (_, _) = doc.add_construct_geom(
+        "Ax1",
+        .AxisTwoPoints { p0: bc_math.Vec3.zero(), p1: bc_math.Vec3.new(1.0, 0.0, 0.0) },
+    )
+    let (_, _) = doc.add_construct_geom(
+        "Pt1",
+        .PointCoords { pos: bc_math.Vec3.new(3.0, 4.0, 5.0) },
+    )
+
+    let (_, _) = add_feature(
+        mut doc,
+        "BaseBox",
+        .Box {
+            length_expr: "A"
+            width_expr: "B"
+            height_expr: "10"
+            origin: bc_math.Vec3.zero()
+            centered: false
+            op: .NewBody
+            target_body: .None
+        },
+        "Main",
+    )
+    let (_, _) = add_feature(
+        mut doc,
+        "ExtraBox",
+        .Box {
+            length_expr: "5"
+            width_expr: "5"
+            height_expr: "5"
+            origin: bc_math.Vec3.new(50.0, 0.0, 0.0)
+            centered: false
+            op: .NewBody
+            target_body: .None
+        },
+        "Extra",
+    )
+
+    let custom_app = bc_color.Appearance {
+        name: "Custom Coat"
+        color: bc_color.from_rgba(0.25f32, 0.50f32, 0.75f32, 1.0f32)
+        opacity: 0.85
+        pbr: bc_color.PbrProps {
+            metallic: 0.6
+            roughness: 0.22
+            dielectric_ior: 1.55
+            clearcoat: 0.9
+            clearcoat_roughness: 0.1
+            emission_strength: 0.0
+            subsurface: 0.05
+            anisotropy: 0.3
+        }
+    }
+    doc.set_body_appearance("Main", custom_app)?
+    doc.set_body_visibility("Main", false)?
+
+    let _ = doc.add_canvas("Blueprint", bc_math.Plane.xy(), 120.0, 80.0, 0.5)
+    let _ = set_rollback(mut doc, .Some(7))
+
+    let json = save_design_json(doc)
+    let loaded = load_design_json(json)?
+
+    assert loaded.metadata.units.length == .In
+    assert loaded.metadata.units.angle == .Rad
+    assert loaded.metadata.units.mass == .Lb
+    assert loaded.metadata.units.precision == 3u8
+    assert bc_math.approx_f64(loaded.params.get_value("A")?, 30.0, 1.0e-9)
+    assert loaded.params.get("B") is .Some(bp) && bp.is_feature_param
+    assert loaded.construct_geoms.len() == 6
+    assert loaded.canvases.len() == 1 && bc_math.approx_f64(loaded.canvases[0].opacity, 0.5, 1.0e-9)
+    assert loaded.rollback_index == .Some(7)
+    // Only Main is built before rollback marker (ExtraBox is rolled back)
+    assert loaded.bodies.len() == 1
+    assert bc_math.approx_f64(loaded.total_volume(), 4500.0, 1.0e-3)
+    assert loaded.find_body("Main") is .Some(mb)
+        && !mb.visible
+        && mb.appearance.name == "Custom Coat"
+        && bc_math.approx_f64(mb.appearance.opacity, 0.85, 1.0e-6)
+        && bc_math.approx_f64(mb.appearance.pbr.clearcoat, 0.9, 1.0e-6)
+
+    // Rollback marker appears in deterministic textconv output
+    let tc = format_textconv(loaded)
+    assert tc.contains("--- ROLLBACK MARKER ---")
+    assert tc == format_textconv(doc)
+}
+
+test "json round trip preserves imported solid circle sketch constraints and feature varieties" {
+    let doc = Document.new("RichRoundTrip")
+    doc.add_param("R", "8 mm", .Length, "circle radius")?
+
+    let sk_id = doc.add_sketch("RoundSk", bc_math.Plane.xy())
+    let .Some(sidx) = doc.find_sketch_index(sk_id) else { assert false; return }
+    let sk = doc.sketches[sidx].clone()
+    let c_ids = sk.add_circle_center(bc_math.Vec2.zero(), 8.0)?
+    let _ = sk.add_constraint(.Fix { point: c_ids.points[0], x: 0.0, y: 0.0 })?
+    let _ = sk.add_constraint(.Radius { curve: c_ids.curves[0], value: 8.0, expr: "R" })?
+    let _ = sk.add_centerline(bc_math.Vec2.new(-10.0, 0.0), bc_math.Vec2.new(10.0, 0.0))?
+    doc.sketches[sidx] = move sk
+
+    let (_, _) = add_feature(mut doc, "Disc", .Extrude {
+        sketch_id: sk_id
+        profile_index: 0
+        dist_pos_expr: "5"
+        dist_neg_expr: "0"
+        symmetric: true
+        taper_deg_expr: "0"
+        thin_wall_expr: ""
+        op: .NewBody
+        target_body: .None
+    }, "Disc")
+
+    let (_, _) = add_feature(mut doc, "Bore", .Hole {
+        target_body: "Disc"
+        origin: bc_math.Vec3.new(0.0, 0.0, 5.0)
+        axis: bc_math.Vec3.new(0.0, 0.0, -1.0)
+        dia_expr: "6"
+        depth_expr: "10"
+        through_all: true
+        standard: ""
+        cbore_dia_expr: "10"
+        cbore_depth_expr: "3"
+        csink_dia_expr: ""
+        csink_angle_deg: 90.0
+    }, "Disc")
+
+    let imp = bc_brep.new_box("ImpBlock", 6.0, 6.0, 6.0, bc_math.Vec3.new(30.0, 0.0, 0.0), false)?
+    let (_, _) = add_feature(mut doc, "ImportedCube", .ImportedSolid { solid: imp }, "ImpBlock")
+
+    let (_, _) = add_feature(mut doc, "MirroredCube", .Mirror {
+        target_body: "ImpBlock"
+        plane: bc_math.Plane.yz()
+        join: false
+    }, "ImpBlock_Mir")
+
+    let (_, _) = add_feature(mut doc, "ScaledCube", .Scale {
+        target_body: "ImpBlock_Mir"
+        sx_expr: "2"
+        sy_expr: "1"
+        sz_expr: "1"
+        pivot: bc_math.Vec3.new(-33.0, 3.0, 3.0)
+    }, "ImpBlock_Mir")
+
+    let orig_total = doc.total_volume()
+    let json = save_design_json(doc)
+    let loaded = load_design_json(json)?
+
+    assert loaded.features.len() == 5
+    assert loaded.bodies.len() == 3
+    assert bc_math.approx_f64(loaded.total_volume(), orig_total, 1.0e-2)
+    assert loaded.body_volume("ImpBlock") is .Some(v1) && bc_math.approx_f64(v1, 216.0, 1.0e-3)
+    assert loaded.body_volume("ImpBlock_Mir") is .Some(v2) && bc_math.approx_f64(v2, 432.0, 1.0e-3)
+}
