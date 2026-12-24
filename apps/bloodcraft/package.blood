@@ -1,0 +1,24 @@
+Package {
+    name: "bloodcraft"
+    entry: "bloodcraft.main"
+    caps: [.Fs, .Stdio, .Env, .Clock]
+    test_caps: [.Fs, .Stdio, .Env, .Clock]
+    deps: [
+        Dep { name: "bc_math", source: .Path { path: "../../pkg/bc_math" } }
+        Dep { name: "bc_color", source: .Path { path: "../../pkg/bc_color" } }
+        Dep { name: "bc_catalog", source: .Path { path: "../../pkg/bc_catalog" } }
+        Dep { name: "bc_render", source: .Path { path: "../../pkg/bc_render" } }
+        Dep { name: "bc_ui_kit", source: .Path { path: "../../pkg/bc_ui_kit" } }
+        Dep { name: "bc_doc", source: .Path { path: "../../pkg/bc_doc" } }
+        Dep { name: "bc_engine", source: .Path { path: "../../pkg/bc_engine" }, caps: [.Fs] }
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: ["bc_win_*"]
+        linux: Link {
+            c_sources: ["native_x11.c"]
+            include_dirs: ["."]
+            c_flags: ["-std=c11", "-O2", "-Wall", "-Wextra"]
+            libs: ["X11"]
+        }
+    } }
+}

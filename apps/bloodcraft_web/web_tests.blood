@@ -1,0 +1,134 @@
+namespace bloodcraft_web
+
+priv fn box_scene() -> WebState {
+    let w = web_new()
+    let _ = web_exec_command(mut w, "solid.box", "{\"name\":\"Block\",\"length\":12,\"width\":8,\"height\":5}")
+    w
+}
+
+test "new web session starts with an empty document" {
+    let w = web_new()
+    assert w.session.tabs.len() == 1
+    assert w.session.tabs[0].doc.bodies.is_empty()
+    assert !w.dragging && !w.palette_open && w.show_browser && w.show_inspector
+    assert w.last_rgba.is_empty() && w.last_output.is_empty()
+    assert web_measure_json(w).contains("\"body_count\":0")
+}
+
+test "demo replaces the active design and frames its bodies" {
+    let w = box_scene()
+    assert web_load_demo(mut w)
+    assert w.session.tabs[0].doc.find_body_index("Base").is_some()
+    assert w.session.tabs[0].doc.find_body_index("Hub").is_some()
+    assert w.session.tabs[0].doc.find_body_index("Block") is .None
+    assert w.session.tabs[0].camera.distance > 50.0
+}
+
+test "box command measures in millimetres and rejects malformed parameters" {
+    let w = web_new()
+    assert web_exec_command(mut w, "solid.box", "{\"length\":12,\"width\":8,\"height\":5}").ok
+    assert !web_exec_command(mut w, "solid.box", "{bad").ok
+    assert !web_exec_command(mut w, "unknown.command", "{}").ok
+    let measurement = web_measure_json(w)
+    let cur = bc_engine.parse_params(measurement)?
+    assert bc_engine.param_u64(cur, "body_count", 0) == 1
+    assert std.f64.abs(bc_engine.param_f64(cur, "total_volume_mm3", 0.0) - 480.0) < 0.0001
+}
+
+test "render stores RGBA and a matching view cube hit map" {
+    let w = box_scene()
+    assert web_render_frame(mut w, 640, 360)
+    assert w.last_rgba.len() == 640 * 360 * 4
+    assert w.last_rgba[(180 * 640 + 320) * 4 + 3] == 255
+    assert w.last_ui_frame.viewport_rect == bc_ui_kit.Rect.new(0, 0, 640, 360)
+    assert w.last_ui_frame.hits.len() > 1
+    let cube = w.last_ui_frame.hits[1].rect
+    web_mouse_down(mut w, cube.x + cube.w / 2, cube.y + cube.h / 2, false)
+    assert !w.dragging
+    assert !web_render_frame(mut w, 0, 360)
+    assert !web_render_frame(mut w, 4294967295u32, 4294967295u32)
+    assert w.width == 640 && w.height == 360
+}
+
+test "drag orbits or pans while a primary click picks the visible body" {
+    let w = box_scene()
+    assert web_render_frame(mut w, 320, 200)
+    let before = w.session.tabs[0].camera
+    web_mouse_down(mut w, 160, 100, false)
+    assert w.dragging
+    web_mouse_move(mut w, 175, 112)
+    web_mouse_up(mut w, 175, 112)
+    assert !w.dragging
+    assert w.session.tabs[0].camera.yaw != before.yaw
+    assert w.session.tabs[0].camera.pitch != before.pitch
+    assert w.session.tabs[0].selected_bodies.is_empty()
+    web_mouse_down(mut w, 160, 100, false)
+    web_mouse_up(mut w, 160, 100)
+    assert w.session.tabs[0].selected_bodies.len() == 1
+    assert w.session.tabs[0].selected_bodies[0] == "Block"
+    web_mouse_down(mut w, 160, 100, true)
+    web_mouse_up(mut w, 144, 112)
+    assert w.session.tabs[0].camera.target.dist(before.target) > 0.1
+    assert web_key(mut w, "escape")
+    assert w.session.tabs[0].selected_bodies.is_empty()
+}
+
+test "wheel changes camera distance and shortcuts toggle panels" {
+    let w = box_scene()
+    let distance = w.session.tabs[0].camera.distance
+    web_wheel(mut w, -120.0)
+    assert w.session.tabs[0].camera.distance < distance
+    web_wheel(mut w, 240.0)
+    assert w.session.tabs[0].camera.distance > distance
+    assert web_key(mut w, "f")
+    assert w.session.tabs[0].camera.distance == distance
+    assert web_key(mut w, "b") && !w.show_browser
+    assert web_key(mut w, "i") && !w.show_inspector
+    assert web_key(mut w, "/") && w.palette_open
+    assert web_key(mut w, "enter") && !w.palette_open
+}
+
+test "box exports twelve binary STL triangles and a complete STEP exchange file" {
+    let w = box_scene()
+    let stl = web_export_format(w, "stl")?
+    assert stl.len() == 84 + 12 * 50
+    assert stl[80] == 12
+    let step = web_export_format(w, "step")?
+    let text = std.text.from_utf8_slice(step.view_of())?
+    assert text.starts_with("ISO-10303-21;")
+    assert text.contains("END-ISO-10303-21;")
+    assert (try web_export_format(w, "unknown")) is .Err(_)
+}
+
+test "ABI keeps sessions separate and refuses short buffers and retired handles" {
+    let h = bc_web_init()
+    let other = bc_web_init()
+    assert h != 0 && other != 0 && h != other
+    assert bc_web_exec(h, "solid.box", "{}") > 0
+    assert bc_web_measure_len(h) > bc_web_measure_len(other)
+    let tiny: [u8; 2] = [4, 5]
+    assert bc_web_copy_out(h, mut tiny) == 0 && tiny[0] == 4
+    assert bc_web_render(h, 32, 24) == 3072
+    assert bc_web_fb_len(h) == 3072 && bc_web_fb_len(other) == 0
+    assert bc_web_close(h) == 1
+    assert bc_web_fb_len(h) == 0 && bc_web_close(h) == 0
+    assert bc_web_close(other) == 1
+}
+
+test "ABI copies frames and files and discards output on invalid UTF8" {
+    let h = bc_web_init()
+    assert h != 0
+    assert bc_web_exec(h, "solid.box", "{}") > 0
+    let dst: [u8; 1024] = [0u8; 1024]
+    assert bc_web_render(h, 16, 16) == 1024
+    assert bc_web_copy_fb(h, mut dst) == 1024
+    assert dst[3] == 255 && dst[1023] == 255
+    assert bc_web_export_stl(h) == 684
+    assert bc_web_copy_out(h, mut dst) == 684 && dst[80] == 12
+    assert bc_web_export_step(h) > 1024
+    assert bc_web_copy_out(h, mut dst) == 0
+    let invalid: [u8; 1] = [255]
+    assert bc_web_exec(h, invalid, "{}") == 0
+    assert bc_web_copy_out(h, mut dst) == 0
+    assert bc_web_close(h) == 1
+}

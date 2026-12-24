@@ -1,0 +1,1018 @@
+/// Interactive desktop CAD application state, demo model builder, UI model bridge,
+/// rendering loop, and input handlers.
+namespace bloodcraft
+
+/// Complete state of the BloodCraft Desktop CAD application.
+pub struct DesktopApp {
+    pub session: bc_engine.Session
+    pub width: u32
+    pub height: u32
+    pub mouse_x: i32
+    pub mouse_y: i32
+    pub dragging_button: i32
+    pub last_drag_x: i32
+    pub last_drag_y: i32
+    pub palette_open: bool
+    pub palette_query: str
+    pub show_browser: bool
+    pub show_inspector: bool
+    pub show_assistant: bool
+    pub show_params: bool
+    pub dirty_viewport: bool
+    pub dirty_ui: bool
+    pub last_status: str
+    pub last_viewport: bc_render.Framebuffer
+    pub last_frame: bc_render.Framebuffer
+    pub last_ui_frame: bc_ui_kit.CadUiFrame
+}
+
+/// Creates a new desktop CAD application at `width` by `height` pixels.
+pub fn DesktopApp.new(width: u32, height: u32) -> DesktopApp {
+    let w = if width == 0u32 { 1280u32 } else { width }
+    let h = if height == 0u32 { 720u32 } else { height }
+    let session = bc_engine.Session.new()
+    session.panels.insert("browser", true)
+    session.panels.insert("inspector", true)
+    session.panels.insert("parameters", true)
+    session.panels.insert("assistant", true)
+    DesktopApp {
+        session
+        width: w
+        height: h
+        mouse_x: 0
+        mouse_y: 0
+        dragging_button: 0
+        last_drag_x: 0
+        last_drag_y: 0
+        palette_open: false
+        palette_query: ""
+        show_browser: true
+        show_inspector: true
+        show_assistant: true
+        show_params: true
+        dirty_viewport: true
+        dirty_ui: true
+        last_status: "Ready | BloodCraft Desktop CAD"
+        last_viewport: bc_render.Framebuffer.new(0u32, 0u32)
+        last_frame: bc_render.Framebuffer.new(0u32, 0u32)
+        last_ui_frame: bc_ui_kit.CadUiFrame {
+            viewport_rect: bc_ui_kit.Rect.empty()
+            hits: []
+            hovered_tooltip: ""
+        }
+    }
+}
+
+/// Computes the current viewport aspect ratio, falling back to `16:9` when empty.
+priv fn viewport_aspect(app: DesktopApp) -> f64 {
+    let vp = app.last_ui_frame.viewport_rect
+    if vp.w > 0 && vp.h > 0 {
+        return vp.w.to_f64() / vp.h.to_f64()
+    }
+    if app.width > 0u32 && app.height > 0u32 {
+        app.width.to_f64() / app.height.to_f64()
+    } else {
+        16.0 / 9.0
+    }
+}
+
+/// Returns the human-readable label for a viewport display mode.
+priv fn display_mode_name(mode: bc_render.DisplayMode) -> str {
+    match mode {
+        .ShadedWithEdges => "Shaded with Edges"
+        .Shaded => "Shaded"
+        .Wireframe => "Wireframe"
+        .HiddenEdges => "Hidden Edges"
+        .XRay => "X-Ray"
+        .Zebra => "Zebra"
+        .Draft => "Draft"
+        .Curvature => "Curvature"
+    }
+}
+
+/// Cycles `mode` to the next CAD display style.
+priv fn next_display_mode(mode: bc_render.DisplayMode) -> bc_render.DisplayMode {
+    match mode {
+        .ShadedWithEdges => .Shaded
+        .Shaded => .Wireframe
+        .Wireframe => .HiddenEdges
+        .HiddenEdges => .XRay
+        .XRay => .ShadedWithEdges
+        _ => .ShadedWithEdges
+    }
+}
+
+/// Maps a ViewCube face label to its `bc_render.StandardView`.
+priv fn view_name_to_standard(name: str) -> bc_render.StandardView {
+    let low = bc_catalog.to_ascii_lower(name.trim())
+    match low {
+        "front" => .Front
+        "back" | "rear" => .Back
+        "top" => .Top
+        "bottom" | "down" => .Bottom
+        "left" => .Left
+        "right" => .Right
+        "trimetric" => .Trimetric
+        _ => .Iso
+    }
+}
+
+/// Appends a command ID to `out` when it exists in `bc_catalog` and is not already listed.
+priv fn push_ribbon_cmd_by_id(mut out: Vec<bc_catalog.CommandMeta>, id: str) {
+    for i in 0..out.len() {
+        if out[i].id == id { return }
+    }
+    if bc_catalog.find_by_id(id) is .Some(meta) {
+        out.push(move meta)
+    }
+}
+
+/// Builds the ribbon command list for the active workspace tab.
+priv fn build_ribbon_commands(active_workspace: str) -> Vec<bc_catalog.CommandMeta> {
+    let out: Vec<bc_catalog.CommandMeta> = Vec.with_capacity<bc_catalog.CommandMeta>(12)
+    let ws = bc_catalog.to_ascii_lower(active_workspace.trim())
+
+    if ws == "solid" {
+        let primary: [str; 10] = [
+            "solid.box",
+            "solid.cylinder",
+            "solid.sphere",
+            "solid.fillet",
+            "solid.shell",
+            "solid.hole",
+            "solid.chamfer",
+            "edit.undo",
+            "edit.redo",
+            "inspect.measure",
+        ]
+        for i in 0..primary.len() {
+            push_ribbon_cmd_by_id(mut out, primary[i])
+        }
+        return out
+    }
+
+    let tab_cmds = bc_catalog.commands_for_tab(active_workspace)
+    let max_tab = if tab_cmds.len() > 10 { 10u64 } else { tab_cmds.len() }
+    for i in 0..max_tab {
+        out.push(tab_cmds[i].clone())
+    }
+    if out.is_empty() {
+        let hits = bc_catalog.find_commands(active_workspace, 10)
+        for i in 0..hits.len() {
+            out.push(hits[i].meta.clone())
+        }
+    }
+    out
+}
+
+/// Appends a parametric feature to `doc` without triggering an immediate rebuild.
+priv fn push_staged_feature(
+    mut doc: bc_doc.Document,
+    name: str,
+    kind: bc_doc.FeatureKind,
+    body_name: str,
+) {
+    let fid = doc.alloc_id()
+    doc.features.push(bc_doc.Feature {
+        id: fid
+        name: name.clone()
+        kind: kind.clone()
+        body_name: body_name.clone()
+        suppressed: false
+        status: .Ok
+        error_msg: ""
+        produced_bodies: []
+    })
+}
+
+/// Adds a demo parameter and records any expression error in `last_status`.
+priv fn add_demo_param(
+    mut doc: bc_doc.Document,
+    mut last_status: str,
+    name: str,
+    expr_src: str,
+    comment: str,
+) {
+    try {
+        doc.params.add(name, expr_src, .Length, comment)?
+    } catch {
+        e => { last_status = "Demo parameter error ($name): ${e.message}" }
+    }
+}
+
+/// Builds a parametric demo CAD bracket with parameters, fillet, shell, boss, and M5 holes.
+pub fn load_demo_model(mut app: DesktopApp) {
+    let _ = bc_engine.execute(mut app.session, "file.new", "{\"name\":\"DemoBracket\"}", false)
+    let tidx = bc_engine.active_tab_index(app.session)
+    if tidx >= app.session.tabs.len() { return }
+
+    // Stage driving parameters: L=80, W=50, H=24, wall=3.
+    add_demo_param(mut app.session.tabs[tidx].doc, mut app.last_status, "L", "80 mm", "Bracket length")
+    add_demo_param(mut app.session.tabs[tidx].doc, mut app.last_status, "W", "50 mm", "Bracket width")
+    add_demo_param(mut app.session.tabs[tidx].doc, mut app.last_status, "H", "24 mm", "Bracket height")
+    add_demo_param(mut app.session.tabs[tidx].doc, mut app.last_status, "wall", "3 mm", "Shell wall thickness")
+
+    // 1. Base parametric block.
+    push_staged_feature(
+        mut app.session.tabs[tidx].doc,
+        "BasePlate",
+        .Box {
+            length_expr: "L"
+            width_expr: "W"
+            height_expr: "H"
+            origin: bc_math.Vec3.zero()
+            centered: false
+            op: .NewBody
+            target_body: .None
+        },
+        "Bracket",
+    )
+
+    // 2. Fillet the four outer vertical edges.
+    push_staged_feature(
+        mut app.session.tabs[tidx].doc,
+        "OuterFillet",
+        .Fillet {
+            target_body: "Bracket"
+            edge_picks: [
+                bc_math.Vec3.new(0.0, 0.0, 12.0),
+                bc_math.Vec3.new(80.0, 0.0, 12.0),
+                bc_math.Vec3.new(80.0, 50.0, 12.0),
+                bc_math.Vec3.new(0.0, 50.0, 12.0),
+            ]
+            radius_expr: "4"
+        },
+        "Bracket",
+    )
+
+    // 3. Shell open from the top face with thickness `wall`.
+    push_staged_feature(
+        mut app.session.tabs[tidx].doc,
+        "WallShell",
+        .Shell {
+            target_body: "Bracket"
+            open_face_picks: [bc_math.Vec3.new(40.0, 25.0, 24.0)]
+            thickness_expr: "wall"
+            outward: false
+        },
+        "Bracket",
+    )
+
+    // 4. Add a center mounting boss joined to the base floor.
+    push_staged_feature(
+        mut app.session.tabs[tidx].doc,
+        "CenterBoss",
+        .Cylinder {
+            radius_expr: "9"
+            height_expr: "17"
+            base_center: bc_math.Vec3.new(40.0, 25.0, 2.0)
+            axis: bc_math.Vec3.unit_z()
+            op: .Join
+            target_body: .Some("Bracket")
+        },
+        "Bracket",
+    )
+
+    // 5. Cut four corner M5 mounting holes through the base floor.
+    let hole_pts: [(str, f64, f64); 4] = [
+        ("MountHole1", 12.0, 12.0),
+        ("MountHole2", 68.0, 12.0),
+        ("MountHole3", 68.0, 38.0),
+        ("MountHole4", 12.0, 38.0),
+    ]
+    for hi in 0..hole_pts.len() {
+        let (hname, hx, hy) = hole_pts[hi]
+        push_staged_feature(
+            mut app.session.tabs[tidx].doc,
+            hname,
+            .Hole {
+                target_body: "Bracket"
+                origin: bc_math.Vec3.new(hx, hy, 3.0)
+                axis: bc_math.Vec3.new(0.0, 0.0, -1.0)
+                dia_expr: ""
+                depth_expr: ""
+                through_all: true
+                standard: "M5"
+                cbore_dia_expr: ""
+                cbore_depth_expr: ""
+                csink_dia_expr: ""
+                csink_angle_deg: 90.0
+            },
+            "Bracket",
+        )
+    }
+
+    // Rebuild the entire parametric feature timeline in a single pass.
+    let _ = bc_doc.rebuild(mut app.session.tabs[tidx].doc)
+
+    // 6. Assign anodized crimson aluminum material and finish.
+    let _ = bc_engine.execute(
+        mut app.session,
+        "material.assign",
+        "{\"bodies\":[\"Bracket\"],\"material\":\"anodized-aluminum-red\"}",
+        false,
+    )
+    let _ = bc_engine.execute(
+        mut app.session,
+        "appearance.assign",
+        "{\"bodies\":[\"Bracket\"],\"appearance\":\"Aluminum - Anodized Red\"}",
+        false,
+    )
+
+    app.session.tabs[tidx].title = "DemoBracket.bcx"
+    app.session.tabs[tidx].doc.metadata.name = "DemoBracket"
+    app.session.tabs[tidx].selected_bodies = []
+    let aabb = bc_engine.scene_aabb(app.session)
+    let cam = bc_render.Camera.standard(.Iso, aabb)
+    cam.fit_aabb(aabb, viewport_aspect(app))
+    app.session.tabs[tidx].camera = cam
+    app.session.tabs[tidx].assistant_messages = [
+        ("User", "Build 80x50x24mm crimson anodized bracket."),
+        ("AI", "Created Bracket with shell, boss, 4x M5 holes."),
+    ]
+    app.dirty_viewport = true
+    app.dirty_ui = true
+    app.last_status = "Loaded parametric demo bracket (80 x 50 x 24 mm, Anodized Crimson Aluminum)"
+}
+
+/// Checks if `name` is present in `list`.
+priv fn str_in_list(list: [str], name: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == name { return true }
+    }
+    false
+}
+
+/// Extracts the immutable `CadUiModel` snapshot from the live `DesktopApp`.
+pub fn build_ui_model(app: DesktopApp) -> bc_ui_kit.CadUiModel {
+    let tabs: Vec<str> = Vec.with_capacity<str>(app.session.tabs.len())
+    for i in 0..app.session.tabs.len() {
+        tabs.push(app.session.tabs[i].title.clone())
+    }
+    let tidx = bc_engine.active_tab_index(app.session)
+    let tab = if app.session.tabs.is_empty() {
+        bc_engine.DocTab.new(1u64, "Untitled")
+    } else {
+        app.session.tabs[tidx].clone()
+    }
+    let doc = tab.doc
+
+    // Build hierarchical browser tree items.
+    let browser_items: Vec<bc_ui_kit.BrowserItem> = []
+    browser_items.push(bc_ui_kit.BrowserItem {
+        id: "origin"
+        label: "Origin (XYZ)"
+        kind: "origin"
+        depth: 0u32
+        visible: tab.show_axes
+        selected: false
+    })
+    let plist = doc.params.list()
+    browser_items.push(bc_ui_kit.BrowserItem {
+        id: "params_group"
+        label: "Parameters (${plist.len()})"
+        kind: "param"
+        depth: 0u32
+        visible: app.show_params
+        selected: false
+    })
+    browser_items.push(bc_ui_kit.BrowserItem {
+        id: "sketches_group"
+        label: "Sketches (${doc.sketches.len()})"
+        kind: "sketch"
+        depth: 0u32
+        visible: true
+        selected: false
+    })
+    for i in 0..doc.sketches.len() {
+        let sk = doc.sketches[i]
+        browser_items.push(bc_ui_kit.BrowserItem {
+            id: "sketch:${sk.id}"
+            label: sk.name.clone()
+            kind: "sketch"
+            depth: 1u32
+            visible: true
+            selected: tab.active_sketch_id == .Some(sk.id)
+        })
+    }
+    browser_items.push(bc_ui_kit.BrowserItem {
+        id: "bodies_group"
+        label: "Bodies (${doc.bodies.len()})"
+        kind: "body"
+        depth: 0u32
+        visible: true
+        selected: false
+    })
+    for i in 0..doc.bodies.len() {
+        let b = doc.bodies[i]
+        browser_items.push(bc_ui_kit.BrowserItem {
+            id: "body:${b.name}"
+            label: b.name.clone()
+            kind: "body"
+            depth: 1u32
+            visible: b.visible
+            selected: str_in_list(tab.selected_bodies.view_of(), b.name)
+        })
+    }
+    browser_items.push(bc_ui_kit.BrowserItem {
+        id: "assembly_group"
+        label: "Assembly (${doc.assembly.occurrences.len()})"
+        kind: "asm"
+        depth: 0u32
+        visible: true
+        selected: false
+    })
+    browser_items.push(bc_ui_kit.BrowserItem {
+        id: "drawings_group"
+        label: "Drawings (${doc.drawings.len()})"
+        kind: "drawing"
+        depth: 0u32
+        visible: true
+        selected: false
+    })
+
+    // Build parametric timeline feature chips.
+    let timeline_items: Vec<bc_ui_kit.TimelineItem> = Vec.with_capacity<bc_ui_kit.TimelineItem>(doc.features.len())
+    for i in 0..doc.features.len() {
+        let f = doc.features[i]
+        timeline_items.push(bc_ui_kit.TimelineItem {
+            id: f.id
+            label: f.name.clone()
+            kind: f.kind.kind_name()
+            suppressed: f.suppressed
+            failed: f.status == .Failed
+            rolled_back: f.status == .RolledBack
+        })
+    }
+
+    // Build parameter rows.
+    let params: Vec<bc_ui_kit.ParamRow> = Vec.with_capacity<bc_ui_kit.ParamRow>(plist.len())
+    for i in 0..plist.len() {
+        let p = plist[i]
+        let unit = p.dim.canonical_unit()
+        let val_num = std.text.fmt_f64_fixed(p.value, 2)
+        let value_text = if unit.is_empty() { val_num } else { "$val_num $unit" }
+        params.push(bc_ui_kit.ParamRow {
+            name: p.name.clone()
+            expr: p.expr_src.clone()
+            value_text
+        })
+    }
+
+    // Build inspector selection summary.
+    let selected_summary = if !tab.selected_bodies.is_empty() {
+        let sel_name = tab.selected_bodies[0]
+        match doc.find_body(sel_name) {
+            .Some(b) => "${b.name} (${b.solid.faces.len()}F, ${b.solid.edges.len()}E)"
+            .None => sel_name.clone()
+        }
+    } else if doc.bodies.len() == 1 {
+        let b = doc.bodies[0]
+        "${b.name} (${b.solid.faces.len()}F, ${b.solid.edges.len()}E)"
+    } else if !doc.bodies.is_empty() {
+        "${doc.bodies.len()} bodies | ${doc.features.len()} features"
+    } else {
+        "No entity selected"
+    }
+
+    // Build assistant transcript lines.
+    let assistant_lines: Vec<str> = []
+    if tab.assistant_messages.is_empty() {
+        assistant_lines.push("AI: Ready. Press Ctrl+K for commands.")
+        assistant_lines.push("AI: Drag to orbit, wheel to zoom.")
+    } else {
+        for i in 0..tab.assistant_messages.len() {
+            let (role, msg) = tab.assistant_messages[i]
+            assistant_lines.push("$role: $msg")
+        }
+    }
+
+    // Populate palette hits only while open.
+    let palette_hits: Vec<bc_catalog.CommandMeta> = []
+    if app.palette_open {
+        let hits = bc_catalog.find_commands(app.palette_query, 8)
+        for i in 0..hits.len() {
+            palette_hits.push(hits[i].meta.clone())
+        }
+    }
+
+    let status_right = "${doc.bodies.len()} bodies | ${doc.features.len()} feats | ${app.width}x${app.height}"
+
+    bc_ui_kit.CadUiModel {
+        app_title: "BloodCraft"
+        tabs
+        active_tab: tidx
+        workspaces: bc_ui_kit.default_workspaces()
+        active_workspace: app.session.active_workspace.clone()
+        ribbon_commands: build_ribbon_commands(app.session.active_workspace)
+        browser_items
+        timeline_items
+        params
+        selected_summary
+        status_left: app.last_status.clone()
+        status_right
+        assistant_lines
+        palette_open: app.palette_open
+        palette_query: app.palette_query.clone()
+        palette_hits
+        show_browser: app.show_browser
+        show_inspector: app.show_inspector
+        show_assistant: app.show_assistant
+        show_params: app.show_params
+        display_mode_label: display_mode_name(tab.display_mode)
+        theme_kind: app.session.theme
+    }
+}
+
+/// Renders the 3D viewport when dirty and paints the complete CAD IDE frame.
+pub fn render_frame(mut app: DesktopApp) {
+    let model = build_ui_model(app)
+    let (_, _, _, vp_rect, _, _, _) = bc_ui_kit.compute_layout(app.width, app.height, model)
+    let vp_w = if vp_rect.w > 0 { vp_rect.w.to_u32() } else { 0u32 }
+    let vp_h = if vp_rect.h > 0 { vp_rect.h.to_u32() } else { 0u32 }
+
+    let tidx = bc_engine.active_tab_index(app.session)
+    let cam = if app.session.tabs.is_empty() {
+        bc_render.Camera.iso()
+    } else {
+        app.session.tabs[tidx].camera
+    }
+
+    if app.dirty_viewport || app.last_viewport.width != vp_w || app.last_viewport.height != vp_h {
+        if vp_w > 0u32 && vp_h > 0u32 {
+            let bodies = bc_engine.scene_bodies(app.session)
+            let tab = app.session.tabs[tidx]
+            let ropts = bc_render.RenderOptions {
+                width: vp_w
+                height: vp_h
+                display_mode: tab.display_mode
+                show_grid: tab.show_grid
+                show_axes: tab.show_axes
+                transparent_bg: false
+                supersample: 1u32
+                section_plane: tab.section_plane
+                theme: app.session.theme
+            }
+            app.last_viewport = bc_render.render_viewport(bodies.view_of(), cam, ropts)
+        } else {
+            app.last_viewport = bc_render.Framebuffer.new(0u32, 0u32)
+        }
+        app.dirty_viewport = false
+        app.dirty_ui = true
+    }
+
+    if app.dirty_ui || app.last_frame.width != app.width || app.last_frame.height != app.height {
+        if app.last_frame.width != app.width || app.last_frame.height != app.height {
+            app.last_frame = bc_render.Framebuffer.new(app.width, app.height)
+        }
+        app.last_ui_frame = bc_ui_kit.paint_cad_ide(
+            mut app.last_frame,
+            app.last_viewport,
+            cam,
+            model,
+            app.mouse_x,
+            app.mouse_y,
+        )
+        app.dirty_ui = false
+    }
+}
+
+/// Runs a CAD command with sensible interactive defaults for quick ribbon/palette clicks.
+priv fn run_interactive_command(mut app: DesktopApp, cmd_id: str) {
+    let tidx = bc_engine.active_tab_index(app.session)
+    let had_bodies = if tidx < app.session.tabs.len() {
+        !app.session.tabs[tidx].doc.bodies.is_empty()
+    } else {
+        false
+    }
+
+    if cmd_id == "view.shaded" {
+        if tidx < app.session.tabs.len() {
+            app.session.tabs[tidx].display_mode = .ShadedWithEdges
+        }
+        app.last_status = "Display mode: Shaded with Edges"
+        app.dirty_viewport = true
+        app.dirty_ui = true
+        return
+    }
+    if cmd_id == "view.wireframe" {
+        if tidx < app.session.tabs.len() {
+            app.session.tabs[tidx].display_mode = .Wireframe
+        }
+        app.last_status = "Display mode: Wireframe"
+        app.dirty_viewport = true
+        app.dirty_ui = true
+        return
+    }
+    if cmd_id == "view.fit" {
+        if tidx < app.session.tabs.len() {
+            let aabb = bc_engine.scene_aabb(app.session)
+            app.session.tabs[tidx].camera.fit_aabb(aabb, viewport_aspect(app))
+        }
+        app.last_status = "Fitted view to model"
+        app.dirty_viewport = true
+        app.dirty_ui = true
+        return
+    }
+    if cmd_id == "ui.palette" {
+        app.palette_open = true
+        app.palette_query = ""
+        app.dirty_ui = true
+        return
+    }
+
+    let params_json = match cmd_id {
+        "solid.box" => "{\"length\":40,\"width\":30,\"height\":20,\"centered\":true}"
+        "solid.cylinder" => "{\"radius\":15,\"height\":30}"
+        "solid.sphere" => "{\"radius\":16}"
+        "solid.fillet" => "{\"edges\":\"all\",\"radius\":2}"
+        "solid.chamfer" => "{\"edges\":\"all\",\"distance\":1.5}"
+        "solid.shell" => "{\"faces\":[\"top\"],\"thickness\":2}"
+        "solid.hole" => "{\"standard\":\"M5\",\"through_all\":true}"
+        _ => "{}"
+    }
+
+    let reply = bc_engine.execute(mut app.session, cmd_id, params_json, true)
+    if reply.ok {
+        app.last_status = "Ran $cmd_id"
+        if !had_bodies && tidx < app.session.tabs.len() && !app.session.tabs[tidx].doc.bodies.is_empty() {
+            let aabb = bc_engine.scene_aabb(app.session)
+            app.session.tabs[tidx].camera.fit_aabb(aabb, viewport_aspect(app))
+        }
+    } else {
+        let err_msg = reply.error ?? "command failed"
+        app.last_status = "Error ($cmd_id): $err_msg"
+    }
+    app.dirty_viewport = true
+    app.dirty_ui = true
+}
+
+/// Dispatches a `bc_ui_kit.UiAction` against `app`.
+pub fn handle_action(mut app: DesktopApp, action: bc_ui_kit.UiAction) {
+    let tidx = bc_engine.active_tab_index(app.session)
+    match action {
+        .None => {}
+        .SwitchTab(idx) => {
+            if idx < app.session.tabs.len() {
+                app.session.active_tab = idx
+                app.last_status = "Switched tab: ${app.session.tabs[idx].title}"
+                app.dirty_viewport = true
+                app.dirty_ui = true
+            }
+        }
+        .NewTab => {
+            let tid = app.session.new_tab("Part_${app.session.next_tab_id}")
+            app.last_status = "Created tab #$tid"
+            app.dirty_viewport = true
+            app.dirty_ui = true
+        }
+        .SelectWorkspace(ws) => {
+            app.session.active_workspace = ws.clone()
+            app.last_status = "Workspace: $ws"
+            app.dirty_ui = true
+        }
+        .RunCommand(cmd_id) => {
+            app.palette_open = false
+            run_interactive_command(mut app, cmd_id)
+        }
+        .SelectBrowserItem(id) => {
+            if id.starts_with("body:") && tidx < app.session.tabs.len() {
+                let bname: view str = id[5..]
+                app.session.tabs[tidx].selected_bodies = [bname.to_owned()]
+                app.last_status = "Selected body: $bname"
+                app.dirty_viewport = true
+                app.dirty_ui = true
+            } else {
+                app.last_status = "Selected item: $id"
+                app.dirty_ui = true
+            }
+        }
+        .ToggleBrowserVisibility(id) => {
+            if tidx < app.session.tabs.len() {
+                if id == "origin" {
+                    let next = !app.session.tabs[tidx].show_axes
+                    app.session.tabs[tidx].show_axes = next
+                    app.last_status = if next { "Origin axes visible" } else { "Origin axes hidden" }
+                    app.dirty_viewport = true
+                    app.dirty_ui = true
+                } else if id.starts_with("body:") {
+                    let bname: view str = id[5..]
+                    let owned = bname.to_owned()
+                    if app.session.tabs[tidx].doc.find_body_index(owned) is .Some(bidx) {
+                        let next_vis = !app.session.tabs[tidx].doc.bodies[bidx].visible
+                        app.session.tabs[tidx].doc.bodies[bidx].visible = next_vis
+                        app.last_status = if next_vis { "Shown body: $owned" } else { "Hidden body: $owned" }
+                        app.dirty_viewport = true
+                        app.dirty_ui = true
+                    }
+                }
+            }
+        }
+        .SelectTimelineFeature(fid) => {
+            if tidx < app.session.tabs.len() {
+                if app.session.tabs[tidx].doc.find_feature_by_id(fid) is .Some(fidx) {
+                    let f = app.session.tabs[tidx].doc.features[fidx]
+                    app.last_status = "Feature #$fid: ${f.name} (${f.kind.kind_name()})"
+                } else {
+                    app.last_status = "Feature #$fid"
+                }
+                app.dirty_ui = true
+            }
+        }
+        .OrbitDrag { dx, dy } => {
+            if tidx < app.session.tabs.len() {
+                app.session.tabs[tidx].camera.orbit(-dx * 0.008, dy * 0.008)
+                app.dirty_viewport = true
+                app.dirty_ui = true
+            }
+        }
+        .PanDrag { dx, dy } => {
+            if tidx < app.session.tabs.len() {
+                let vp = app.last_ui_frame.viewport_rect
+                let w = if vp.w > 0 { vp.w.to_f64() } else { app.width.to_f64() }
+                let h = if vp.h > 0 { vp.h.to_f64() } else { app.height.to_f64() }
+                let dx_ndc = (dx / w) * 2.0
+                let dy_ndc = -(dy / h) * 2.0
+                app.session.tabs[tidx].camera.pan(dx_ndc, dy_ndc, viewport_aspect(app))
+                app.dirty_viewport = true
+                app.dirty_ui = true
+            }
+        }
+        .ZoomWheel { delta } => {
+            if tidx < app.session.tabs.len() && std.f64.abs(delta) > 1.0e-6 {
+                let factor = if delta > 0.0 { 1.12 } else { 1.0 / 1.12 }
+                app.session.tabs[tidx].camera.zoom(factor)
+                app.dirty_viewport = true
+                app.dirty_ui = true
+            }
+        }
+        .ClickViewCube(face) => {
+            if tidx < app.session.tabs.len() {
+                let sv = view_name_to_standard(face)
+                let aabb = bc_engine.scene_aabb(app.session)
+                let cam = bc_render.Camera.standard(sv, aabb)
+                cam.fit_aabb(aabb, viewport_aspect(app))
+                app.session.tabs[tidx].camera = cam
+                app.last_status = "View: $face"
+                app.dirty_viewport = true
+                app.dirty_ui = true
+            }
+        }
+        .ToggleTheme => {
+            app.session.theme = if app.session.theme == .Dark { .Light } else { .Dark }
+            let label = if app.session.theme == .Dark { "Dark" } else { "Light" }
+            app.last_status = "Theme: $label"
+            app.dirty_viewport = true
+            app.dirty_ui = true
+        }
+        .TogglePanel(panel) => {
+            match panel {
+                "browser" => {
+                    app.show_browser = !app.show_browser
+                    app.session.panels.insert("browser", app.show_browser)
+                }
+                "inspector" => {
+                    app.show_inspector = !app.show_inspector
+                    app.session.panels.insert("inspector", app.show_inspector)
+                }
+                "params" | "parameters" => {
+                    app.show_params = !app.show_params
+                    app.session.panels.insert("parameters", app.show_params)
+                }
+                "assistant" => {
+                    app.show_assistant = !app.show_assistant
+                    app.session.panels.insert("assistant", app.show_assistant)
+                }
+                _ => {}
+            }
+            app.last_status = "Toggled panel: $panel"
+            app.dirty_viewport = true
+            app.dirty_ui = true
+        }
+        .OpenPalette => {
+            app.palette_open = true
+            app.palette_query = ""
+            app.dirty_ui = true
+        }
+        .ClosePalette => {
+            app.palette_open = false
+            app.dirty_ui = true
+        }
+        .SubmitCommandInput(raw) => {
+            let trimmed = raw.trim()
+            if trimmed.is_empty() {
+                app.palette_open = true
+                app.palette_query = ""
+                app.dirty_ui = true
+                return
+            }
+            let target_id = if bc_catalog.find_by_id(trimmed) is .Some(m) {
+                m.id
+            } else {
+                let hits = bc_catalog.find_commands(trimmed, 1)
+                if !hits.is_empty() {
+                    hits[0].meta.id.clone()
+                } else {
+                    trimmed
+                }
+            }
+            app.palette_open = false
+            app.palette_query = ""
+            run_interactive_command(mut app, target_id)
+        }
+    }
+}
+
+/// Handles a mouse button press event at pixel `(x, y)`.
+pub fn handle_mouse_down(mut app: DesktopApp, x: i32, y: i32, button: i32) {
+    app.mouse_x = x
+    app.mouse_y = y
+    app.dirty_ui = true
+
+    if button == BTN_LEFT {
+        let act = bc_ui_kit.hit_test(app.last_ui_frame, x, y)
+        if act is .OrbitDrag { .. } {
+            app.dragging_button = BTN_LEFT
+            app.last_drag_x = x
+            app.last_drag_y = y
+        } else if act != .None {
+            handle_action(mut app, act)
+        }
+        return
+    }
+
+    if (button == BTN_MIDDLE || button == BTN_RIGHT) && !app.palette_open {
+        if app.last_ui_frame.viewport_rect.contains(x, y) {
+            app.dragging_button = button
+            app.last_drag_x = x
+            app.last_drag_y = y
+        }
+    }
+}
+
+/// Handles a pointer motion event at pixel `(x, y)` with modifier bitmask `mods`.
+pub fn handle_mouse_move(mut app: DesktopApp, x: i32, y: i32, mods: i32) {
+    app.mouse_x = x
+    app.mouse_y = y
+    app.dirty_ui = true
+
+    if app.dragging_button != 0 {
+        let dx = (x - app.last_drag_x).to_f64()
+        let dy = (y - app.last_drag_y).to_f64()
+        app.last_drag_x = x
+        app.last_drag_y = y
+        if app.dragging_button == BTN_MIDDLE || app.dragging_button == BTN_RIGHT || (mods & MOD_SHIFT) != 0 {
+            handle_action(mut app, .PanDrag { dx, dy })
+        } else {
+            handle_action(mut app, .OrbitDrag { dx, dy })
+        }
+    }
+}
+
+/// Handles a mouse button release event at pixel `(x, y)`.
+pub fn handle_mouse_up(mut app: DesktopApp, x: i32, y: i32, button: i32) {
+    app.mouse_x = x
+    app.mouse_y = y
+    if app.dragging_button == button || button == 0 {
+        app.dragging_button = 0
+    }
+}
+
+/// Handles a mouse wheel scroll event at pixel `(x, y)`.
+pub fn handle_wheel(mut app: DesktopApp, x: i32, y: i32, delta: i32) {
+    app.mouse_x = x
+    app.mouse_y = y
+    if !app.palette_open {
+        handle_action(mut app, .ZoomWheel { delta: delta.to_f64() })
+    }
+}
+
+/// Normalizes a lowercase ASCII letter or digit from `keysym` and `ascii`.
+priv fn normalize_key_ascii(keysym: i32, ascii: i32) -> i32 {
+    let raw = if ascii >= 32 && ascii <= 126 {
+        ascii
+    } else if keysym >= 32 && keysym <= 126 {
+        keysym
+    } else {
+        0
+    }
+    if raw >= 65 && raw <= 90 { raw + 32 } else { raw }
+}
+
+/// Removes the last byte from an ASCII string.
+priv fn pop_last_char(s: str) -> str {
+    let n = s.len()
+    if n == 0 { return "" }
+    let sub: view str = s[0..(n - 1)]
+    sub.to_owned()
+}
+
+/// Appends one printable ASCII character byte to `s`.
+priv fn push_ascii_char(s: str, code: i32) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 1)
+    out.push_str(s)
+    out.push_byte(code.to_u8())
+    out.to_str() ?? s.clone()
+}
+
+/// Handles a keyboard press event. Returns `true` when the user requests quit.
+pub fn handle_key(mut app: DesktopApp, keysym: i32, mods: i32, ascii: i32) -> bool {
+    // Escape closes the Command Palette.
+    if keysym == KEY_ESCAPE || ascii == 27 {
+        if app.palette_open {
+            handle_action(mut app, .ClosePalette)
+        }
+        return false
+    }
+
+    let key_low = normalize_key_ascii(keysym, ascii)
+
+    // Control shortcuts work in all modes.
+    if (mods & MOD_CTRL) != 0 {
+        if key_low == 107 || ascii == 11 {
+            // Ctrl+K toggles Command Palette.
+            if app.palette_open {
+                handle_action(mut app, .ClosePalette)
+            } else {
+                handle_action(mut app, .OpenPalette)
+            }
+            return false
+        }
+        if key_low == 122 || ascii == 26 {
+            // Ctrl+Z runs Undo.
+            handle_action(mut app, .RunCommand("edit.undo"))
+            return false
+        }
+        if key_low == 121 || ascii == 25 {
+            // Ctrl+Y runs Redo.
+            handle_action(mut app, .RunCommand("edit.redo"))
+            return false
+        }
+        if key_low == 113 || ascii == 17 {
+            return true
+        }
+    }
+
+    // Route typing directly to the Command Palette when open.
+    if app.palette_open {
+        if keysym == KEY_RETURN || ascii == 13 || ascii == 10 {
+            let query = app.palette_query.clone()
+            handle_action(mut app, .SubmitCommandInput(query))
+            return false
+        }
+        if keysym == KEY_BACKSPACE || ascii == 8 || ascii == 127 {
+            app.palette_query = pop_last_char(app.palette_query)
+            app.dirty_ui = true
+            return false
+        }
+        let ch = if ascii >= 32 && ascii <= 126 {
+            ascii
+        } else if keysym >= 32 && keysym <= 126 {
+            keysym
+        } else {
+            0
+        }
+        if ch >= 32 && ch <= 126 {
+            app.palette_query = push_ascii_char(app.palette_query, ch)
+            app.dirty_ui = true
+        }
+        return false
+    }
+
+    // Viewport and IDE shortcuts when palette is closed.
+    match key_low {
+        49 => { handle_action(mut app, .ClickViewCube("Iso")); false }
+        50 => { handle_action(mut app, .ClickViewCube("Front")); false }
+        51 => { handle_action(mut app, .ClickViewCube("Back")); false }
+        52 => { handle_action(mut app, .ClickViewCube("Top")); false }
+        53 => { handle_action(mut app, .ClickViewCube("Bottom")); false }
+        54 => { handle_action(mut app, .ClickViewCube("Left")); false }
+        55 => { handle_action(mut app, .ClickViewCube("Right")); false }
+        102 => { handle_action(mut app, .RunCommand("view.fit")); false }
+        103 => { handle_action(mut app, .RunCommand("view.grid")); false }
+        119 => {
+            let tidx = bc_engine.active_tab_index(app.session)
+            if tidx < app.session.tabs.len() {
+                let next_m = next_display_mode(app.session.tabs[tidx].display_mode)
+                app.session.tabs[tidx].display_mode = next_m
+                app.last_status = "Display mode: ${display_mode_name(next_m)}"
+                app.dirty_viewport = true
+                app.dirty_ui = true
+            }
+            false
+        }
+        116 => { handle_action(mut app, .ToggleTheme); false }
+        113 => true
+        _ => false
+    }
+}
+
+/// Renders the full CAD IDE window headlessly to PNG bytes at `width` by `height`.
+pub fn render_headless_png(mut app: DesktopApp, width: u32, height: u32) -> Vec<u8> {
+    if width > 0u32 { app.width = width }
+    if height > 0u32 { app.height = height }
+    app.dirty_viewport = true
+    app.dirty_ui = true
+    render_frame(mut app)
+    app.last_frame.to_png()
+}

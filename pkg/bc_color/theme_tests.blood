@@ -1,28 +1,30 @@
 namespace bc_color
 
-test "dark palette uses SolidCraft chrome and uniform viewport" {
+test "dark palette uses BloodCraft crimson obsidian chrome and viewport" {
     let t = CadTheme.dark()
     assert t.kind == .Dark
-    assert to_hex(t.bg_panel) == "#272b34"
-    assert to_hex(t.bg_input) == "#1c1f26"
-    assert to_hex(t.accent) == "#3a88ee"
-    assert to_hex(t.vp_bg_top) == "#2e3440"
-    assert t.vp_bg_top == t.vp_bg_bottom
-    assert t.sketch_constrained == from_u8(232, 234, 238, 255)
-    assert t.sketch_underconstrained == from_u8(64, 130, 255, 255)
+    assert to_hex(t.bg_panel) == "#22181b"
+    assert to_hex(t.bg_input) == "#140e10"
+    assert to_hex(t.accent) == "#d83042"
+    assert t.accent.r > t.accent.b && t.accent.r > t.accent.g
+    assert to_hex(t.vp_bg_top) == "#281b1f"
+    assert to_hex(t.vp_bg_bottom) == "#1c1316"
+    assert t.sketch_constrained == from_u8(242, 234, 236, 255)
+    assert t.sketch_underconstrained == from_u8(238, 86, 104, 255)
     assert t.vp_grid_major == CadTheme.for_kind(.Dark).vp_grid_major
     assert luminance(t.vp_grid_major) > luminance(t.vp_grid_minor)
 }
 
-test "light palette uses SolidCraft chrome and gradient viewport" {
+test "light palette uses BloodCraft crimson parchment chrome and gradient viewport" {
     let t = CadTheme.light()
     assert t.kind == .Light
-    assert to_hex(t.bg_panel) == "#fafbfc"
-    assert to_hex(t.accent) == "#2678da"
-    assert to_hex(t.vp_bg_top) == "#f0f3f7"
-    assert to_hex(t.vp_bg_bottom) == "#cbd2dd"
-    assert t.sketch_constrained == from_u8(20, 20, 20, 255)
-    assert t.sketch_underconstrained == from_u8(30, 90, 200, 255)
+    assert to_hex(t.bg_panel) == "#fdf9f9"
+    assert to_hex(t.accent) == "#be2032"
+    assert t.accent.r > t.accent.b && t.accent.r > t.accent.g
+    assert to_hex(t.vp_bg_top) == "#f8f1f2"
+    assert to_hex(t.vp_bg_bottom) == "#e0d0d3"
+    assert t.sketch_constrained == from_u8(28, 18, 20, 255)
+    assert t.sketch_underconstrained == from_u8(196, 36, 56, 255)
     assert t.vp_grid_minor == CadTheme.for_kind(.Light).vp_grid_minor
     assert luminance(t.vp_grid_major) < luminance(t.vp_grid_minor)
 }
@@ -46,8 +48,8 @@ test "both palettes preserve contrast and distinguish interaction states" {
         assert to_hex(t.axis_x) == "#dc3c3c"
         assert to_hex(t.axis_y) == "#3caa3c"
         assert to_hex(t.axis_z) == "#3c64e6"
-        assert to_hex(t.selection) == "#007fff"
-        assert to_hex(t.pre_highlight) == "#ff8000"
-        assert to_hex(t.section_cap) == "#d68048"
+        assert to_hex(t.selection) == "#eb384c"
+        assert to_hex(t.pre_highlight) == "#ff9440"
+        assert to_hex(t.section_cap) == "#d63e48"
     }
 }

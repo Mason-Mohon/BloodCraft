@@ -1,0 +1,684 @@
+/// MCP Resources, Prompts, stateful JSON-RPC 2.0 request handler, bounded stdio server,
+/// and Bearer-authenticated Streamable HTTP handler for BloodCraft.
+namespace bc_mcp
+
+// ---------------------------------------------------------------------------
+// MCP Resources (`resources/list`, `resources/read`)
+// ---------------------------------------------------------------------------
+
+/// Lists the built-in BloodCraft MCP resources (`bloodcraft://design`,
+/// `bloodcraft://parameters`, `bloodcraft://commands`, `bloodcraft://topology`).
+pub fn resources_list() -> Vec<bc_mcp_proto.ResourceDef> {
+    [
+        bc_mcp_proto.ResourceDef {
+            uri: "bloodcraft://design"
+            name: "Active Design"
+            description: "Full JSON overview of the active CAD design (metadata, parameters, timeline, bodies, sketches, measurements)."
+            mime_type: "application/json"
+        },
+        bc_mcp_proto.ResourceDef {
+            uri: "bloodcraft://parameters"
+            name: "Design Parameters"
+            description: "All user and feature parameters with expressions, evaluated values, and canonical units."
+            mime_type: "application/json"
+        },
+        bc_mcp_proto.ResourceDef {
+            uri: "bloodcraft://commands"
+            name: "Command Catalog"
+            description: "Complete BloodCraft 1,223-command registry metadata."
+            mime_type: "application/json"
+        },
+        bc_mcp_proto.ResourceDef {
+            uri: "bloodcraft://topology"
+            name: "Active Bodies Topology"
+            description: "Exact B-Rep face and edge topology for every solid body in the active design."
+            mime_type: "application/json"
+        },
+    ]
+}
+
+priv fn resource_mime_for(uri: str) -> str {
+    let list = resources_list()
+    for i in 0..list.len() {
+        if list[i].uri == uri {
+            return list[i].mime_type.clone()
+        }
+    }
+    if uri.starts_with("bloodcraft://skill/") {
+        return "text/markdown"
+    }
+    "application/json"
+}
+
+/// Reads the content of a BloodCraft MCP resource URI (`bloodcraft://design`,
+/// `bloodcraft://parameters`, `bloodcraft://commands`, `bloodcraft://topology`, or
+/// dynamic `bloodcraft://body/<name>`, `bloodcraft://command/<id>`, `bloodcraft://skill/<name>`).
+pub fn read_resource(st: McpServerState, uri: str) -> str fails { bc_mcp_proto.McpError } {
+    if uri == "bloodcraft://design" {
+        return bc_engine.inspect_design_json(st.session, bc_engine.InspectOptions.default())
+    }
+    if uri == "bloodcraft://parameters" {
+        let insp = bc_engine.inspect_design_json(
+            st.session,
+            bc_engine.InspectOptions {
+                include_measure: false
+                include_sketches: false
+                compact: false
+            },
+        )
+        let params_raw = match try bc_engine.parse_params(insp) {
+            .Ok(cur) => match bc_engine.param_opt_field(cur, "parameters") {
+                .Some(pcur) => {
+                    let r = try { pcur.raw()? } catch { std.json.Bad { .. } => [] }
+                    try { std.text.from_utf8_slice(r)? } catch { std.Malformed { .. } => "[]" }
+                }
+                .None => "[]"
+            }
+            .Err(_) => "[]"
+        }
+        let jb = bc_mcp_proto.JsonBuf.with_capacity(params_raw.len() + 32)
+        jb.push_raw("{\"ok\":true,\"parameters\":")
+        jb.push_raw(params_raw)
+        jb.push_byte('}')
+        return jb.finish()
+    }
+    if uri == "bloodcraft://commands" {
+        return bc_catalog.commands_json(.None, false)
+    }
+    if uri == "bloodcraft://topology" {
+        let doc = st.session.active_doc()
+        let jb = bc_mcp_proto.JsonBuf.with_capacity(doc.bodies.len() * 512 + 48)
+        jb.push_raw("{\"ok\":true,\"body_count\":")
+        jb.push_u64(doc.bodies.len())
+        jb.push_raw(",\"bodies\":[")
+        for i in 0..doc.bodies.len() {
+            if i > 0 { jb.push_byte(',') }
+            let bname = doc.bodies[i].name
+            let tjson = try {
+                bc_engine.body_topology_json(st.session, bname)?
+            } catch {
+                e => fail bc_mcp_proto.McpError.internal_error(e.message)
+            }
+            jb.push_raw(tjson)
+        }
+        jb.push_raw("]}")
+        return jb.finish()
+    }
+    if uri.starts_with("bloodcraft://body/") {
+        let bname_v: view str = uri[18..uri.len()]
+        let bname = bname_v.to_owned()
+        return try {
+            bc_engine.body_topology_json(st.session, bname)?
+        } catch {
+            e => fail bc_mcp_proto.McpError.invalid_params(e.message)
+        }
+    }
+    if uri.starts_with("bloodcraft://command/") {
+        let cid_v: view str = uri[21..uri.len()]
+        let cid = cid_v.to_owned()
+        let .Some(meta) = bc_catalog.find_by_id(cid) else {
+            fail bc_mcp_proto.McpError.invalid_params("command resource not found: `$cid`")
+        }
+        return bc_catalog.format_command_json(meta, true)
+    }
+    if uri.starts_with("bloodcraft://skill/") {
+        let sname_v: view str = uri[19..uri.len()]
+        let sname = sname_v.to_owned()
+        let .Some(skill) = bc_catalog.find_skill(sname, .None) else {
+            fail bc_mcp_proto.McpError.invalid_params("skill resource not found: `$sname`")
+        }
+        return skill.body
+    }
+    fail bc_mcp_proto.McpError.invalid_params("unknown resource URI: `$uri`")
+}
+
+// ---------------------------------------------------------------------------
+// MCP Prompts (`prompts/list`, `prompts/get`)
+// ---------------------------------------------------------------------------
+
+/// Lists the built-in BloodCraft MCP workflow prompts (`design_part`, `review_design`, `check_fit`).
+pub fn prompts_list() -> Vec<bc_mcp_proto.PromptDef> {
+    [
+        bc_mcp_proto.PromptDef {
+            name: "design_part"
+            description: "Plan, parameterize, build, and quantitatively verify a 3D mechanical part in BloodCraft."
+            args: [
+                bc_mcp_proto.PromptArg {
+                    name: "part"
+                    description: "Description and key dimensions of the part to model."
+                    required: true
+                },
+                bc_mcp_proto.PromptArg {
+                    name: "material"
+                    description: "Optional engineering material or manufacturing process (e.g. 6061 Aluminum, PLA)."
+                    required: false
+                },
+                bc_mcp_proto.PromptArg {
+                    name: "units"
+                    description: "Optional display units note (default mm)."
+                    required: false
+                },
+            ]
+        },
+        bc_mcp_proto.PromptDef {
+            name: "review_design"
+            description: "Inspect an open BloodCraft design for parametric robustness, feature health, wall thickness, and manufacturability."
+            args: [
+                bc_mcp_proto.PromptArg {
+                    name: "focus"
+                    description: "Optional review focus (e.g. tolerances, fillets, holes, mass, parametric ranges)."
+                    required: false
+                },
+                bc_mcp_proto.PromptArg {
+                    name: "body"
+                    description: "Optional single body name to focus on."
+                    required: false
+                },
+            ]
+        },
+        bc_mcp_proto.PromptDef {
+            name: "check_fit"
+            description: "Verify clearances, hole alignment, and zero interference across mating bodies or assemblies."
+            args: [
+                bc_mcp_proto.PromptArg {
+                    name: "bodies"
+                    description: "Optional comma-separated body names to inspect for fit and clearance."
+                    required: false
+                },
+                bc_mcp_proto.PromptArg {
+                    name: "clearance_mm"
+                    description: "Optional target minimum clearance in millimeters (e.g. 0.25)."
+                    required: false
+                },
+            ]
+        },
+    ]
+}
+
+priv fn prompt_desc_for(name: str) -> str {
+    let list = prompts_list()
+    for i in 0..list.len() {
+        if list[i].name == name {
+            return list[i].description.clone()
+        }
+    }
+    ""
+}
+
+/// Renders one of the built-in BloodCraft workflow prompts (`design_part`, `review_design`,
+/// `check_fit`) populated with arguments from `args_json`.
+pub fn get_prompt(name: str, args_json: str) -> str fails { bc_mcp_proto.McpError } {
+    let cur = try {
+        bc_engine.parse_params(args_json)?
+    } catch {
+        e => fail bc_mcp_proto.McpError.invalid_params("invalid prompt arguments: ${e.message}")
+    }
+
+    match name {
+        "design_part" => {
+            let part = bc_engine.param_str(cur, "part", "parametric mechanical bracket")
+            let material_opt = bc_engine.param_opt_str(cur, "material")
+            let units = bc_engine.param_str(cur, "units", "mm")
+            let out = std.bytes.Bytes.with_capacity(512)
+            out.push_str("Design a parametric 3D part in BloodCraft ($units, Z up).\n")
+            out.push_str("Part specification: $part\n")
+            if material_opt is .Some(m) && !m.trim_view().is_empty() {
+                out.push_str("Material / process: $m\n")
+            }
+            out.push_str("\nWorkflow:\n")
+            out.push_str("1. Define driving parameters first (`parameters.add`) so dimensions update parametrically.\n")
+            out.push_str("2. Build staged solid features via `call_command`, `batch`, or `run_script` (fillet exterior edges before `solid.shell`; add mounting holes last).\n")
+            out.push_str("3. Verify volumes and extents with `measure`, inspect exact faces/axes with `body_topology`, perturb bounds with `check_parameters`, and inspect visually with `screenshot` or `capture_views`.\n")
+            out.push_str("4. Finalize and export with `finalize_part` once manifold and interference-free.")
+            out.into_str_lossy()
+        }
+        "review_design" => {
+            let focus = bc_engine.param_str(cur, "focus", "overall geometry, feature health, and parametric stability")
+            let body_opt = bc_engine.param_opt_str(cur, "body")
+            let out = std.bytes.Bytes.with_capacity(512)
+            out.push_str("Review the active BloodCraft CAD design.\n")
+            out.push_str("Review focus: $focus\n")
+            if body_opt is .Some(b) && !b.trim_view().is_empty() {
+                out.push_str("Target body: $b\n")
+            }
+            out.push_str("\nChecklist:\n")
+            out.push_str("1. Call `inspect_design` to check timeline feature statuses, sketches, and driving parameters.\n")
+            out.push_str("2. Call `measure` and `body_topology` to verify watertightness, volume, bounding box, and cylindrical hole dimensions.\n")
+            out.push_str("3. Run `inspect.thickness` and `inspect.interference` via `call_command`.\n")
+            out.push_str("4. Sweep key parameter bounds non-destructively using `check_parameters` and render `capture_views` / `cross_section` to confirm internal geometry.")
+            out.into_str_lossy()
+        }
+        "check_fit" => {
+            let bodies = bc_engine.param_str(cur, "bodies", "all mating bodies")
+            let clearance = bc_engine.param_expr(cur, "clearance_mm", "0.2")
+            let out = std.bytes.Bytes.with_capacity(512)
+            out.push_str("Check mechanical fit and assembly clearance in BloodCraft.\n")
+            out.push_str("Bodies under inspection: $bodies\n")
+            out.push_str("Target minimum clearance: $clearance mm\n")
+            out.push_str("\nVerification steps:\n")
+            out.push_str("1. Run `measure` across all bodies to verify placement and bounding boxes.\n")
+            out.push_str("2. Run `call_command` with `inspect.interference` to confirm zero unintended overlaps.\n")
+            out.push_str("3. Run `call_command` with `inspect.clearance` between mating pairs and compare against $clearance mm.\n")
+            out.push_str("4. Use `body_topology` to confirm concentric fastener axes and `cross_section` to inspect mating interfaces.")
+            out.into_str_lossy()
+        }
+        _ => fail bc_mcp_proto.McpError.invalid_params("unknown prompt: `$name`")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stateful Single-Line JSON-RPC 2.0 Dispatcher
+// ---------------------------------------------------------------------------
+
+/// Best-effort extraction of the JSON-RPC `id` field so `-32600` / `-32602` error replies
+/// echo the request's `id` when valid JSON was received.
+priv fn sniff_request_id(line: str) -> bc_mcp_proto.RequestId {
+    let cur = std.json.Cursor.new(line)
+    let id_opt = try {
+        cur.get_field("id")?
+    } catch {
+        std.json.Bad { .. } => return .Null,
+    }
+    let .Some(id_cur) = id_opt else { return .Null }
+    let k = try {
+        id_cur.kind()?
+    } catch {
+        std.json.Bad { .. } => return .Null,
+    }
+    match k {
+        .Null => .Null
+        .Str => try { .Str(id_cur.as_str()?) } catch { std.json.Bad { .. } => .Null }
+        .Number => try { .Int(id_cur.as_i64()?) } catch { std.json.Bad { .. } => .Null }
+        _ => .Null
+    }
+}
+
+/// Processes one newline-delimited JSON-RPC 2.0 / MCP request frame against `st`.
+///
+/// Blank lines and JSON-RPC notifications return `.None`; requests and protocol errors return
+/// `.Some` containing a compact single-line JSON-RPC 2.0 response.
+pub fn handle_jsonrpc_line(
+    mut st: McpServerState,
+    line: str,
+) -> Option<str> needs { std.sys.Fs } {
+    let trimmed: view str = line.trim_view()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let req = try {
+        bc_mcp_proto.parse_jsonrpc_line(line)?
+    } catch {
+        bc_mcp_proto.McpError { code, message } => {
+            let reply_id = if code == bc_mcp_proto.ERR_PARSE_ERROR {
+                bc_mcp_proto.RequestId.Null
+            } else {
+                sniff_request_id(line)
+            }
+            return .Some(bc_mcp_proto.format_error_reply(reply_id, bc_mcp_proto.McpError { code, message }))
+        }
+    }
+
+    match move req {
+        .Initialize { id, client_version: _ } => {
+            let info = server_info(st.options)
+            .Some(bc_mcp_proto.format_initialize_reply(id, info))
+        }
+        .Ping { id } => .Some(bc_mcp_proto.format_ping_reply(id)),
+        .ToolsList { id } => {
+            let tools = tool_definitions(st.options)
+            .Some(bc_mcp_proto.format_tools_list_reply(id, tools.view_of()))
+        }
+        .ToolsCall { id, name, args_json } => {
+            let reply = dispatch_tool(mut st, name, args_json)
+            .Some(bc_mcp_proto.format_tool_call_reply(id, reply))
+        }
+        .ResourcesList { id } => {
+            let resources = resources_list()
+            .Some(bc_mcp_proto.format_resources_list_reply(id, resources.view_of()))
+        }
+        .ResourcesRead { id, uri } => {
+            try {
+                let text = read_resource(st, uri)?
+                let mime = resource_mime_for(uri)
+                .Some(bc_mcp_proto.format_resource_read_reply(id, uri, mime, text))
+            } catch {
+                bc_mcp_proto.McpError { code, message } => {
+                    .Some(bc_mcp_proto.format_error_reply(id, bc_mcp_proto.McpError { code, message }))
+                }
+            }
+        }
+        .PromptsList { id } => {
+            let prompts = prompts_list()
+            .Some(bc_mcp_proto.format_prompts_list_reply(id, prompts.view_of()))
+        }
+        .PromptsGet { id, name, args_json } => {
+            try {
+                let text = get_prompt(name, args_json)?
+                let desc = prompt_desc_for(name)
+                .Some(bc_mcp_proto.format_prompt_get_reply(id, desc, text))
+            } catch {
+                bc_mcp_proto.McpError { code, message } => {
+                    .Some(bc_mcp_proto.format_error_reply(id, bc_mcp_proto.McpError { code, message }))
+                }
+            }
+        }
+        .Cancelled { request_id: _ } => .None,
+        .InitializedNotif => .None,
+        .Unknown { id, method } => match id {
+            .Some(req_id) => {
+                .Some(bc_mcp_proto.format_error_reply(
+                    req_id,
+                    bc_mcp_proto.McpError.method_not_found("unknown method: $method"),
+                ))
+            }
+            .None => .None,
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bounded Newline-Delimited Stdio Transport (`serve_stdio`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum StdioWriteStatus {
+    Ok
+    BrokenPipe
+    IoErr
+}
+
+priv fn stdio_write_frame(
+    reply: str,
+    mut write_buf: std.bytes.Bytes,
+) -> StdioWriteStatus needs { std.sys.Stdio } {
+    write_buf.clear()
+    write_buf.reserve(reply.len() + 1)
+    let raw: [u8] = reply
+    if std.bytes.find_byte2(raw, 0, raw.len(), '\r', '\n') < raw.len() {
+        let fallback = bc_mcp_proto.format_error_reply(
+            .Null,
+            bc_mcp_proto.McpError.internal_error("outbound JSON-RPC frame contained newline"),
+        )
+        write_buf.push_str(fallback)
+    } else {
+        write_buf.push_bytes(raw)
+    }
+    write_buf.push_byte('\n')
+    try {
+        std.sys.Stdio.write_out(write_buf.view_of())?
+        .Ok
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .BrokenPipe { .BrokenPipe } else { .IoErr }
+        }
+    }
+}
+
+priv fn stdio_is_blank(bytes: [u8]) -> bool {
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b != ' ' && b != '\t' && b != '\r' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn stdio_dispatch_raw(
+    mut st: McpServerState,
+    raw: [u8],
+    mut write_buf: std.bytes.Bytes,
+) -> StdioWriteStatus needs { std.sys.Stdio, std.sys.Fs } {
+    let line_str = try {
+        std.text.from_utf8_slice(raw)?
+    } catch {
+        std.Malformed { .. } => {
+            let err_reply = bc_mcp_proto.format_error_reply(
+                .Null,
+                bc_mcp_proto.McpError.parse_error("invalid UTF-8 in JSON-RPC request"),
+            )
+            return stdio_write_frame(err_reply, mut write_buf)
+        }
+    }
+    match handle_jsonrpc_line(mut st, line_str) {
+        .Some(reply) => stdio_write_frame(reply, mut write_buf)
+        .None => .Ok
+    }
+}
+
+/// Runs the BloodCraft MCP server over newline-delimited JSON-RPC stdio (`Stdio.read_in` /
+/// `Stdio.write_out`), enforcing `bc_mcp_proto.MAX_LINE_BYTES` and exiting cleanly with `0`
+/// on EOF, broken pipe, or when `st.quit_requested` becomes `true`.
+pub fn serve_stdio(mut st: McpServerState) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let limit = bc_mcp_proto.MAX_LINE_BYTES
+    let read_buf = std.bytes.Bytes.new()
+    let line_buf = std.bytes.Bytes.new()
+    let write_buf = std.bytes.Bytes.new()
+    let discarding = false
+
+    loop {
+        if st.quit_requested {
+            return 0u8
+        }
+        read_buf.clear()
+        let n = try {
+            std.sys.Stdio.read_in(mut read_buf)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .BrokenPipe { return 0u8 }
+                return 1u8
+            }
+        }
+        if n == 0 {
+            if discarding {
+                let err_reply = bc_mcp_proto.format_error_reply(
+                    .Null,
+                    bc_mcp_proto.McpError.invalid_request("request line exceeds maximum length"),
+                )
+                let _ = stdio_write_frame(err_reply, mut write_buf)
+                return 0u8
+            }
+            let len = line_buf.len()
+            let eff = if len > 0 && line_buf.byte(len - 1) == '\r' { len - 1 } else { len }
+            if eff > limit {
+                let err_reply = bc_mcp_proto.format_error_reply(
+                    .Null,
+                    bc_mcp_proto.McpError.invalid_request("request line exceeds maximum length"),
+                )
+                let _ = stdio_write_frame(err_reply, mut write_buf)
+                return 0u8
+            }
+            if eff > 0 && !stdio_is_blank(line_buf.view_range(0, eff)) {
+                let _ = stdio_dispatch_raw(mut st, line_buf.view_range(0, eff), mut write_buf)
+            }
+            return 0u8
+        }
+
+        let chunk = read_buf.view_of()
+        let pos: u64 = 0
+        while pos < chunk.len() {
+            if st.quit_requested {
+                return 0u8
+            }
+            let nl = std.bytes.find_byte(chunk, pos, chunk.len(), '\n')
+            if discarding {
+                if nl < chunk.len() {
+                    discarding = false
+                    pos = nl + 1
+                    let err_reply = bc_mcp_proto.format_error_reply(
+                        .Null,
+                        bc_mcp_proto.McpError.invalid_request("request line exceeds maximum length"),
+                    )
+                    match stdio_write_frame(err_reply, mut write_buf) {
+                        .Ok => {}
+                        .BrokenPipe => return 0u8
+                        .IoErr => return 1u8
+                    }
+                    continue
+                }
+                pos = chunk.len()
+                continue
+            }
+
+            if nl < chunk.len() {
+                let seg_len = nl - pos
+                let has_cr = if seg_len > 0 {
+                    chunk[nl - 1] == '\r'
+                } else {
+                    !line_buf.is_empty() && line_buf.byte(line_buf.len() - 1) == '\r'
+                }
+                let eff_seg = if seg_len > 0 && has_cr { seg_len - 1 } else { seg_len }
+                let eff_buf = if seg_len == 0 && has_cr { line_buf.len() - 1 } else { line_buf.len() }
+                if eff_seg > limit || eff_buf > limit - eff_seg {
+                    line_buf.clear()
+                    pos = nl + 1
+                    let err_reply = bc_mcp_proto.format_error_reply(
+                        .Null,
+                        bc_mcp_proto.McpError.invalid_request("request line exceeds maximum length"),
+                    )
+                    match stdio_write_frame(err_reply, mut write_buf) {
+                        .Ok => {}
+                        .BrokenPipe => return 0u8
+                        .IoErr => return 1u8
+                    }
+                    continue
+                }
+                if eff_buf < line_buf.len() {
+                    line_buf.truncate(eff_buf)
+                }
+                if eff_seg > 0 {
+                    line_buf.push_bytes(chunk[pos..(pos + eff_seg)])
+                }
+                if !stdio_is_blank(line_buf.view_of()) {
+                    match stdio_dispatch_raw(mut st, line_buf.view_of(), mut write_buf) {
+                        .Ok => {}
+                        .BrokenPipe => return 0u8
+                        .IoErr => return 1u8
+                    }
+                }
+                line_buf.clear()
+                pos = nl + 1
+                if st.quit_requested {
+                    return 0u8
+                }
+            } else {
+                let seg_len = chunk.len() - pos
+                let buf_len = line_buf.len()
+                let fits = buf_len <= limit && seg_len <= limit - buf_len
+                let fits_cr = chunk[chunk.len() - 1] == '\r'
+                    && buf_len <= limit
+                    && seg_len - 1 == limit - buf_len
+                if fits || fits_cr {
+                    line_buf.push_bytes(chunk[pos..chunk.len()])
+                } else {
+                    line_buf.clear()
+                    discarding = true
+                }
+                pos = chunk.len()
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bearer-Authenticated Streamable HTTP Loopback Handler (`handle_http_request`)
+// ---------------------------------------------------------------------------
+
+priv fn http_strip_query(path: str) -> view str {
+    let b: [u8] = path
+    let q = std.bytes.find_byte(b, 0, b.len(), '?')
+    path[0..q]
+}
+
+priv fn http_is_json_ct(ct: str) -> bool {
+    let b: [u8] = ct
+    let semi = std.bytes.find_byte(b, 0, b.len(), ';')
+    let media_v: view str = ct[0..semi]
+    bc_catalog.to_ascii_lower(media_v.trim_view().to_owned()) == "application/json"
+}
+
+priv fn http_is_400_rpc_error(reply_json: str) -> bool {
+    let cur = std.json.Cursor.new(reply_json)
+    let err_opt = try { cur.get_field("error")? } catch { std.json.Bad { .. } => return false }
+    let .Some(err_cur) = err_opt else { return false }
+    let code_opt = try { err_cur.opt_i64("code")? } catch { std.json.Bad { .. } => return false }
+    match code_opt {
+        .Some(c) => c == bc_mcp_proto.ERR_PARSE_ERROR || c == bc_mcp_proto.ERR_INVALID_REQUEST
+        .None => false
+    }
+}
+
+/// Handles one raw HTTP/1.1 Streamable HTTP request (`POST /mcp` or `POST /rpc`) using
+/// constant-time Bearer authentication (`expected_token`) and `handle_jsonrpc_line`.
+///
+/// Status codes:
+/// - `400 Bad Request`: malformed HTTP framing, non-JSON Content-Type, empty body, or JSON-RPC `-32700`/`-32600`
+/// - `401 Unauthorized`: missing or invalid Bearer token
+/// - `404 Not Found`: unknown endpoint path
+/// - `405 Method Not Allowed`: non-POST HTTP method
+/// - `202 Accepted`: valid JSON-RPC notification
+/// - `200 OK`: JSON-RPC response payload
+pub fn handle_http_request(
+    mut st: McpServerState,
+    raw_http: [u8],
+    expected_token: str,
+) -> Vec<u8> needs { std.sys.Fs } {
+    let req = try {
+        bc_mcp_proto.parse_http_request(raw_http)?
+    } catch {
+        e => {
+            let body = bc_mcp_proto.format_error_reply(.Null, e)
+            return bc_mcp_proto.format_http_json_response(400u16, "Bad Request", body)
+        }
+    }
+
+    if !bc_mcp_proto.check_bearer_auth(req, expected_token) {
+        let body = bc_mcp_proto.format_error_reply(.Null, bc_mcp_proto.McpError.invalid_request("unauthorized"))
+        return bc_mcp_proto.format_http_json_response(401u16, "Unauthorized", body)
+    }
+
+    if req.method != "POST" {
+        let body = bc_mcp_proto.format_error_reply(
+            .Null,
+            bc_mcp_proto.McpError.invalid_request("method not allowed; use POST"),
+        )
+        return bc_mcp_proto.format_http_json_response(405u16, "Method Not Allowed", body)
+    }
+
+    let route = http_strip_query(req.path)
+    if route != "/mcp" && route != "/rpc" {
+        let body = bc_mcp_proto.format_error_reply(
+            .Null,
+            bc_mcp_proto.McpError.method_not_found("unknown endpoint: $route"),
+        )
+        return bc_mcp_proto.format_http_json_response(404u16, "Not Found", body)
+    }
+
+    if !req.content_type.is_empty() && !http_is_json_ct(req.content_type) {
+        let body = bc_mcp_proto.format_error_reply(
+            .Null,
+            bc_mcp_proto.McpError.invalid_request("Content-Type must be application/json"),
+        )
+        return bc_mcp_proto.format_http_json_response(400u16, "Bad Request", body)
+    }
+
+    let trimmed: view str = req.body.trim_view()
+    if trimmed.is_empty() {
+        let body = bc_mcp_proto.format_error_reply(
+            .Null,
+            bc_mcp_proto.McpError.parse_error("empty JSON-RPC request body"),
+        )
+        return bc_mcp_proto.format_http_json_response(400u16, "Bad Request", body)
+    }
+
+    match handle_jsonrpc_line(mut st, req.body) {
+        .None => bc_mcp_proto.format_http_empty_response(202u16, "Accepted")
+        .Some(reply_json) => {
+            if http_is_400_rpc_error(reply_json) {
+                bc_mcp_proto.format_http_json_response(400u16, "Bad Request", reply_json)
+            } else {
+                bc_mcp_proto.format_http_json_response(200u16, "OK", reply_json)
+            }
+        }
+    }
+}

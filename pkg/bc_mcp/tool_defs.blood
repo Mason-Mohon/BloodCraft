@@ -1,0 +1,397 @@
+/// Complete 42-tool MCP catalog definitions and visibility filters (`CORE_TOOLS`,
+/// `CONJURE_TOOLS`, `ASSISTANT_TOOLS`, and `--all-tools`) matching SolidCraft's `crates/mcp`.
+namespace bc_mcp
+
+/// The 11 default core MCP tool names listed when neither `conjure` nor `all_tools` is enabled.
+pub fn core_tool_names() -> Vec<str> {
+    [
+        "find_commands"
+        "call_command"
+        "batch"
+        "run_script"
+        "inspect_design"
+        "measure"
+        "body_topology"
+        "screenshot"
+        "conjure_mode"
+        "pending"
+        "skill_reference"
+    ]
+}
+
+/// The 19 Conjure-mode MCP tool names listed when `options.conjure` is enabled.
+pub fn conjure_tool_names() -> Vec<str> {
+    [
+        "find_commands"
+        "call_command"
+        "batch"
+        "inspect_design"
+        "measure"
+        "body_topology"
+        "screenshot"
+        "capture_views"
+        "cross_section"
+        "compare_picture"
+        "finalize_part"
+        "conjure_mode"
+        "pending"
+        "undo"
+        "redo"
+        "checkpoint"
+        "restore_checkpoint"
+        "open"
+        "skill_reference"
+    ]
+}
+
+/// The 6 desktop Assistant MCP tool names listed alongside core/conjure tools when
+/// `options.include_assistant_tools` is enabled.
+pub fn assistant_tool_names() -> Vec<str> {
+    [
+        "assistant_list"
+        "assistant_read"
+        "assistant_send"
+        "assistant_stop"
+        "assistant_reset"
+        "assistant_wait"
+    ]
+}
+
+priv fn list_contains_str(xs: [str], needle: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns all 42 BloodCraft MCP tool definitions with their JSON Schemas and read-only hints.
+pub fn all_tool_definitions(options: McpOptions) -> Vec<bc_mcp_proto.ToolDef> {
+    let delta_default = if options.effective_step_mode() { "true" } else { "false" }
+    let inspect_desc = if options.compact {
+        "Compact overview of the active design: metadata, parameters, timeline, bodies, sketches, and optional measurements."
+    } else {
+        "Full overview of the active design: metadata, parameters, timeline, bodies, sketches, and optional measurements."
+    }
+
+    [
+        bc_mcp_proto.ToolDef {
+            name: "version"
+            title: "BloodCraft version"
+            description: "Return BloodCraft server version, engine name, language, and execution mode."
+            input_schema_json: "{\"type\":\"object\",\"properties\":{}}"
+            read_only: true
+        },
+        bc_mcp_proto.ToolDef {
+            name: "list_commands"
+            title: "List commands"
+            description: "List commands from the 1,223-command CAD catalog with optional substring filter, prefix, panel, compact mode, and paging."
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"filter\":{\"type\":\"string\"},\"prefix\":{\"type\":\"string\"},\"panel\":{\"type\":\"string\"},\"compact\":{\"type\":\"boolean\"},\"limit\":{\"type\":\"integer\",\"minimum\":1},\"offset\":{\"type\":\"integer\",\"minimum\":0}}}"
+            read_only: true
+        },
+        bc_mcp_proto.ToolDef {
+            name: "describe_command"
+            title: "Describe a command"
+            description: "Return documentation and JSON input schema for one BloodCraft command by id."
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"description\":\"Command id, e.g. solid.box\"},\"schemas\":{\"type\":\"boolean\"}},\"required\":[\"id\"]}"
+            read_only: true
+        },
+        bc_mcp_proto.ToolDef {
+            name: "find_commands"
+            title: "Find commands"
+            description: "Fuzzy-search BloodCraft's 1,223 CAD commands by query words and return scored matches with parameter docs and schemas."
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":50},\"detail\":{\"type\":\"boolean\"}},\"required\":[\"query\"]}"
+            read_only: true
+        },
+        bc_mcp_proto.ToolDef {
+            name: "call_command"
+            title: "Call a command"
+            description: "Execute any BloodCraft command by id with JSON params. delta defaults to ${delta_default}. In Conjure mode, mutations attach an isometric render and roll back invalid solids."
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"command\":{\"type\":\"string\"},\"params\":{\"type\":\"object\"},\"delta\":{\"type\":\"boolean\"},\"screenshot\":{\"type\":\"boolean\"},\"auto_rollback\":{\"type\":\"boolean\"}}}"
+            read_only: false
+        },
+        bc_mcp_proto.ToolDef {
+            name: "execute"
+            title: "Execute a command"
+            description: "Execute a BloodCraft command by `command` id and JSON `params` (alias of call_command). delta defaults to ${delta_default}."
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"id\":{\"type\":\"string\"},\"params\":{\"type\":\"object\"},\"delta\":{\"type\":\"boolean\"},\"screenshot\":{\"type\":\"boolean\"},\"auto_rollback\":{\"type\":\"boolean\"}}}"
+            read_only: false
+        },
+        bc_mcp_proto.ToolDef {
+            name: "batch"
+            title: "Execute atomic batch"
+            description: "Run an ordered list of CAD steps atomically with optional consecutive parameter coalescing and full rollback on failure."
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"steps\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"command\":{\"type\":\"string\"},\"params\":{\"type\":\"object\"}}}},\"coalesce_parameters\":{\"type\":\"boolean\"},\"delta\":{\"type\":\"boolean\"},\"report\":{\"type\":\"boolean\"},\"dry_run\":{\"type\":\"boolean\"},\"screenshot\":{\"type\":\"boolean\"},\"auto_rollback\":{\"type\":\"boolean\"}},\"required\":[\"steps\"]}"
+            read_only: false
+        },
+        bc_mcp_proto.ToolDef {
+            name: "run_script"
+            title: "Run CAD script"
+            description: "Execute a sandboxed BloodCraft CAD script with atomic rollback on runtime error or failed expectation."
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"script\":{\"type\":\"string\"},\"code\":{\"type\":\"string\"},\"max_steps\":{\"type\":\"integer\",\"minimum\":1},\"max_commands\":{\"type\":\"integer\",\"minimum\":1},\"max_call_depth\":{\"type\":\"integer\",\"minimum\":1}}}"
+            read_only: false
+        },
+        bc_mcp_proto.ToolDef {
+            name: "inspect_design"
+            title: "Inspect design"
+            description: inspect_desc
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"measure\":{\"type\":\"boolean\"},\"sketches\":{\"type\":\"boolean\"},\"compact\":{\"type\":\"boolean\"}}}"
+            read_only: true
+        },
+        bc_mcp_proto.ToolDef {
+            name: "measure"
+            title: "Measure bodies"
+            description: "Measure volume, surface area, mass, centroid, bounding box, watertightness, and validity for all bodies or one named body."
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"body\":{\"type\":\"string\"},\"bodies\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}}"
+            read_only: true
+        },
+        bc_mcp_proto.ToolDef {
+            name: "body_topology"
+            title: "Inspect body topology"
+            description: "Inspect exact B-Rep faces, surface types, cylinder axes/radii, edges, midpoints, and lengths for a solid body."
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"body\":{\"type\":\"string\"}}}"
+            read_only: true
+        },
+        bc_mcp_proto.ToolDef {
+            name: "set_parameter"
+            title: "Set parameter"
+            description: "Change a parametric expression via parameters.change and rebuild dependent geometry."
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"expression\":{},\"value\":{},\"expr\":{},\"delta\":{\"type\":\"boolean\"}},\"required\":[\"name\"]}"
+            read_only: false
+        },
+        bc_mcp_proto.ToolDef {
+            name: "check_parameters"
+            title: "Check parameter variants"
+            description: "Perturb parameters, rebuild and measure the resulting geometry, and restore the original design without side effects."
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"overrides\":{},\"changes\":{},\"set\":{}}}"
+            read_only: true
+        },
+        bc_mcp_proto.ToolDef {
+            name: "screenshot"
+            title: "Render viewport screenshot"
+            description: "Render the active CAD viewport into an RGBA PNG returned as a base64 image block (and optionally save to path)."
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"width\":{\"type\":\"integer\",\"minimum\":16,\"maximum\":2048},\"height\":{\"type\":\"integer\",\"minimum\":16,\"maximum\":2048},\"view\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\"},\"grid\":{\"type\":\"boolean\"},\"axes\":{\"type\":\"boolean\"},\"transparent\":{\"type\":\"boolean\"},\"supersample\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":2},\"path\":{\"type\":\"string\"}}}"
+            read_only: true
+        },
+        bc_mcp_proto.ToolDef {
+            name: "capture_views"
+            title: "Capture multi-view renders"
+            description: "Render standard CAD views (default iso, front, top, right) in one call and return all PNG image blocks."
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"views\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"width\":{\"type\":\"integer\",\"minimum\":16,\"maximum\":2048},\"height\":{\"type\":\"integer\",\"minimum\":16,\"maximum\":2048},\"mode\":{\"type\":\"string\"},\"grid\":{\"type\":\"boolean\"},\"axes\":{\"type\":\"boolean\"}}}"
+            read_only: true
+        },
+        bc_mcp_proto.ToolDef {
+            name: "cross_section"
+            title: "Render cross section"
+            description: "Apply a section plane (XY, XZ, YZ, or custom origin/normal), render a section cut PNG, and report intersection diagnostics."
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"plane\":{},\"offset\":{\"type\":\"number\"},\"flip\":{\"type\":\"boolean\"},\"view\":{\"type\":\"string\"},\"width\":{\"type\":\"integer\",\"minimum\":16,\"maximum\":2048},\"height\":{\"type\":\"integer\",\"minimum\":16,\"maximum\":2048},\"grid\":{\"type\":\"boolean\"},\"axes\":{\"type\":\"boolean\"},\"keep\":{\"type\":\"boolean\"}}}"
+            read_only: true
+        },
+        bc_mcp_proto.ToolDef {
+            name: "compare_picture"
+            title: "Compare rendered picture"
+            description: "Compare the current rendered viewport against a reference PNG file, base64 PNG, alternate view, or previous screenshot capture via RMSE/PSNR metrics."
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"reference\":{\"type\":\"string\"},\"reference_path\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"reference_base64\":{\"type\":\"string\"},\"view\":{\"type\":\"string\"},\"compare_view\":{\"type\":\"string\"},\"width\":{\"type\":\"integer\",\"minimum\":16,\"maximum\":2048},\"height\":{\"type\":\"integer\",\"minimum\":16,\"maximum\":2048}}}"
+            read_only: true
+        },
+        bc_mcp_proto.ToolDef {
+            name: "export"
+            title: "Export CAD/mesh file"
+            description: "Export the active design or named body as STEP, IGES, STL, 3MF, OBJ, PLY, GLB, USDA, DXF, SVG, PDF, URDF, MJCF, or JSON."
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"format\":{\"type\":\"string\"},\"body\":{\"type\":\"string\"}}}"
+            read_only: false
+        },
+        bc_mcp_proto.ToolDef {
+            name: "finalize_part"
+            title: "Validate and finalize part"
+            description: "Validate manifoldness, feature health, and zero interference, then export STEP/STL/3MF/OBJ/GLB to path with round-trip verification."
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"format\":{\"type\":\"string\"},\"body\":{\"type\":\"string\"},\"allow_multiple\":{\"type\":\"boolean\"},\"allow_interference\":{\"type\":\"boolean\"},\"verify_views\":{\"type\":\"boolean\"}},\"required\":[\"path\"]}"
+            read_only: false
+        },
+        bc_mcp_proto.ToolDef {
+            name: "conjure_mode"
+            title: "Toggle Conjure mode"
+            description: "Enable or disable Conjure closed visual + numeric agent loop, updating active tools and returning workflow summary."
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"enable\":{\"type\":\"boolean\"},\"text_only\":{\"type\":\"boolean\"}}}"
+            read_only: false
+        },
+        bc_mcp_proto.ToolDef {
+            name: "crash_reports"
+            title: "Read crash reports"
+            description: "Inspect recorded crash reports captured by the server session."
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\",\"minimum\":0},\"limit\":{\"type\":\"integer\",\"minimum\":1}}}"
+            read_only: true
+        },
+        bc_mcp_proto.ToolDef {
+            name: "documents"
+            title: "Manage open document tabs"
+            description: "List, create, switch, or close open CAD document tabs in the session."
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"list\",\"new\",\"switch\",\"activate\",\"close\"]},\"id\":{\"type\":\"integer\",\"minimum\":1},\"title\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"}}}"
+            read_only: false
+        },
+        bc_mcp_proto.ToolDef {
+            name: "quit_app"
+            title: "Request server shutdown"
+            description: "Signal the BloodCraft MCP server to terminate cleanly after returning this reply."
+            input_schema_json: "{\"type\":\"object\",\"properties\":{}}"
+            read_only: false
+        },
+        bc_mcp_proto.ToolDef {
+            name: "preferences"
+            title: "Read or update preferences"
+            description: "List, get, set, or delete session preferences."
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"list\",\"get\",\"set\",\"delete\",\"remove\"]},\"key\":{\"type\":\"string\"},\"value\":{\"type\":\"string\"}}}"
+            read_only: false
+        },
+        bc_mcp_proto.ToolDef {
+            name: "agent_cursor"
+            title: "Inspect or move 3D agent cursor"
+            description: "Read, set, or clear the 3D agent cursor position in model space."
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"get\",\"set\",\"clear\",\"hide\"]},\"position\":{},\"pos\":{},\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"z\":{\"type\":\"number\"}}}"
+            read_only: false
+        },
+        bc_mcp_proto.ToolDef {
+            name: "assistant_list"
+            title: "List assistant conversations"
+            description: "List per-tab assistant transcript summaries across open document tabs."
+            input_schema_json: "{\"type\":\"object\",\"properties\":{}}"
+            read_only: true
+        },
+        bc_mcp_proto.ToolDef {
+            name: "assistant_read"
+            title: "Read assistant transcript"
+            description: "Read messages from a document tab's assistant transcript."
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"tab_id\":{\"type\":\"integer\",\"minimum\":1},\"since\":{\"type\":\"integer\",\"minimum\":0},\"limit\":{\"type\":\"integer\",\"minimum\":1}}}"
+            read_only: true
+        },
+        bc_mcp_proto.ToolDef {
+            name: "assistant_send"
+            title: "Send assistant message"
+            description: "Append a user message to a document tab's assistant transcript."
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"message\":{\"type\":\"string\"},\"prompt\":{\"type\":\"string\"},\"tab_id\":{\"type\":\"integer\",\"minimum\":1}},\"required\":[\"message\"]}"
+            read_only: false
+        },
+        bc_mcp_proto.ToolDef {
+            name: "assistant_stop"
+            title: "Stop assistant run"
+            description: "Stop any active assistant generation for the target document tab."
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"tab_id\":{\"type\":\"integer\",\"minimum\":1}}}"
+            read_only: false
+        },
+        bc_mcp_proto.ToolDef {
+            name: "assistant_reset"
+            title: "Reset assistant transcript"
+            description: "Clear all messages in the target document tab's assistant transcript."
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"tab_id\":{\"type\":\"integer\",\"minimum\":1}}}"
+            read_only: false
+        },
+        bc_mcp_proto.ToolDef {
+            name: "assistant_wait"
+            title: "Wait for assistant idle"
+            description: "Wait for the target document tab's assistant to finish running and report its transcript count."
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"tab_id\":{\"type\":\"integer\",\"minimum\":1},\"timeout_ms\":{\"type\":\"integer\",\"minimum\":0}}}"
+            read_only: true
+        },
+        bc_mcp_proto.ToolDef {
+            name: "running"
+            title: "List running operations"
+            description: "Return currently executing asynchronous CAD operations (empty in synchronous headless mode)."
+            input_schema_json: "{\"type\":\"object\",\"properties\":{}}"
+            read_only: true
+        },
+        bc_mcp_proto.ToolDef {
+            name: "pending"
+            title: "Inspect pending operation status"
+            description: "Report whether any long-running request is still pending completion."
+            input_schema_json: "{\"type\":\"object\",\"properties\":{}}"
+            read_only: true
+        },
+        bc_mcp_proto.ToolDef {
+            name: "cancel"
+            title: "Cancel an operation"
+            description: "Request cancellation of an in-flight request by id."
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"id\":{},\"request_id\":{}}}"
+            read_only: false
+        },
+        bc_mcp_proto.ToolDef {
+            name: "undo"
+            title: "Undo last edit"
+            description: "Undo the previous document edit via edit.undo."
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"delta\":{\"type\":\"boolean\"},\"screenshot\":{\"type\":\"boolean\"}}}"
+            read_only: false
+        },
+        bc_mcp_proto.ToolDef {
+            name: "redo"
+            title: "Redo undone edit"
+            description: "Redo a previously undone edit via edit.redo."
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"delta\":{\"type\":\"boolean\"},\"screenshot\":{\"type\":\"boolean\"}}}"
+            read_only: false
+        },
+        bc_mcp_proto.ToolDef {
+            name: "checkpoint"
+            title: "Save named checkpoint"
+            description: "Save a named document checkpoint (or list existing checkpoints when action is list)."
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"action\":{\"type\":\"string\",\"enum\":[\"save\",\"list\"]}}}"
+            read_only: false
+        },
+        bc_mcp_proto.ToolDef {
+            name: "restore_checkpoint"
+            title: "Restore named checkpoint"
+            description: "Restore the active document to a previously saved named checkpoint."
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"delta\":{\"type\":\"boolean\"},\"screenshot\":{\"type\":\"boolean\"}}}"
+            read_only: false
+        },
+        bc_mcp_proto.ToolDef {
+            name: "new_design"
+            title: "Create new design"
+            description: "Reset the active tab or open a new tab with a fresh empty parametric design."
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"new_tab\":{\"type\":\"boolean\"}}}"
+            read_only: false
+        },
+        bc_mcp_proto.ToolDef {
+            name: "open"
+            title: "Open design or CAD file"
+            description: "Open a BloodCraft JSON design or import a STEP/IGES/STL/OBJ/GLB/3MF/PLY file from disk (enforcing path policy)."
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"format\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"}},\"required\":[\"path\"]}"
+            read_only: false
+        },
+        bc_mcp_proto.ToolDef {
+            name: "save"
+            title: "Save design file"
+            description: "Save the active parametric design as JSON to disk (enforcing path policy)."
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}"
+            read_only: false
+        },
+        bc_mcp_proto.ToolDef {
+            name: "skill_reference"
+            title: "Read BloodCraft skill guide"
+            description: "List available built-in CAD skill guides or read one skill guide by name."
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"skill\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"file\":{\"type\":\"string\"}}}"
+            read_only: true
+        },
+    ]
+}
+
+/// Returns the MCP tool definitions visible to `tools/list` for `options`:
+/// - `options.all_tools == true`: all 42 tools
+/// - `options.conjure == true`: 19 `CONJURE_TOOLS` (+ 6 `ASSISTANT_TOOLS` if `include_assistant_tools`)
+/// - default: 11 `CORE_TOOLS` (+ 6 `ASSISTANT_TOOLS` if `include_assistant_tools`)
+pub fn tool_definitions(options: McpOptions) -> Vec<bc_mcp_proto.ToolDef> {
+    let all = all_tool_definitions(options)
+    if options.all_tools {
+        return all
+    }
+    let base_names = if options.conjure { conjure_tool_names() } else { core_tool_names() }
+    let assistant_names = assistant_tool_names()
+    let filtered: Vec<bc_mcp_proto.ToolDef> = Vec.with_capacity<bc_mcp_proto.ToolDef>(base_names.len() + 6)
+    for i in 0..all.len() {
+        let name = all[i].name
+        let keep = list_contains_str(base_names.view_of(), name)
+            || (options.include_assistant_tools && list_contains_str(assistant_names.view_of(), name))
+        if keep {
+            filtered.push(all[i].clone())
+        }
+    }
+    filtered
+}

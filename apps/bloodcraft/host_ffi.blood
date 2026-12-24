@@ -1,0 +1,38 @@
+/// Native X11 window host FFI bindings for Linux desktop presentation and input polling.
+namespace bloodcraft
+
+pub const EV_NONE: i32 = 0
+pub const EV_CLOSE: i32 = 1
+pub const EV_RESIZE: i32 = 2
+pub const EV_MOUSE_DOWN: i32 = 3
+pub const EV_MOUSE_UP: i32 = 4
+pub const EV_MOUSE_MOVE: i32 = 5
+pub const EV_WHEEL: i32 = 6
+pub const EV_KEY_DOWN: i32 = 7
+
+pub const MOD_SHIFT: i32 = 1
+pub const MOD_CTRL: i32 = 2
+pub const MOD_ALT: i32 = 4
+
+pub const BTN_LEFT: i32 = 1
+pub const BTN_MIDDLE: i32 = 2
+pub const BTN_RIGHT: i32 = 3
+
+pub const KEY_BACKSPACE: i32 = 0xFF08
+pub const KEY_RETURN: i32 = 0xFF0D
+pub const KEY_ESCAPE: i32 = 0xFF1B
+
+/// Foreign window host service bound to `native_x11.c` (`bc_win_*` symbols).
+pub extern service WinHost {
+    fn open(width: i32, height: i32, title: std.ffi.CStr) -> u64 = "bc_win_open"
+    fn close(handle: u64) = "bc_win_close"
+    fn present_rgba(handle: u64, rgba: [u8], width: i32, height: i32) -> i32 = "bc_win_present_rgba"
+    fn poll_event(
+        handle: u64,
+        mut out_type: i32,
+        mut out_a: i32,
+        mut out_b: i32,
+        mut out_c: i32,
+    ) -> i32 = "bc_win_poll_event"
+    fn sleep_ms(ms: i32) = "bc_win_sleep_ms"
+}

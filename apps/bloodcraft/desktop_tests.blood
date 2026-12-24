@@ -1,0 +1,226 @@
+/// Unit and integration tests for BloodCraft Desktop CAD application state,
+/// demo model generation, headless PNG rendering, viewport interaction, and shortcuts.
+namespace bloodcraft
+
+priv fn read_be_u32(bytes: [u8], offset: u64) -> u32 {
+    (bytes[offset].to_u32() << 24)
+        | (bytes[offset + 1].to_u32() << 16)
+        | (bytes[offset + 2].to_u32() << 8)
+        | bytes[offset + 3].to_u32()
+}
+
+priv fn assert_valid_png_bytes(png: [u8], expected_w: u32, expected_h: u32) {
+    assert png.len() > 64
+    assert png[0] == 0x89u8
+    assert png[1] == 0x50u8
+    assert png[2] == 0x4Eu8
+    assert png[3] == 0x47u8
+    assert png[4] == 0x0Du8
+    assert png[5] == 0x0Au8
+    assert png[6] == 0x1Au8
+    assert png[7] == 0x0Au8
+    assert read_be_u32(png, 16) == expected_w
+    assert read_be_u32(png, 20) == expected_h
+}
+
+test "desktop app initializes defaults and builds live ui model" {
+    let app = DesktopApp.new(1280u32, 720u32)
+    assert app.width == 1280u32
+    assert app.height == 720u32
+    assert app.show_browser && app.show_inspector && app.show_assistant && app.show_params
+    assert app.dirty_viewport && app.dirty_ui
+    assert !app.palette_open
+
+    let model = build_ui_model(app)
+    assert model.app_title == "BloodCraft"
+    assert model.tabs.len() == 1
+    assert model.workspaces.len() == 10
+    assert model.active_workspace == "SOLID"
+    assert !model.ribbon_commands.is_empty()
+    assert model.browser_items.len() >= 5
+    assert model.theme_kind == .Dark
+}
+
+test "demo model builds parametric anodized bracket with valid features" {
+    let app = DesktopApp.new(960u32, 540u32)
+    load_demo_model(mut app)
+
+    let doc = app.session.active_doc()
+    assert doc.params.list().len() == 4
+    assert doc.bodies.len() == 1
+    assert doc.bodies[0].name == "Bracket"
+    assert doc.features.len() >= 8
+
+    for i in 0..doc.features.len() {
+        assert doc.features[i].status == .Ok
+    }
+
+    let vol = doc.body_volume("Bracket") ?? 0.0
+    assert vol > 1000.0 && vol < 80.0 * 50.0 * 24.0
+
+    let model = build_ui_model(app)
+    assert model.params.len() == 4
+    assert model.timeline_items.len() == doc.features.len()
+    assert model.selected_summary.contains("Bracket")
+}
+
+test "headless png renders complete shaded cad ide screenshot" {
+    let app = DesktopApp.new(640u32, 400u32)
+    load_demo_model(mut app)
+
+    let png = render_headless_png(mut app, 640u32, 400u32)
+    assert_valid_png_bytes(png.view_of(), 640u32, 400u32)
+    assert !app.dirty_viewport
+    assert !app.dirty_ui
+    assert !app.last_ui_frame.viewport_rect.is_empty()
+    assert !app.last_ui_frame.hits.is_empty()
+}
+
+test "mouse orbit pan and wheel zoom update active camera" {
+    let app = DesktopApp.new(800u32, 500u32)
+    load_demo_model(mut app)
+    render_frame(mut app)
+
+    let vp = app.last_ui_frame.viewport_rect
+    let cx = vp.x + vp.w / 2
+    let cy = vp.y + vp.h / 2
+    let tidx = bc_engine.active_tab_index(app.session)
+
+    // Orbit drag with left mouse button inside viewport.
+    let yaw0 = app.session.tabs[tidx].camera.yaw
+    let pitch0 = app.session.tabs[tidx].camera.pitch
+    handle_mouse_down(mut app, cx, cy, BTN_LEFT)
+    assert app.dragging_button == BTN_LEFT
+    handle_mouse_move(mut app, cx + 40, cy - 20, 0)
+    handle_mouse_up(mut app, cx + 40, cy - 20, BTN_LEFT)
+    assert app.dragging_button == 0
+    assert std.f64.abs(app.session.tabs[tidx].camera.yaw - yaw0) > 0.05
+    assert std.f64.abs(app.session.tabs[tidx].camera.pitch - pitch0) > 0.05
+
+    // Pan drag with middle mouse button.
+    let target0 = app.session.tabs[tidx].camera.target
+    handle_mouse_down(mut app, cx, cy, BTN_MIDDLE)
+    handle_mouse_move(mut app, cx + 50, cy + 30, 0)
+    handle_mouse_up(mut app, cx + 50, cy + 30, BTN_MIDDLE)
+    assert app.session.tabs[tidx].camera.target.dist(target0) > 0.1
+
+    // Wheel zoom in decreases camera distance.
+    let dist0 = app.session.tabs[tidx].camera.distance
+    handle_wheel(mut app, cx, cy, 120)
+    assert app.session.tabs[tidx].camera.distance < dist0
+    handle_wheel(mut app, cx, cy, -120)
+    assert bc_math.approx_f64(app.session.tabs[tidx].camera.distance, dist0, 1.0e-3)
+}
+
+test "viewcube click switches camera to standard orthographic orientation" {
+    let app = DesktopApp.new(900u32, 560u32)
+    load_demo_model(mut app)
+    render_frame(mut app)
+
+    let tidx = bc_engine.active_tab_index(app.session)
+    handle_action(mut app, .ClickViewCube("Top"))
+    assert bc_math.approx_f64(app.session.tabs[tidx].camera.pitch, std.f64.HALF_PI, 1.0e-6)
+
+    handle_action(mut app, .ClickViewCube("Front"))
+    assert bc_math.approx_f64(app.session.tabs[tidx].camera.pitch, 0.0, 1.0e-6)
+    assert bc_math.approx_f64(app.session.tabs[tidx].camera.yaw, -std.f64.HALF_PI, 1.0e-6)
+
+    // Clicking the actual painted ViewCube rect triggers a ViewCube action.
+    let vc = bc_ui_kit.view_cube_rect(app.last_ui_frame.viewport_rect)
+    assert !vc.is_empty()
+    handle_mouse_down(mut app, vc.x + vc.w / 2, vc.y + vc.h / 2, BTN_LEFT)
+    assert app.last_status.starts_with("View:")
+}
+
+test "keyboard shortcuts control views grid display mode theme undo redo and quit" {
+    let app = DesktopApp.new(800u32, 500u32)
+    let tidx = bc_engine.active_tab_index(app.session)
+
+    // Create a box, then test Ctrl+Z undo and Ctrl+Y redo.
+    handle_action(mut app, .RunCommand("solid.box"))
+    assert app.session.tabs[tidx].doc.bodies.len() == 1
+
+    assert !handle_key(mut app, 'z', MOD_CTRL, 26)
+    assert app.session.tabs[tidx].doc.bodies.is_empty()
+
+    assert !handle_key(mut app, 'y', MOD_CTRL, 25)
+    assert app.session.tabs[tidx].doc.bodies.len() == 1
+
+    // Toggle theme with T.
+    assert app.session.theme == .Dark
+    assert !handle_key(mut app, 't', 0, 't')
+    assert app.session.theme == .Light
+    assert !handle_key(mut app, 'T', 0, 'T')
+    assert app.session.theme == .Dark
+
+    // Toggle grid with G.
+    let g0 = app.session.tabs[tidx].show_grid
+    assert !handle_key(mut app, 'g', 0, 'g')
+    assert app.session.tabs[tidx].show_grid == !g0
+
+    // Cycle display mode with W.
+    let m0 = app.session.tabs[tidx].display_mode
+    assert !handle_key(mut app, 'w', 0, 'w')
+    assert app.session.tabs[tidx].display_mode != m0
+
+    // Standard view keys 1..7 and Fit key F.
+    assert !handle_key(mut app, '4', 0, '4')
+    assert bc_math.approx_f64(app.session.tabs[tidx].camera.pitch, std.f64.HALF_PI, 1.0e-6)
+    assert !handle_key(mut app, 'f', 0, 'f')
+    assert app.last_status == "Fitted view to model"
+
+    // Q requests quit.
+    assert handle_key(mut app, 'q', 0, 'q')
+}
+
+test "command palette opens accepts query and executes matching command" {
+    let app = DesktopApp.new(800u32, 500u32)
+    let tidx = bc_engine.active_tab_index(app.session)
+    assert app.session.tabs[tidx].doc.bodies.is_empty()
+
+    // Ctrl+K opens palette.
+    assert !handle_key(mut app, 'k', MOD_CTRL, 11)
+    assert app.palette_open
+
+    // Type "solid.box" into palette and press Enter.
+    let query: [u8] = "solid.box"
+    for i in 0..query.len() {
+        let c = query[i].to_i32()
+        assert !handle_key(mut app, c, 0, c)
+    }
+    assert app.palette_query == "solid.box"
+
+    let model = build_ui_model(app)
+    assert model.palette_open
+    assert !model.palette_hits.is_empty()
+    assert model.palette_hits[0].id == "solid.box"
+
+    // Press Return to execute and close palette.
+    assert !handle_key(mut app, KEY_RETURN, 0, 13)
+    assert !app.palette_open
+    assert app.session.tabs[tidx].doc.bodies.len() == 1
+
+    // Open palette and press Escape to close without running.
+    assert !handle_key(mut app, 'k', MOD_CTRL, 11)
+    assert app.palette_open
+    assert !handle_key(mut app, KEY_ESCAPE, 0, 27)
+    assert !app.palette_open
+}
+
+test "dark and light themes render distinct valid frames" {
+    let app = DesktopApp.new(480u32, 320u32)
+    load_demo_model(mut app)
+
+    let dark_png = render_headless_png(mut app, 480u32, 320u32)
+    let dark_fb = app.last_frame.clone()
+    assert_valid_png_bytes(dark_png.view_of(), 480u32, 320u32)
+
+    handle_action(mut app, .ToggleTheme)
+    assert app.session.theme == .Light
+    let light_png = render_headless_png(mut app, 480u32, 320u32)
+    let light_fb = app.last_frame.clone()
+    assert_valid_png_bytes(light_png.view_of(), 480u32, 320u32)
+
+    let diff = bc_render.compare_images(dark_fb, light_fb)
+    assert diff.diff_pixel_fraction > 0.5
+}

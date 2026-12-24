@@ -1,0 +1,267 @@
+/// Pure-Blood PNG decoder (IHDR + IDAT inflate + PNG scanline unfiltering) and
+/// viewport framebuffer rendering helpers for `compare_picture` and visual tools.
+namespace bc_mcp
+
+/// Maximum width or height accepted when decoding external reference PNGs.
+priv const MAX_PNG_DIM: u32 = 4096u32
+
+/// Reads a big-endian `u32` from `data` at offset `at`.
+priv fn png_read_be_u32(data: [u8], at: u64) -> u32 {
+    let b0 = data[at].to_u32() << 24u32
+    let b1 = data[at + 1].to_u32() << 16u32
+    let b2 = data[at + 2].to_u32() << 8u32
+    let b3 = data[at + 3].to_u32()
+    b0 | b1 | b2 | b3
+}
+
+/// Computes the PNG Paeth predictor on 8-bit unsigned neighbor bytes.
+priv fn png_paeth(a: u8, b: u8, c: u8) -> u8 {
+    let ai = a.to_i32()
+    let bi = b.to_i32()
+    let ci = c.to_i32()
+    let p = ai + bi - ci
+    let pa = if p >= ai { p - ai } else { ai - p }
+    let pb = if p >= bi { p - bi } else { bi - p }
+    let pc = if p >= ci { p - ci } else { ci - p }
+    if pa <= pb && pa <= pc {
+        a
+    } else if pb <= pc {
+        b
+    } else {
+        c
+    }
+}
+
+/// Decodes an 8-bit non-interlaced PNG (`Gray`, `RGB`, `GrayA`, or `RGBA`) into an RGBA8
+/// `bc_render.Framebuffer` with strict bounds and signature validation.
+priv fn decode_png_rgba(png: [u8]) -> bc_render.Framebuffer fails { bc_mcp_proto.McpError } {
+    if png.len() < 33 {
+        fail bc_mcp_proto.McpError.invalid_params("PNG input is too short")
+    }
+    if png[0] != 0x89u8 || png[1] != 0x50u8 || png[2] != 0x4eu8 || png[3] != 0x47u8
+        || png[4] != 0x0du8 || png[5] != 0x0au8 || png[6] != 0x1au8 || png[7] != 0x0au8
+    {
+        fail bc_mcp_proto.McpError.invalid_params("invalid PNG file signature")
+    }
+
+    let saw_ihdr = false
+    let width: u32 = 0u32
+    let height: u32 = 0u32
+    let bit_depth: u8 = 0u8
+    let color_type: u8 = 0u8
+    let idat: Vec<u8> = []
+
+    let pos: u64 = 8
+    while pos + 12 <= png.len() {
+        let clen = png_read_be_u32(png, pos).to_u64()
+        let tag_start = pos + 4
+        let data_start = pos + 8
+        if clen > png.len() || data_start > png.len() - clen || data_start + clen + 4 > png.len() {
+            fail bc_mcp_proto.McpError.invalid_params("truncated PNG chunk")
+        }
+        let data_end = data_start + clen
+        let t0 = png[tag_start]
+        let t1 = png[tag_start + 1]
+        let t2 = png[tag_start + 2]
+        let t3 = png[tag_start + 3]
+
+        if t0 == 'I' && t1 == 'H' && t2 == 'D' && t3 == 'R' {
+            if clen != 13 {
+                fail bc_mcp_proto.McpError.invalid_params("invalid PNG IHDR length")
+            }
+            width = png_read_be_u32(png, data_start)
+            height = png_read_be_u32(png, data_start + 4)
+            bit_depth = png[data_start + 8]
+            color_type = png[data_start + 9]
+            let comp = png[data_start + 10]
+            let filt = png[data_start + 11]
+            let interlace = png[data_start + 12]
+            if width == 0u32 || height == 0u32 || width > MAX_PNG_DIM || height > MAX_PNG_DIM {
+                fail bc_mcp_proto.McpError.invalid_params("unsupported PNG dimensions")
+            }
+            if bit_depth != 8u8 || comp != 0u8 || filt != 0u8 || interlace != 0u8 {
+                fail bc_mcp_proto.McpError.invalid_params("unsupported PNG bit depth or interlacing")
+            }
+            saw_ihdr = true
+        } else if t0 == 'I' && t1 == 'D' && t2 == 'A' && t3 == 'T' {
+            for k in data_start..data_end {
+                idat.push(png[k])
+            }
+        } else if t0 == 'I' && t1 == 'E' && t2 == 'N' && t3 == 'D' {
+            break
+        }
+        pos = data_end + 4
+    }
+
+    if !saw_ihdr || idat.is_empty() {
+        fail bc_mcp_proto.McpError.invalid_params("PNG missing IHDR or IDAT data")
+    }
+
+    let bpp: u64 = match color_type {
+        0u8 => 1u64
+        2u8 => 3u64
+        4u8 => 2u64
+        6u8 => 4u64
+        _ => fail bc_mcp_proto.McpError.invalid_params("unsupported PNG color type"),
+    }
+
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let stride = w * bpp
+    let expected_raw = h * (1 + stride)
+
+    let raw = try {
+        std.compress.deflate.inflate_zlib(idat.view_of(), std.compress.deflate.Options.default())?
+    } catch {
+        _ => fail bc_mcp_proto.McpError.invalid_params("failed to inflate PNG IDAT stream"),
+    }
+    if raw.len() < expected_raw {
+        fail bc_mcp_proto.McpError.invalid_params("inflated PNG image data is truncated")
+    }
+
+    let prev = Vec.filled<u8>(stride, 0u8)
+    let cur = Vec.filled<u8>(stride, 0u8)
+    let rgba = Vec.with_capacity<u8>(w * h * 4)
+
+    for y in 0..h {
+        let row_in = y * (1 + stride)
+        let ftype = raw[row_in]
+        for x in 0..stride {
+            let v = raw[row_in + 1 + x]
+            let left: u8 = if x >= bpp { cur[x - bpp] } else { 0u8 }
+            let up: u8 = prev[x]
+            let up_left: u8 = if x >= bpp { prev[x - bpp] } else { 0u8 }
+            let decoded: u8 = match ftype {
+                0u8 => v
+                1u8 => ((v.to_u32() + left.to_u32()) & 0xffu32).to_u8()
+                2u8 => ((v.to_u32() + up.to_u32()) & 0xffu32).to_u8()
+                3u8 => ((v.to_u32() + ((left.to_u32() + up.to_u32()) / 2u32)) & 0xffu32).to_u8()
+                4u8 => ((v.to_u32() + png_paeth(left, up, up_left).to_u32()) & 0xffu32).to_u8()
+                _ => fail bc_mcp_proto.McpError.invalid_params("invalid PNG scanline filter type"),
+            }
+            cur[x] = decoded
+        }
+
+        for px in 0..w {
+            let base = px * bpp
+            match color_type {
+                6u8 => {
+                    rgba.push(cur[base])
+                    rgba.push(cur[base + 1])
+                    rgba.push(cur[base + 2])
+                    rgba.push(cur[base + 3])
+                }
+                2u8 => {
+                    rgba.push(cur[base])
+                    rgba.push(cur[base + 1])
+                    rgba.push(cur[base + 2])
+                    rgba.push(255u8)
+                }
+                4u8 => {
+                    let g = cur[base]
+                    rgba.push(g)
+                    rgba.push(g)
+                    rgba.push(g)
+                    rgba.push(cur[base + 1])
+                }
+                _ => {
+                    let g = cur[base]
+                    rgba.push(g)
+                    rgba.push(g)
+                    rgba.push(g)
+                    rgba.push(255u8)
+                }
+            }
+        }
+
+        for x in 0..stride {
+            prev[x] = cur[x]
+        }
+    }
+
+    bc_render.Framebuffer { width, height, rgba }
+}
+
+/// Parses a standard CAD view name into `bc_render.StandardView`.
+priv fn parse_mcp_view(name: str) -> Option<bc_render.StandardView> {
+    let low = bc_catalog.to_ascii_lower(name.trim())
+    match low {
+        "iso" | "isometric" | "home" => .Some(.Iso)
+        "front" => .Some(.Front)
+        "back" | "rear" => .Some(.Back)
+        "top" => .Some(.Top)
+        "bottom" => .Some(.Bottom)
+        "left" => .Some(.Left)
+        "right" => .Some(.Right)
+        "trimetric" => .Some(.Trimetric)
+        _ => .None
+    }
+}
+
+/// Parses a display mode name into `bc_render.DisplayMode`.
+priv fn parse_mcp_display_mode(name: str) -> Option<bc_render.DisplayMode> {
+    let low = bc_catalog.to_ascii_lower(name.trim())
+    match low {
+        "shaded_with_edges" | "shadedwithedges" | "shaded_edges" => .Some(.ShadedWithEdges)
+        "shaded" => .Some(.Shaded)
+        "wireframe" => .Some(.Wireframe)
+        "hidden_edges" | "hidden" => .Some(.HiddenEdges)
+        "xray" | "x_ray" | "translucent" => .Some(.XRay)
+        "zebra" => .Some(.Zebra)
+        "draft" => .Some(.Draft)
+        "curvature" => .Some(.Curvature)
+        _ => .None
+    }
+}
+
+/// Renders the active viewport of `s` directly into a `bc_render.Framebuffer` (for pixel-level
+/// `bc_render.compare_images` metrics).
+priv fn render_session_framebuffer(
+    s: bc_engine.Session,
+    width: u32,
+    height: u32,
+    view_opt: Option<str>,
+    mode_opt: Option<bc_render.DisplayMode>,
+    show_grid: bool,
+    show_axes: bool,
+) -> bc_render.Framebuffer {
+    let w = if width == 0u32 { 320u32 } else { width }
+    let h = if height == 0u32 { 240u32 } else { height }
+    let bodies = bc_engine.scene_bodies(s)
+    let aabb = bc_engine.scene_aabb(s)
+    let tab = if s.tabs.is_empty() {
+        bc_engine.DocTab.new(1u64, "Untitled")
+    } else {
+        s.tabs[bc_engine.active_tab_index(s)].clone()
+    }
+    let aspect = w.to_f64() / h.to_f64()
+    let cam = match view_opt {
+        .Some(vname) => match parse_mcp_view(vname) {
+            .Some(sv) => bc_render.Camera.standard(sv, aabb)
+            .None => {
+                let c = tab.camera
+                c.fit_aabb(aabb, aspect)
+                c
+            }
+        }
+        .None => {
+            let c = tab.camera
+            if !bodies.is_empty() {
+                c.fit_aabb(aabb, aspect)
+            }
+            c
+        }
+    }
+    let ropts = bc_render.RenderOptions {
+        width: w
+        height: h
+        display_mode: mode_opt ?? tab.display_mode
+        show_grid
+        show_axes
+        transparent_bg: false
+        supersample: 1u32
+        section_plane: tab.section_plane
+        theme: s.theme
+    }
+    bc_render.render_viewport(bodies.view_of(), cam, ropts)
+}

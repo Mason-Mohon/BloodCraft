@@ -1,0 +1,186 @@
+/// Configuration options, server session state, instructions, and filesystem path policy
+/// for the BloodCraft Model Context Protocol (MCP) server.
+namespace bc_mcp
+
+/// Build version reported by `initialize` and the `version` MCP tool.
+pub const SERVER_VERSION: str = "0.71.0-blood"
+
+/// Server name advertised in MCP `initialize` `serverInfo`.
+pub const SERVER_NAME: str = "bloodcraft"
+
+/// Runtime options controlling tool visibility, output formatting, Conjure mode,
+/// and filesystem path access policy for the BloodCraft MCP server.
+@derive(Eq, Show)
+pub struct McpOptions {
+    pub all_tools: bool
+    pub compact: bool
+    pub structured: bool
+    pub step_mode: bool
+    pub conjure: bool
+    pub conjure_text_only: bool
+    pub include_assistant_tools: bool
+    pub allow_any_path: bool
+    pub allowed_paths: Vec<str>
+}
+
+/// Returns default `McpOptions`: 11 core tools, non-compact, unstructured, step mode off,
+/// Conjure mode off, assistant tools omitted, and restricted filesystem paths.
+pub fn McpOptions.default() -> McpOptions {
+    McpOptions {
+        all_tools: false
+        compact: false
+        structured: false
+        step_mode: false
+        conjure: false
+        conjure_text_only: false
+        include_assistant_tools: false
+        allow_any_path: false
+        allowed_paths: []
+    }
+}
+
+/// Returns `true` when step deltas default to enabled (either `step_mode` or `conjure`).
+pub fn McpOptions.effective_step_mode(o: McpOptions) -> bool {
+    o.step_mode || o.conjure
+}
+
+/// Returns `true` when mutating commands automatically attach an isometric PNG screenshot.
+pub fn McpOptions.auto_screenshot(o: McpOptions) -> bool {
+    o.conjure && !o.conjure_text_only
+}
+
+/// Mutable state owned by a running BloodCraft MCP server instance.
+pub struct McpServerState {
+    pub session: bc_engine.Session
+    pub options: McpOptions
+    pub quit_requested: bool
+    pub agent_cursor_pos: Option<bc_math.Vec3>
+    pub crash_reports: Vec<str>
+}
+
+/// Constructs a fresh `McpServerState` backed by a new `bc_engine.Session`.
+pub fn McpServerState.new(options: McpOptions) -> McpServerState {
+    let sess = bc_engine.Session.new()
+    sess.conjure_mode = options.conjure
+    sess.conjure_text_only = options.conjure_text_only
+    McpServerState {
+        session: move sess
+        options: options.clone()
+        quit_requested: false
+        agent_cursor_pos: .None
+        crash_reports: []
+    }
+}
+
+/// Returns MCP server usage instructions tailored to `options`.
+pub fn server_instructions(options: McpOptions) -> str {
+    if options.conjure {
+        "BloodCraft CAD MCP Server (Conjure Mode). Units are millimeters and degrees; Z is up. Every mutating call emits a geometric delta, validates solid health with automatic rollback on failure, and attaches an isometric viewport render unless conjure_text_only is enabled. Use find_commands + call_command/batch to model, capture_views/cross_section/compare_picture/measure/body_topology to inspect, checkpoint/restore_checkpoint around risky edits, and finalize_part to validate and export."
+    } else {
+        "BloodCraft CAD MCP Server. Units are millimeters and degrees; Z is up. Use find_commands to discover any of the 1,223 CAD commands, call_command or batch to execute them, run_script for multi-step parametric scripts, inspect_design/measure/body_topology/screenshot to verify geometry, skill_reference for modeling guides, and conjure_mode to enable the closed visual + numeric agent loop."
+    }
+}
+
+/// Builds the `bc_mcp_proto.ServerInfo` returned in MCP `initialize` responses.
+pub fn server_info(options: McpOptions) -> bc_mcp_proto.ServerInfo {
+    bc_mcp_proto.ServerInfo {
+        name: SERVER_NAME
+        version: SERVER_VERSION
+        instructions: server_instructions(options)
+        protocol_version: bc_mcp_proto.DEFAULT_PROTOCOL_VERSION
+    }
+}
+
+/// Normalizes a POSIX-style path string by collapsing slashes and resolving `.` / `..`.
+/// Returns `.None` if the path is empty, contains NUL bytes, or attempts to traverse above root
+/// via leading `..` components on a relative path.
+priv fn normalize_clean_path(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let bytes: [u8] = trimmed
+    for i in 0..bytes.len() {
+        if bytes[i] == 0u8 {
+            return .None
+        }
+    }
+
+    let is_abs = bytes[0] == '/'
+    let parts = trimmed.split("/")
+    let stack: Vec<str> = []
+    for i in 0..parts.len() {
+        let seg = parts[i]
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            if stack.is_empty() {
+                if !is_abs {
+                    return .None
+                }
+            } else {
+                stack.truncate(stack.len() - 1)
+            }
+            continue
+        }
+        stack.push(seg.clone())
+    }
+
+    let out = std.bytes.Bytes.with_capacity(trimmed.len() + 2)
+    if is_abs {
+        out.push_byte('/')
+    }
+    for i in 0..stack.len() {
+        if i > 0 {
+            out.push_byte('/')
+        }
+        out.push_str(stack[i])
+    }
+    if out.is_empty() {
+        out.push_byte('.')
+    }
+    .Some(out.into_str_lossy())
+}
+
+/// Returns `true` when normalized path `candidate` lies inside or equals normalized `root`.
+priv fn path_within_root(candidate: str, root: str) -> bool {
+    if candidate == root {
+        return true
+    }
+    if root == "/" {
+        return candidate.starts_with("/")
+    }
+    if !candidate.starts_with(root) {
+        return false
+    }
+    let cbytes: [u8] = candidate
+    let rlen = root.len()
+    cbytes.len() > rlen && cbytes[rlen] == '/'
+}
+
+/// Enforces `options.allow_any_path` and `options.allowed_paths` on a filesystem path `raw_path`.
+/// Returns the cleaned path on success, or fails with `bc_mcp_proto.McpError`.
+pub fn check_path_allowed(options: McpOptions, raw_path: str) -> str fails { bc_mcp_proto.McpError } {
+    let .Some(clean) = normalize_clean_path(raw_path) else {
+        fail bc_mcp_proto.McpError.invalid_params("invalid or disallowed filesystem path: `$raw_path`")
+    }
+    if options.allow_any_path {
+        return clean
+    }
+    if options.allowed_paths.is_empty() {
+        fail bc_mcp_proto.McpError.invalid_params(
+            "filesystem access denied for `$raw_path` (set allow_any_path or configure allowed_paths)",
+        )
+    }
+    for i in 0..options.allowed_paths.len() {
+        if normalize_clean_path(options.allowed_paths[i]) is .Some(root) {
+            if path_within_root(clean, root) {
+                return clean
+            }
+        }
+    }
+    fail bc_mcp_proto.McpError.invalid_params(
+        "path `$raw_path` is outside allowed_paths",
+    )
+}

@@ -1,0 +1,22 @@
+Package {
+    name: "bloodcraft_bench"
+    entry: "bloodcraft_bench.main"
+    caps: [.Fs, .Stdio, .Clock, .Env]
+    test_caps: [.Fs, .Stdio, .Clock, .Env]
+    deps: [
+        Dep { name: "bc_math", source: .Path { path: "../../pkg/bc_math" } }
+        Dep { name: "bc_geom", source: .Path { path: "../../pkg/bc_geom" } }
+        Dep { name: "bc_brep", source: .Path { path: "../../pkg/bc_brep" } }
+        Dep { name: "bc_sketch", source: .Path { path: "../../pkg/bc_sketch" } }
+        Dep { name: "bc_expr", source: .Path { path: "../../pkg/bc_expr" } }
+        Dep { name: "bc_catalog", source: .Path { path: "../../pkg/bc_catalog" } }
+        Dep { name: "bc_script", source: .Path { path: "../../pkg/bc_script" } }
+        Dep { name: "bc_plugin", source: .Path { path: "../../pkg/bc_plugin" } }
+        Dep { name: "bc_drawing", source: .Path { path: "../../pkg/bc_drawing" } }
+        Dep { name: "bc_render", source: .Path { path: "../../pkg/bc_render" } }
+        Dep { name: "bc_io_cad", source: .Path { path: "../../pkg/bc_io_cad" } }
+        Dep { name: "bc_io_mesh", source: .Path { path: "../../pkg/bc_io_mesh" } }
+        Dep { name: "bc_doc", source: .Path { path: "../../pkg/bc_doc" } }
+        Dep { name: "bc_engine", source: .Path { path: "../../pkg/bc_engine" }, caps: [.Fs] }
+    ]
+}

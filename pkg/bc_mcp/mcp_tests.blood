@@ -1,0 +1,786 @@
+/// Comprehensive unit and end-to-end test suite for `bc_mcp`:
+/// options & path policy, 11/19/42 tool catalogs, full JSON-RPC CAD workflows,
+/// Conjure mode (auto-delta, auto-screenshot, invalid-solid rollback), visual tools
+/// (screenshot, capture_views, cross_section, compare_picture), finalize_part + file I/O,
+/// resources, prompts, stdio transport, and Bearer-authenticated Streamable HTTP.
+namespace bc_mcp
+
+// ---------------------------------------------------------------------------
+// Test Helpers
+// ---------------------------------------------------------------------------
+
+priv fn assert_valid_single_line_json(text: str) {
+    let raw: [u8] = text
+    assert std.bytes.find_byte2(raw, 0, raw.len(), '\r', '\n') == raw.len()
+    let c = std.json.Cursor.new(text)
+    let ok = try {
+        c.skip_value()?
+        c.at_end()
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    assert ok
+}
+
+priv fn count_json_array_field(json_str: str, outer_key: str, array_key: str) -> u64 {
+    let root = std.json.Cursor.new(json_str)
+    let outer_opt = try { root.get_field(outer_key)? } catch { std.json.Bad { .. } => .None }
+    let .Some(outer) = outer_opt else { return 0u64 }
+    let arr_opt = try { outer.get_field(array_key)? } catch { std.json.Bad { .. } => .None }
+    let .Some(arr) = arr_opt else { return 0u64 }
+    let count: u64 = 0
+    let a = arr
+    loop {
+        let el_res: Result<Option<std.json.Cursor>, std.json.Bad> = try a.next_elem()
+        let .Ok(.Some(_)) = el_res else { break }
+        count += 1
+    }
+    count
+}
+
+priv fn count_reply_images(reply: bc_mcp_proto.ToolReply) -> u64 {
+    let n: u64 = 0
+    for i in 0..reply.content.len() {
+        if reply.content[i] is .ImageBase64 { .. } {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn first_reply_text(reply: bc_mcp_proto.ToolReply) -> str {
+    for i in 0..reply.content.len() {
+        if reply.content[i] is .Text(t) {
+            return t.clone()
+        }
+    }
+    ""
+}
+
+priv fn first_reply_image_b64(reply: bc_mcp_proto.ToolReply) -> Option<str> {
+    for i in 0..reply.content.len() {
+        if reply.content[i] is .ImageBase64 { data, mime_type } {
+            if mime_type == "image/png" {
+                return .Some(data.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn assert_png_magic_b64(b64: str) fails { bc_mcp_proto.McpError } {
+    let bytes = bc_mcp_proto.base64_decode(b64)?
+    assert bytes.len() > 64
+    assert bytes[0] == 0x89u8 && bytes[1] == 0x50u8 && bytes[2] == 0x4eu8 && bytes[3] == 0x47u8
+    assert bytes[4] == 0x0du8 && bytes[5] == 0x0au8 && bytes[6] == 0x1au8 && bytes[7] == 0x0au8
+}
+
+priv fn build_http_post(path: str, auth_header: Option<str>, body: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(256 + body.len())
+    b.push_str("POST ")
+    b.push_str(path)
+    b.push_str(" HTTP/1.1\r\nHost: 127.0.0.1:27878\r\nContent-Type: application/json\r\n")
+    if auth_header is .Some(h) {
+        b.push_str("Authorization: ")
+        b.push_str(h)
+        b.push_str("\r\n")
+    }
+    b.push_str("Content-Length: ")
+    b.push_u64(body.len())
+    b.push_str("\r\n\r\n")
+    b.push_str(body)
+    b.into_vec()
+}
+
+priv fn split_http_resp(resp: [u8]) -> (str, str) fails { std.Malformed } {
+    let n = resp.len()
+    let sep = n
+    let i: u64 = 0
+    while i + 3 < n {
+        if resp[i] == '\r' && resp[i + 1] == '\n' && resp[i + 2] == '\r' && resp[i + 3] == '\n' {
+            sep = i
+            break
+        }
+        i += 1
+    }
+    assert sep < n
+    let head = std.text.from_utf8_slice(resp[0..sep])?
+    let body = std.text.from_utf8_slice(resp[(sep + 4)..n])?
+    (head, body)
+}
+
+// ---------------------------------------------------------------------------
+// 1. Tool Catalog Counts (11 Core, 19 Conjure, 6 Assistant, 42 All)
+// ---------------------------------------------------------------------------
+
+test "tool definitions match solidcraft 11 core 19 conjure 6 assistant and 42 all tools" {
+    let def_opts = McpOptions.default()
+    let core = tool_definitions(def_opts)
+    assert core.len() == 11
+
+    let with_asst = McpOptions.default()
+    with_asst.include_assistant_tools = true
+    assert tool_definitions(with_asst).len() == 17
+
+    let conj = McpOptions.default()
+    conj.conjure = true
+    let conj_tools = tool_definitions(conj)
+    assert conj_tools.len() == 19
+
+    let conj_asst = McpOptions.default()
+    conj_asst.conjure = true
+    conj_asst.include_assistant_tools = true
+    assert tool_definitions(conj_asst).len() == 25
+
+    let all_opts = McpOptions.default()
+    all_opts.all_tools = true
+    let all = tool_definitions(all_opts)
+    assert all.len() == 42
+
+    // Verify all 42 tool names are unique and have valid JSON schemas
+    for i in 0..all.len() {
+        for j in (i + 1)..all.len() {
+            assert all[i].name != all[j].name
+        }
+        let sc = std.json.Cursor.new(all[i].input_schema_json)
+        let ok = try {
+            sc.skip_value()?
+            sc.at_end()
+        } catch {
+            std.json.Bad { .. } => false,
+        }
+        assert ok
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Full JSON-RPC Session: initialize -> tools/list -> CAD modeling -> visual tools
+// ---------------------------------------------------------------------------
+
+test "full jsonrpc session initialize tools list modeling batch script measure topology screenshot views" {
+    provide { std.sys.MemFs } {
+        let st = McpServerState.new(McpOptions.default())
+
+        // 1. initialize
+        let init_rep = handle_jsonrpc_line(
+            mut st,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}",
+        )
+        let .Some(init_json) = init_rep else { assert false; return }
+        assert_valid_single_line_json(init_json)
+        assert init_json.contains("\"bloodcraft\"")
+        assert init_json.contains("\"0.71.0-blood\"")
+
+        // notifications/initialized produces no response
+        assert handle_jsonrpc_line(mut st, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}").is_none()
+
+        // 2. tools/list returns 11 CORE_TOOLS by default
+        let .Some(list_json) = handle_jsonrpc_line(mut st, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}") else {
+            assert false
+            return
+        }
+        assert_valid_single_line_json(list_json)
+        assert count_json_array_field(list_json, "result", "tools") == 11
+
+        // 3. Non-listed tools STILL answer when called by name (SolidCraft parity!)
+        let .Some(ver_json) = handle_jsonrpc_line(
+            mut st,
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"version\",\"arguments\":{}}}",
+        ) else {
+            assert false
+            return
+        }
+        assert ver_json.contains("0.71.0-blood") && ver_json.contains("bloodcraft") && ver_json.contains("headless")
+
+        // 4. find_commands
+        let .Some(find_json) = handle_jsonrpc_line(
+            mut st,
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"find_commands\",\"arguments\":{\"query\":\"solid box\",\"limit\":5}}}",
+        ) else {
+            assert false
+            return
+        }
+        assert_valid_single_line_json(find_json)
+        assert find_json.contains("solid.box")
+
+        // 5. call_command (solid.box)
+        let .Some(box_json) = handle_jsonrpc_line(
+            mut st,
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"call_command\",\"arguments\":{\"id\":\"solid.box\",\"params\":{\"name\":\"Block\",\"length\":40,\"width\":30,\"height\":20},\"delta\":true}}}",
+        ) else {
+            assert false
+            return
+        }
+        assert_valid_single_line_json(box_json)
+        assert !box_json.contains("\"isError\":true")
+        assert box_json.contains("Block") && box_json.contains("bodies_added")
+
+        // 6. measure
+        let .Some(meas_json) = handle_jsonrpc_line(
+            mut st,
+            "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"measure\",\"arguments\":{\"body\":\"Block\"}}}",
+        ) else {
+            assert false
+            return
+        }
+        assert meas_json.contains("24000") && meas_json.contains("Block")
+
+        // 7. body_topology
+        let .Some(topo_json) = handle_jsonrpc_line(
+            mut st,
+            "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"body_topology\",\"arguments\":{\"body\":\"Block\"}}}",
+        ) else {
+            assert false
+            return
+        }
+        assert topo_json.contains("planar_faces") && topo_json.contains("Block")
+
+        // 8. screenshot returns base64 PNG image content block!
+        let shot_reply = dispatch_tool(mut st, "screenshot", "{\"width\":120,\"height\":90,\"view\":\"iso\"}")
+        assert !shot_reply.is_error
+        assert count_reply_images(shot_reply) == 1
+        let .Some(shot_b64) = first_reply_image_b64(shot_reply) else { assert false; return }
+        assert_png_magic_b64(shot_b64)?
+
+        let .Some(shot_rpc) = handle_jsonrpc_line(
+            mut st,
+            "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"screenshot\",\"arguments\":{\"width\":96,\"height\":72,\"view\":\"iso\"}}}",
+        ) else {
+            assert false
+            return
+        }
+        assert_valid_single_line_json(shot_rpc)
+        assert shot_rpc.contains("\"type\":\"image\"") && shot_rpc.contains("\"mimeType\":\"image/png\"")
+
+        // 9. capture_views renders 4 standard views (iso, front, top, right)
+        let views_reply = dispatch_tool(mut st, "capture_views", "{\"width\":80,\"height\":60}")
+        assert !views_reply.is_error
+        assert count_reply_images(views_reply) == 4
+        let views_txt = first_reply_text(views_reply)
+        assert views_txt.contains("\"iso\"") && views_txt.contains("\"front\"") && views_txt.contains("\"top\"") && views_txt.contains("\"right\"")
+
+        // 10. cross_section renders a section PNG and cleans up section_plane
+        let sec_reply = dispatch_tool(mut st, "cross_section", "{\"plane\":\"XY\",\"offset\":10,\"width\":96,\"height\":72}")
+        assert !sec_reply.is_error
+        assert count_reply_images(sec_reply) == 1
+        assert st.session.tabs[0].section_plane.is_none()
+
+        // 11. compare_picture against previous screenshot (identical -> rmse 0) and alternate view (diff > 0)
+        let _ = dispatch_tool(mut st, "screenshot", "{\"width\":80,\"height\":60,\"view\":\"iso\"}")
+        let cmp_same = dispatch_tool(mut st, "compare_picture", "{\"view\":\"iso\"}")
+        assert !cmp_same.is_error
+        let cmp_same_txt = first_reply_text(cmp_same)
+        assert cmp_same_txt.contains("\"identical\":true") && cmp_same_txt.contains("\"max_diff\":0")
+
+        let cmp_diff = dispatch_tool(mut st, "compare_picture", "{\"view\":\"iso\",\"compare_view\":\"top\",\"width\":80,\"height\":60}")
+        assert !cmp_diff.is_error
+        assert first_reply_text(cmp_diff).contains("\"identical\":false")
+
+        // 12. skill_reference
+        let sk_list = dispatch_tool(mut st, "skill_reference", "{}")
+        assert !sk_list.is_error && first_reply_text(sk_list).contains("solidcraft-modeling")
+        let sk_doc = dispatch_tool(mut st, "skill_reference", "{\"skill\":\"solidcraft-modeling\"}")
+        assert !sk_doc.is_error && first_reply_text(sk_doc).contains("solid.box")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Batch Coalescing, Atomic Rollback, Script Execution, and Parameters
+// ---------------------------------------------------------------------------
+
+test "batch parameter coalescing atomic rollback run script set parameter and check parameters" {
+    provide { std.sys.MemFs } {
+        let st = McpServerState.new(McpOptions.default())
+
+        // Seed parameters + parametric box via batch
+        let b1 = dispatch_tool(
+            mut st,
+            "batch",
+            "{\"steps\":[{\"id\":\"parameters.add\",\"params\":{\"name\":\"L\",\"expression\":50}},{\"id\":\"parameters.add\",\"params\":{\"name\":\"W\",\"expression\":40}},{\"id\":\"parameters.add\",\"params\":{\"name\":\"H\",\"expression\":10}},{\"id\":\"solid.box\",\"params\":{\"name\":\"Plate\",\"length\":\"L\",\"width\":\"W\",\"height\":\"H\"}}],\"report\":true}",
+        )
+        assert !b1.is_error
+        let b1_txt = first_reply_text(b1)
+        assert b1_txt.contains("\"completed\":4") && b1_txt.contains("\"report\":")
+        assert bc_math.approx_f64(st.session.active_doc().body_volume("Plate") ?? 0.0, 20000.0, 1.0)
+
+        // Coalesced consecutive parameters.change batch
+        let b2 = dispatch_tool(
+            mut st,
+            "batch",
+            "{\"coalesce_parameters\":true,\"delta\":true,\"steps\":[{\"id\":\"parameters.change\",\"params\":{\"name\":\"L\",\"expression\":60}},{\"id\":\"parameters.change\",\"params\":{\"name\":\"W\",\"expression\":50}}]}",
+        )
+        assert !b2.is_error
+        assert first_reply_text(b2).contains("\"coalesced\":true")
+        assert bc_math.approx_f64(st.session.active_doc().body_volume("Plate") ?? 0.0, 30000.0, 1.0)
+
+        // Failing step in batch rolls back completely!
+        let b_fail = dispatch_tool(
+            mut st,
+            "batch",
+            "{\"steps\":[{\"id\":\"parameters.change\",\"params\":{\"name\":\"L\",\"expression\":100}},{\"id\":\"solid.nonexistent_command\",\"params\":{}}]}",
+        )
+        assert b_fail.is_error
+        assert first_reply_text(b_fail).contains("\"rolled_back\":true")
+        // Volume must still be 30000.0, NOT 50000.0!
+        assert bc_math.approx_f64(st.session.active_doc().body_volume("Plate") ?? 0.0, 30000.0, 1.0)
+
+        // set_parameter updates L and rebuilds
+        let sp = dispatch_tool(mut st, "set_parameter", "{\"name\":\"H\",\"expression\":20,\"delta\":true}")
+        assert !sp.is_error
+        assert bc_math.approx_f64(st.session.active_doc().body_volume("Plate") ?? 0.0, 60000.0, 1.0)
+
+        // check_parameters perturbs non-destructively and restores original state
+        let cp = dispatch_tool(mut st, "check_parameters", "{\"overrides\":{\"L\":100,\"H\":30}}")
+        assert !cp.is_error
+        assert first_reply_text(cp).contains("150000")
+        assert bc_math.approx_f64(st.session.active_doc().body_volume("Plate") ?? 0.0, 60000.0, 1.0)
+
+        // run_script adds a cylinder boss and checks measure()
+        let scr = dispatch_tool(
+            mut st,
+            "run_script",
+            "{\"script\":\"solid.cylinder({name: 'Pin', radius: 5, height: 20, center: [100, 0, 0]}); let m = measure('Pin'); return m.body_count;\"}",
+        )
+        assert !scr.is_error
+        assert st.session.active_doc().bodies.len() == 2
+
+        // run_script syntax error rolls back cleanly (bodies remain 2)
+        let bad_scr = dispatch_tool(
+            mut st,
+            "run_script",
+            "{\"code\":\"solid.box({name: 'Ghost', length: 5, width: 5, height: 5}); invalid_call_here(;;;\"}",
+        )
+        assert bad_scr.is_error
+        assert st.session.active_doc().bodies.len() == 2
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Conjure Mode, Checkpoints, Undo/Redo, and Auto-Rollback
+// ---------------------------------------------------------------------------
+
+test "conjure mode switches tools list to 19 attaches delta and png and supports checkpoints" {
+    provide { std.sys.MemFs } {
+        let st = McpServerState.new(McpOptions.default())
+
+        // Default tools/list has 11 tools
+        let .Some(before_list) = handle_jsonrpc_line(mut st, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}") else {
+            assert false
+            return
+        }
+        assert count_json_array_field(before_list, "result", "tools") == 11
+
+        // Toggle conjure_mode on!
+        let cm = dispatch_tool(mut st, "conjure_mode", "{\"enable\":true}")
+        assert !cm.is_error
+        assert st.options.conjure
+        assert first_reply_text(cm).contains("\"conjure_mode\":true")
+        assert first_reply_text(cm).contains("\"active_tool_count\":19")
+        assert count_reply_images(cm) == 1
+
+        // tools/list now exposes 19 CONJURE_TOOLS!
+        let .Some(after_list) = handle_jsonrpc_line(mut st, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}") else {
+            assert false
+            return
+        }
+        assert count_json_array_field(after_list, "result", "tools") == 19
+
+        // Mutating call_command in Conjure mode auto-attaches delta + isometric PNG!
+        let box_rep = dispatch_tool(
+            mut st,
+            "call_command",
+            "{\"id\":\"solid.box\",\"params\":{\"name\":\"Cube\",\"length\":20,\"width\":20,\"height\":20}}",
+        )
+        assert !box_rep.is_error
+        assert first_reply_text(box_rep).contains("\"delta\":")
+        assert count_reply_images(box_rep) == 1
+        let .Some(b64) = first_reply_image_b64(box_rep) else { assert false; return }
+        assert_png_magic_b64(b64)?
+
+        // Save checkpoint, add second body, then restore checkpoint!
+        let ck = dispatch_tool(mut st, "checkpoint", "{\"name\":\"base_cube\"}")
+        assert !ck.is_error
+        let ck_list = dispatch_tool(mut st, "checkpoint", "{\"action\":\"list\"}")
+        assert first_reply_text(ck_list).contains("base_cube")
+
+        let add2 = dispatch_tool(
+            mut st,
+            "call_command",
+            "{\"id\":\"solid.box\",\"params\":{\"name\":\"Extra\",\"length\":10,\"width\":10,\"height\":10,\"corner\":[50,0,0]}}",
+        )
+        assert !add2.is_error
+        assert st.session.active_doc().bodies.len() == 2
+
+        // Undo & Redo
+        let u1 = dispatch_tool(mut st, "undo", "{}")
+        assert !u1.is_error
+        assert st.session.active_doc().bodies.len() == 1
+        let r1 = dispatch_tool(mut st, "redo", "{}")
+        assert !r1.is_error
+        assert st.session.active_doc().bodies.len() == 2
+
+        // Restore named checkpoint
+        let rest = dispatch_tool(mut st, "restore_checkpoint", "{\"name\":\"base_cube\"}")
+        assert !rest.is_error
+        assert st.session.active_doc().bodies.len() == 1
+
+        // Failed command in Conjure mode reports rolled_back: true and leaves Cube intact
+        let bad = dispatch_tool(
+            mut st,
+            "call_command",
+            "{\"id\":\"solid.box\",\"params\":{\"name\":\"BadBox\",\"length\":-10,\"width\":10,\"height\":10}}",
+        )
+        assert bad.is_error
+        assert first_reply_text(bad).contains("\"rolled_back\":true")
+        assert st.session.active_doc().bodies.len() == 1
+
+        // conjure_text_only suppresses auto-screenshots while keeping delta
+        let cm_txt = dispatch_tool(mut st, "conjure_mode", "{\"enable\":true,\"text_only\":true}")
+        assert !cm_txt.is_error && count_reply_images(cm_txt) == 0
+        let box2 = dispatch_tool(
+            mut st,
+            "call_command",
+            "{\"id\":\"solid.box\",\"params\":{\"name\":\"TextOnlyBox\",\"length\":10,\"width\":10,\"height\":10,\"corner\":[40,0,0]}}",
+        )
+        assert !box2.is_error
+        assert first_reply_text(box2).contains("\"delta\":")
+        assert count_reply_images(box2) == 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Path Policy, File I/O (save/open/export), and finalize_part Validation
+// ---------------------------------------------------------------------------
+
+test "path policy enforcement save open export and finalize part validation" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/workspace")?
+        let opts = McpOptions.default()
+        opts.allowed_paths = ["/workspace"]
+        let st = McpServerState.new(opts)
+
+        let _ = dispatch_tool(
+            mut st,
+            "call_command",
+            "{\"id\":\"solid.box\",\"params\":{\"name\":\"Housing\",\"length\":30,\"width\":20,\"height\":15}}",
+        )
+
+        // Path outside allowed_paths or using traversal is rejected!
+        let denied = dispatch_tool(mut st, "export", "{\"path\":\"/etc/passwd.step\"}")
+        assert denied.is_error && first_reply_text(denied).contains("allowed_paths")
+        let traversal = dispatch_tool(mut st, "save", "{\"path\":\"/workspace/../secret.json\"}")
+        assert traversal.is_error && first_reply_text(traversal).contains("allowed_paths")
+
+        // Allowed paths succeed for save, export, screenshot-to-file + compare_picture, and finalize_part!
+        let saved = dispatch_tool(mut st, "save", "{\"path\":\"/workspace/housing.json\"}")
+        assert !saved.is_error && first_reply_text(saved).contains("\"saved\":true")
+
+        let ref_shot = dispatch_tool(mut st, "screenshot", "{\"width\":80,\"height\":60,\"view\":\"iso\",\"path\":\"/workspace/ref.png\"}")
+        assert !ref_shot.is_error && first_reply_text(ref_shot).contains("/workspace/ref.png")
+        let cmp_file = dispatch_tool(mut st, "compare_picture", "{\"reference\":\"/workspace/ref.png\",\"view\":\"iso\"}")
+        assert !cmp_file.is_error && first_reply_text(cmp_file).contains("\"identical\":true")
+
+        let exp = dispatch_tool(mut st, "export", "{\"path\":\"/workspace/housing.stl\"}")
+        assert !exp.is_error && first_reply_text(exp).contains("\"format\":\"stl\"")
+
+        let fin = dispatch_tool(mut st, "finalize_part", "{\"path\":\"/workspace/housing.step\"}")
+        assert !fin.is_error
+        let fin_txt = first_reply_text(fin)
+        assert fin_txt.contains("\"valid\":true") && fin_txt.contains("\"watertight\":true") && fin_txt.contains("\"roundtrip_ok\":true")
+
+        // Add overlapping body -> finalize_part refuses due to interference!
+        let _ = dispatch_tool(
+            mut st,
+            "call_command",
+            "{\"id\":\"solid.box\",\"params\":{\"name\":\"Clash\",\"length\":10,\"width\":10,\"height\":10,\"corner\":[5,5,5]}}",
+        )
+        let fin_bad = dispatch_tool(mut st, "finalize_part", "{\"path\":\"/workspace/bad.step\",\"allow_multiple\":true}")
+        assert fin_bad.is_error && first_reply_text(fin_bad).contains("interference")
+
+        // new_design resets active document, then open reloads saved JSON cleanly!
+        let nd = dispatch_tool(mut st, "new_design", "{\"name\":\"Fresh\"}")
+        assert !nd.is_error && st.session.active_doc().bodies.is_empty()
+
+        let op = dispatch_tool(mut st, "open", "{\"path\":\"/workspace/housing.json\"}")
+        assert !op.is_error && st.session.active_doc().bodies.len() == 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Resources, Prompts, Assistant Tools, Documents, Preferences, Cursor, Lifecycle
+// ---------------------------------------------------------------------------
+
+test "resources prompts assistant documents preferences cursor crash reports and quit" {
+    provide { std.sys.MemFs } {
+        let opts = McpOptions.default()
+        opts.all_tools = true
+        let st = McpServerState.new(opts)
+        st.crash_reports.push("mock crash report #0")
+
+        let _ = dispatch_tool(mut st, "call_command", "{\"id\":\"parameters.add\",\"params\":{\"name\":\"R\",\"expression\":12}}")
+        let _ = dispatch_tool(mut st, "call_command", "{\"id\":\"solid.cylinder\",\"params\":{\"name\":\"Shaft\",\"radius\":\"R\",\"height\":40}}")
+
+        // resources/list & resources/read (all 4 static + dynamic + error)
+        let .Some(rlist) = handle_jsonrpc_line(mut st, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/list\"}") else {
+            assert false
+            return
+        }
+        assert count_json_array_field(rlist, "result", "resources") == 4
+        assert rlist.contains("bloodcraft://design") && rlist.contains("bloodcraft://parameters")
+        assert rlist.contains("bloodcraft://commands") && rlist.contains("bloodcraft://topology")
+
+        let r_des = read_resource(st, "bloodcraft://design")?
+        assert r_des.contains("Shaft")
+        let r_par = read_resource(st, "bloodcraft://parameters")?
+        assert r_par.contains("\"name\":\"R\"")
+        let r_cmd = read_resource(st, "bloodcraft://commands")?
+        assert r_cmd.contains("solid.box")
+        let r_top = read_resource(st, "bloodcraft://topology")?
+        assert r_top.contains("Shaft") && r_top.contains("cylindrical_faces")
+        assert (try read_resource(st, "bloodcraft://nonexistent")).is_err()
+
+        let .Some(rread_rpc) = handle_jsonrpc_line(
+            mut st,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"resources/read\",\"params\":{\"uri\":\"bloodcraft://parameters\"}}",
+        ) else {
+            assert false
+            return
+        }
+        assert_valid_single_line_json(rread_rpc)
+        assert rread_rpc.contains("bloodcraft://parameters")
+
+        // prompts/list & prompts/get (all 3 + error)
+        let .Some(plist) = handle_jsonrpc_line(mut st, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"prompts/list\"}") else {
+            assert false
+            return
+        }
+        assert count_json_array_field(plist, "result", "prompts") == 3
+        assert plist.contains("design_part") && plist.contains("review_design") && plist.contains("check_fit")
+
+        let p1 = get_prompt("design_part", "{\"part\":\"L-bracket\",\"material\":\"6061 Aluminum\"}")?
+        assert p1.contains("L-bracket") && p1.contains("6061 Aluminum")
+        let p2 = get_prompt("review_design", "{\"focus\":\"fillets\",\"body\":\"Shaft\"}")?
+        assert p2.contains("fillets") && p2.contains("Shaft")
+        let p3 = get_prompt("check_fit", "{\"bodies\":\"Shaft, Hub\",\"clearance_mm\":0.25}")?
+        assert p3.contains("Shaft, Hub") && p3.contains("0.25")
+        assert (try get_prompt("unknown_prompt", "{}")).is_err()
+
+        let .Some(pget_rpc) = handle_jsonrpc_line(
+            mut st,
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"prompts/get\",\"params\":{\"name\":\"design_part\",\"arguments\":{\"part\":\"Gearbox\"}}}",
+        ) else {
+            assert false
+            return
+        }
+        assert_valid_single_line_json(pget_rpc)
+        assert pget_rpc.contains("Gearbox")
+
+        // documents, preferences, agent_cursor, assistant_*, running, pending, cancel, crash_reports, quit_app
+        let d_new = dispatch_tool(mut st, "documents", "{\"action\":\"new\",\"title\":\"Tab2\"}")
+        assert !d_new.is_error && st.session.tabs.len() == 2
+        let d_list = dispatch_tool(mut st, "documents", "{\"action\":\"list\"}")
+        assert first_reply_text(d_list).contains("Tab2")
+
+        let pref_set = dispatch_tool(mut st, "preferences", "{\"action\":\"set\",\"key\":\"units\",\"value\":\"mm\"}")
+        assert !pref_set.is_error
+        let pref_get = dispatch_tool(mut st, "preferences", "{\"action\":\"get\",\"key\":\"units\"}")
+        assert first_reply_text(pref_get).contains("\"mm\"")
+
+        let cur_set = dispatch_tool(mut st, "agent_cursor", "{\"position\":[10,20,30]}")
+        assert !cur_set.is_error && st.agent_cursor_pos is .Some(p) && bc_math.approx_f64(p.z, 30.0, 1e-9)
+        let cur_clr = dispatch_tool(mut st, "agent_cursor", "{\"action\":\"clear\"}")
+        assert !cur_clr.is_error && st.agent_cursor_pos.is_none()
+
+        let a_send = dispatch_tool(mut st, "assistant_send", "{\"message\":\"Check shaft diameter\"}")
+        assert !a_send.is_error
+        let a_list = dispatch_tool(mut st, "assistant_list", "{}")
+        assert first_reply_text(a_list).contains("\"message_count\":1")
+        let a_read = dispatch_tool(mut st, "assistant_read", "{}")
+        assert first_reply_text(a_read).contains("Check shaft diameter")
+        assert !dispatch_tool(mut st, "assistant_wait", "{}").is_error
+        assert !dispatch_tool(mut st, "assistant_stop", "{}").is_error
+        let a_reset = dispatch_tool(mut st, "assistant_reset", "{}")
+        assert !a_reset.is_error && first_reply_text(a_reset).contains("\"cleared\":1")
+
+        assert !dispatch_tool(mut st, "running", "{}").is_error
+        assert !dispatch_tool(mut st, "pending", "{}").is_error
+        assert !dispatch_tool(mut st, "cancel", "{\"id\":\"req-9\"}").is_error
+        let cr = dispatch_tool(mut st, "crash_reports", "{}")
+        assert !cr.is_error && first_reply_text(cr).contains("mock crash report #0")
+
+        assert !st.quit_requested
+        let q = dispatch_tool(mut st, "quit_app", "{}")
+        assert !q.is_error && st.quit_requested
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Stdio Server Loop & Bearer-Authenticated Streamable HTTP Transport
+// ---------------------------------------------------------------------------
+
+test "stdio server serves jsonrpc frames cleanly and exits on quit app" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let st = McpServerState.new(McpOptions.default())
+        std.sys.Stdio.Capture.feed_text(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}\n",
+        )
+        std.sys.Stdio.Capture.feed_text(
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+        )
+        std.sys.Stdio.Capture.feed_text(
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"quit_app\",\"arguments\":{}}}\n",
+        )
+        std.sys.Stdio.Capture.feed_text(
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}\n",
+        )
+
+        let code = serve_stdio(mut st)
+        assert code == 0u8
+        assert st.quit_requested
+        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let lines = out.lines()
+        // Only initialize (#1) and quit_app (#2) should be emitted; #3 is skipped after quit_requested!
+        assert lines.len() == 2
+        assert_valid_single_line_json(lines[0])
+        assert_valid_single_line_json(lines[1])
+        assert lines[0].contains("\"bloodcraft\"")
+        assert lines[1].contains("quit_requested")
+    }
+}
+
+test "streamable http bearer auth rejects 401 unauthorized and serves 200 valid requests" {
+    provide { std.sys.MemFs } {
+        let opts = McpOptions.default()
+        opts.all_tools = true
+        let st = McpServerState.new(opts)
+        let token = "bc-secret-loopback-token-98765"
+
+        let init_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}"
+
+        // Missing Authorization header -> 401 Unauthorized
+        let raw_no_auth = build_http_post("/mcp", .None, init_body)
+        let resp_no_auth = handle_http_request(mut st, raw_no_auth.view_of(), token)
+        let (h_no, b_no) = split_http_resp(resp_no_auth.view_of())?
+        assert h_no.starts_with("HTTP/1.1 401 Unauthorized")
+        assert b_no.contains("unauthorized")
+
+        // Wrong Bearer token -> 401 Unauthorized
+        let raw_bad_auth = build_http_post("/mcp", .Some("Bearer wrong-token"), init_body)
+        let resp_bad_auth = handle_http_request(mut st, raw_bad_auth.view_of(), token)
+        let (h_bad, _) = split_http_resp(resp_bad_auth.view_of())?
+        assert h_bad.starts_with("HTTP/1.1 401 Unauthorized")
+
+        // Valid Bearer token on /mcp -> 200 OK
+        let raw_ok = build_http_post("/mcp", .Some("Bearer $token"), init_body)
+        let resp_ok = handle_http_request(mut st, raw_ok.view_of(), token)
+        let (h_ok, b_ok) = split_http_resp(resp_ok.view_of())?
+        assert h_ok.starts_with("HTTP/1.1 200 OK")
+        assert_valid_single_line_json(b_ok)
+        assert b_ok.contains("\"0.71.0-blood\"")
+
+        // Valid Bearer token with tools/list -> 200 OK with 42 tools
+        let list_body = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}"
+        let raw_list = build_http_post("/rpc", .Some("Bearer $token"), list_body)
+        let resp_list = handle_http_request(mut st, raw_list.view_of(), token)
+        let (h_list, b_list) = split_http_resp(resp_list.view_of())?
+        assert h_list.starts_with("HTTP/1.1 200 OK")
+        assert count_json_array_field(b_list, "result", "tools") == 42
+
+        // Valid notification -> 202 Accepted with empty body
+        let notif_body = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+        let raw_notif = build_http_post("/mcp", .Some("Bearer $token"), notif_body)
+        let resp_notif = handle_http_request(mut st, raw_notif.view_of(), token)
+        let (h_notif, b_notif) = split_http_resp(resp_notif.view_of())?
+        assert h_notif.starts_with("HTTP/1.1 202 Accepted")
+        assert b_notif.is_empty()
+
+        // Unknown path -> 404 Not Found
+        let raw_404 = build_http_post("/unknown", .Some("Bearer $token"), list_body)
+        let resp_404 = handle_http_request(mut st, raw_404.view_of(), token)
+        let (h_404, _) = split_http_resp(resp_404.view_of())?
+        assert h_404.starts_with("HTTP/1.1 404 Not Found")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. Exhaustive 42-Tool Dispatch Coverage, Structured Mode, and Catalog Tools
+// ---------------------------------------------------------------------------
+
+test "all 42 listed tools dispatch without unknown tool error plus structured mode and catalog queries" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/any")?
+        let opts = McpOptions.default()
+        opts.all_tools = true
+        opts.structured = true
+        opts.allow_any_path = true
+        let st = McpServerState.new(opts)
+
+        // Every single one of the 42 advertised tools is wired in dispatch_tool
+        let defs = all_tool_definitions(opts)
+        assert defs.len() == 42
+        for i in 0..defs.len() {
+            let tname = defs[i].name
+            let rep = dispatch_tool(mut st, tname, "{}")
+            let txt = first_reply_text(rep)
+            assert !txt.contains("unknown tool:")
+            assert rep.structured_json.is_some()
+        }
+        // Reset quit_requested triggered by quit_app above
+        st.quit_requested = false
+
+        // list_commands with filter, prefix, and paging
+        let lc = dispatch_tool(mut st, "list_commands", "{\"prefix\":\"solid.\",\"limit\":5,\"offset\":0}")
+        assert !lc.is_error
+        let lc_txt = first_reply_text(lc)
+        assert lc_txt.contains("\"total\":") && lc_txt.contains("solid.")
+
+        // describe_command
+        let dc = dispatch_tool(mut st, "describe_command", "{\"id\":\"solid.box\",\"schemas\":true}")
+        assert !dc.is_error && first_reply_text(dc).contains("\"solid.box\"")
+
+        // execute alias + structuredContent in JSON-RPC envelope
+        let .Some(exec_rpc) = handle_jsonrpc_line(
+            mut st,
+            "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"execute\",\"arguments\":{\"command\":\"solid.box\",\"params\":{\"name\":\"ExecBox\",\"length\":12,\"width\":12,\"height\":12}}}}",
+        ) else {
+            assert false
+            return
+        }
+        assert_valid_single_line_json(exec_rpc)
+        assert exec_rpc.contains("\"structuredContent\":")
+        assert st.session.active_doc().find_body("ExecBox").is_some()
+
+        // export STEP via allow_any_path, then open STEP into a fresh design
+        let exp = dispatch_tool(mut st, "export", "{\"path\":\"/any/exec_box.step\"}")
+        assert !exp.is_error
+        let _ = dispatch_tool(mut st, "new_design", "{\"name\":\"Empty\"}")
+        assert st.session.active_doc().bodies.is_empty()
+        let open_step = dispatch_tool(mut st, "open", "{\"path\":\"/any/exec_box.step\"}")
+        assert !open_step.is_error && !st.session.active_doc().bodies.is_empty()
+
+        // batch dry_run executes without mutating active design
+        let before_cnt = st.session.active_doc().bodies.len()
+        let dry = dispatch_tool(
+            mut st,
+            "batch",
+            "{\"dry_run\":true,\"steps\":[{\"id\":\"solid.box\",\"params\":{\"name\":\"DryBox\",\"length\":5,\"width\":5,\"height\":5}}]}",
+        )
+        assert !dry.is_error && first_reply_text(dry).contains("\"dry_run\":true")
+        assert st.session.active_doc().bodies.len() == before_cnt
+
+        // cross_section with custom origin/normal plane object
+        let sec = dispatch_tool(
+            mut st,
+            "cross_section",
+            "{\"plane\":{\"origin\":[6,6,6],\"normal\":[1,0,0]},\"width\":64,\"height\":48}",
+        )
+        assert !sec.is_error && count_reply_images(sec) == 1
+
+        // export without path returns base64 payload
+        let exp_b64 = dispatch_tool(mut st, "export", "{\"format\":\"stl\"}")
+        assert !exp_b64.is_error && first_reply_text(exp_b64).contains("\"base64\":")
+    }
+}
+

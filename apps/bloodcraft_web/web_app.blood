@@ -1,0 +1,452 @@
+namespace bloodcraft_web
+
+/// One browser document session. Coordinates are framebuffer pixels, origin top left.
+/// The last successful frame remains readable while commands replace the output buffer.
+pub struct WebState {
+    pub session: bc_engine.Session
+    pub width: u32
+    pub height: u32
+    pub last_rgba: Vec<u8>
+    pub last_output: Vec<u8>
+    pub palette_open: bool
+    pub show_browser: bool
+    pub show_inspector: bool
+    pub last_ui_frame: bc_ui_kit.CadUiFrame
+    pub dragging: bool
+    pub last_x: i32
+    pub last_y: i32
+    priv panning: bool
+    priv moved: bool
+}
+
+/// Starts with an empty document. The first render establishes the viewport size.
+pub fn web_new() -> WebState {
+    WebState {
+        session: bc_engine.Session.new()
+        width: 0
+        height: 0
+        last_rgba: []
+        last_output: []
+        palette_open: false
+        show_browser: true
+        show_inspector: true
+        last_ui_frame: bc_ui_kit.CadUiFrame {
+            viewport_rect: bc_ui_kit.Rect.empty()
+            hits: []
+            hovered_tooltip: ""
+        }
+        dragging: false
+        last_x: 0
+        last_y: 0
+        panning: false
+        moved: false
+    }
+}
+
+/// Frames the active scene without losing its orientation.
+priv fn fit_scene(mut w: WebState) {
+    let bounds = bc_engine.scene_aabb(w.session)
+    let i = bc_engine.active_tab_index(w.session)
+    let aspect = if w.height == 0 { 1.0 } else { w.width.to_f64() / w.height.to_f64() }
+    w.session.tabs[i].camera.fit_aabb(bounds, aspect)
+    // Leave clearance for the floating controls in a landscape viewport.
+    if aspect > 1.0 { w.session.tabs[i].camera.zoom(0.90) }
+}
+
+/// Builds a flanged mount in a fresh session. Failure leaves the current design intact.
+pub fn web_load_demo(mut w: WebState) -> bool {
+    let s = bc_engine.Session.new()
+    s.tabs[0] = bc_engine.DocTab.new(1, "Flange mount")
+    let steps = [
+        ("solid.box", "{\"name\":\"Base\",\"length\":96,\"width\":64,\"height\":10,\"corner\":[-48,-32,0]}"),
+        ("solid.cylinder", "{\"name\":\"Hub\",\"radius\":24,\"height\":22,\"base\":[0,0,10]}"),
+        ("solid.hole", "{\"name\":\"Bore\",\"body\":\"Hub\",\"diameter\":26}"),
+        ("solid.hole", "{\"name\":\"Mount 1\",\"body\":\"Base\",\"position\":[-37,-21,10],\"diameter\":10}"),
+        ("solid.hole", "{\"name\":\"Mount 2\",\"body\":\"Base\",\"position\":[37,-21,10],\"diameter\":10}"),
+        ("solid.hole", "{\"name\":\"Mount 3\",\"body\":\"Base\",\"position\":[37,21,10],\"diameter\":10}"),
+        ("solid.hole", "{\"name\":\"Mount 4\",\"body\":\"Base\",\"position\":[-37,21,10],\"diameter\":10}"),
+        ("appearance.assign", "{\"bodies\":[\"Base\"],\"color\":\"#b5283a\"}"),
+    ]
+    for (cmd, args) in steps {
+        if !bc_engine.execute(mut s, cmd, args, false).ok { return false }
+    }
+    s.tabs[0].doc.undo_stack.clear()
+    s.tabs[0].show_axes = false
+    w.session = move s
+    w.dragging = false
+    w.last_output.clear()
+    fit_scene(mut w)
+    true
+}
+
+/// Dispatches a catalog command with a JSON object and returns the engine reply.
+pub fn web_exec_command(mut w: WebState, command: str, params: str) -> bc_engine.CommandReply {
+    let reply = bc_engine.execute(mut w.session, command, params, false)
+    if reply.ok && (command.starts_with("solid.") || command == "view.fit" || command == "timeline.edit") {
+        fit_scene(mut w)
+    }
+    reply
+}
+
+/// Measures all bodies in the active document in millimetres.
+pub fn web_measure_json(w: WebState) -> str {
+    bc_engine.measure_json(w.session, .None)
+}
+
+/// Produces the engine's file bytes in memory, including binary STL and STEP.
+pub fn web_export_format(w: WebState, format: str) -> Vec<u8> fails { bc_engine.EngineError } {
+    bc_engine.export_format_bytes(w.session, format, .None)?
+}
+
+/// Renders a top-down RGBA viewport with an interactive orientation cube.
+/// Rejects empty or oversized targets before allocating color and depth buffers.
+pub fn web_render_frame(mut w: WebState, width: u32, height: u32) -> bool {
+    if width == 0 || height == 0 || width > 8192 || height > 8192 || width * height > 8388608 {
+        return false
+    }
+    let resized = w.width != width || w.height != height
+    w.width = width
+    w.height = height
+    if resized { fit_scene(mut w) }
+    let tab: view bc_engine.DocTab = w.session.tabs[bc_engine.active_tab_index(w.session)]
+    let opts = bc_render.RenderOptions.default(width, height)
+    opts.theme = w.session.theme
+    opts.display_mode = tab.display_mode
+    opts.show_grid = tab.show_grid
+    opts.show_axes = tab.show_axes
+    opts.section_plane = tab.section_plane
+    let bodies = bc_engine.scene_bodies(w.session)
+    // Boolean cuts can share vertex normals across hard edges. Use face normals
+    // on the display mesh in edged mode, preserving the original export geometry.
+    if opts.display_mode == .ShadedWithEdges {
+        for body in mut bodies { body.mesh.normals.clear() }
+    }
+    let fb = bc_render.render_viewport(bodies.view_of(), tab.camera, opts)
+    let vp = bc_ui_kit.Rect.new(0, 0, width.to_i32(), height.to_i32())
+    let cube = bc_ui_kit.view_cube_rect(vp)
+    let hits: Vec<bc_ui_kit.HitTarget> = []
+    if !cube.is_empty() {
+        bc_ui_kit.draw_view_cube(mut fb, cube, tab.camera, bc_color.CadTheme.for_kind(opts.theme))
+        hits.push(bc_ui_kit.HitTarget { rect: cube, action: .ClickViewCube("Iso"), tooltip: "Isometric" })
+        for (face, rect) in bc_ui_kit.view_cube_face_hits(cube, tab.camera) {
+            hits.push(bc_ui_kit.HitTarget { rect, action: .ClickViewCube(face.clone()), tooltip: face.clone() })
+        }
+    }
+    w.last_ui_frame = bc_ui_kit.CadUiFrame { viewport_rect: vp, hits: move hits, hovered_tooltip: "" }
+    w.last_rgba = move fb.rgba
+    true
+}
+
+/// Captures a primary orbit or alternate pan. Cube hits switch views immediately.
+pub fn web_mouse_down(mut w: WebState, x: i32, y: i32, pan: bool) {
+    w.dragging = false
+    if !w.last_ui_frame.viewport_rect.contains(x, y) { return }
+    if bc_ui_kit.hit_test(w.last_ui_frame, x, y) is .ClickViewCube(face) {
+        let _ = web_exec_command(mut w, "view.${bc_catalog.to_ascii_lower(face)}", "{}")
+        fit_scene(mut w)
+        return
+    }
+    w.dragging = true
+    w.panning = pan
+    w.moved = false
+    w.last_x = x
+    w.last_y = y
+}
+
+/// Applies pixel deltas in the camera plane, preserving small click jitter.
+pub fn web_mouse_move(mut w: WebState, x: i32, y: i32) {
+    if !w.dragging { return }
+    let dx = x.to_f64() - w.last_x.to_f64()
+    let dy = y.to_f64() - w.last_y.to_f64()
+    if !w.moved && dx * dx + dy * dy < 9.0 { return }
+    w.moved = true
+    w.last_x = x
+    w.last_y = y
+    let i = bc_engine.active_tab_index(w.session)
+    if w.panning {
+        let width = w.width.to_f64()
+        let height = w.height.to_f64()
+        w.session.tabs[i].camera.pan(2.0 * dx / width, -2.0 * dy / height, width / height)
+    } else {
+        w.session.tabs[i].camera.orbit(-dx * 0.008, dy * 0.008)
+    }
+}
+
+/// Picks the closest visible triangle under the cursor. A miss clears selection.
+priv fn pick_body(mut tab: bc_engine.DocTab, ray: bc_math.Ray3) {
+    tab.selected_bodies.clear()
+    tab.selected_faces.clear()
+    tab.selected_edges.clear()
+    let nearest = std.f64.INFINITY
+    let selected: Option<u64> = .None
+    for i in 0..tab.doc.bodies.len() {
+        let b: view bc_doc.BodyRecord = tab.doc.bodies[i]
+        if !b.visible || b.solid.aabb().intersect_ray(ray) is .None { continue }
+        let positions = b.solid.mesh.positions.view_of()
+        let indices = b.solid.mesh.indices.view_of()
+        for j in 0..b.solid.mesh.tri_count() {
+            let v0 = positions[indices[j * 3].to_u64()]
+            let v1 = positions[indices[j * 3 + 1].to_u64()]
+            let v2 = positions[indices[j * 3 + 2].to_u64()]
+            if bc_math.ray_triangle_intersect(ray, v0, v1, v2) is .Some((t, _, _)) {
+                if t >= nearest { continue }
+                if tab.section_plane is .Some(plane) {
+                    if plane.signed_distance(ray.at(t)) > 0.0 { continue }
+                }
+                nearest = t
+                selected = .Some(i)
+            }
+        }
+    }
+    if selected is .Some(index) {
+        tab.selected_bodies.push(tab.doc.bodies[index].name.clone())
+    }
+}
+
+/// Ends a drag, or selects a body on an unmoved primary click.
+pub fn web_mouse_up(mut w: WebState, x: i32, y: i32) {
+    if !w.dragging { return }
+    web_mouse_move(mut w, x, y)
+    w.dragging = false
+    if w.moved || w.panning || !w.last_ui_frame.viewport_rect.contains(x, y) { return }
+    let i = bc_engine.active_tab_index(w.session)
+    let ray = w.session.tabs[i].camera.pixel_ray(x.to_f64() + 0.5, y.to_f64() + 0.5, w.width, w.height)
+    pick_body(mut w.session.tabs[i], ray)
+}
+
+/// Uses the browser wheel convention, with positive deltas moving away.
+pub fn web_wheel(mut w: WebState, delta: f64) {
+    if !std.f64.is_finite(delta) { return }
+    let i = bc_engine.active_tab_index(w.session)
+    w.session.tabs[i].camera.zoom(std.f64.exp(-std.f64.clamp(delta, -600.0, 600.0) * 0.0015))
+}
+
+/// Handles normalized shortcut names and reports whether the shortcut was accepted.
+pub fn web_key(mut w: WebState, key: str) -> bool {
+    match key {
+        "cancel" => { w.dragging = false }
+        "escape" => {
+            w.dragging = false
+            w.palette_open = false
+            let _ = web_exec_command(mut w, "select.clear", "{}")
+        }
+        "b" => { w.show_browser = !w.show_browser }
+        "i" => { w.show_inspector = !w.show_inspector }
+        "/" => { w.palette_open = true }
+        "enter" => { w.palette_open = false }
+        "f" => fit_scene(mut w)
+        "g" => { let _ = web_exec_command(mut w, "view.grid", "{}") }
+        "1" | "2" | "3" | "0" => {
+            let cmd = match key {
+                "1" => "view.front"
+                "2" => "view.top"
+                "3" => "view.right"
+                _ => "view.iso"
+            }
+            let _ = web_exec_command(mut w, cmd, "{}")
+            fit_scene(mut w)
+        }
+        _ => return false
+    }
+    true
+}
+
+// WebAssembly C ABI
+
+/// Browser handles are opaque JS BigInts, owned until close. Zero signals failure.
+/// A byte result remains available via copy_out until the next output operation.
+@export("bc_web_init")
+pub fn bc_web_init() -> u64 {
+    match std.hot.try_box_new<WebState>(web_new()) {
+        .Ok(handle) => handle
+        .Err(_) => 0
+    }
+}
+
+/// Invalid and retired handles are harmless.
+@export("bc_web_close")
+pub fn bc_web_close(handle: u64) -> u32 {
+    if std.hot.try_box_drop<WebState>(handle) { 1 } else { 0 }
+}
+
+/// Store UTF-8 and return its byte length.
+priv fn output_text(mut w: WebState, text: str) -> u32 {
+    let buf = std.bytes.Bytes.with_capacity(text.len())
+    buf.push_str(text)
+    w.last_output = buf.into_vec()
+    w.last_output.len().to_u32()
+}
+
+/// Accepts two UTF-8 slices and returns the JSON reply length, including engine errors.
+@export("bc_web_exec")
+pub fn bc_web_exec(handle: u64, command: [u8], params: [u8]) -> u32 {
+    std.hot.try_with_box_mut<WebState, u32>(handle, |mut w: WebState| -> u32 {
+        w.last_output.clear()
+        let .Ok(cmd) = try std.text.from_utf8_slice(command) else { return 0 }
+        let .Ok(args) = try std.text.from_utf8_slice(params) else { return 0 }
+        let reply = web_exec_command(mut w, cmd, args)
+        output_text(mut w, reply.result_json)
+    }) ?? 0
+}
+
+/// Replaces the current scene with the example mount.
+@export("bc_web_demo")
+pub fn bc_web_demo(handle: u64) -> u32 {
+    std.hot.try_with_box_mut<WebState, u32>(handle, |mut w: WebState| -> u32 {
+        if web_load_demo(mut w) { 1 } else { 0 }
+    }) ?? 0
+}
+
+/// Returns the new framebuffer byte count, or zero on failure.
+@export("bc_web_render")
+pub fn bc_web_render(handle: u64, width: u32, height: u32) -> u32 {
+    std.hot.try_with_box_mut<WebState, u32>(handle, |mut w: WebState| -> u32 {
+        if web_render_frame(mut w, width, height) { w.last_rgba.len().to_u32() } else { 0 }
+    }) ?? 0
+}
+
+/// Number of bytes needed for the last successfully rendered frame.
+@export("bc_web_fb_len")
+pub fn bc_web_fb_len(handle: u64) -> u32 {
+    std.hot.try_with_box<WebState, u32>(handle, |w: WebState| -> u32 {
+        w.last_rgba.len().to_u32()
+    }) ?? 0
+}
+
+/// A short destination is left untouched, so partial files and frames cannot escape.
+priv fn copy_result(handle: u64, mut dst: [u8], frame: bool) -> u32 {
+    let .Claimed((lease, w)) = std.hot.try_box_lease<WebState>(handle, std.hot.box_key<WebState>()) else {
+        return 0
+    }
+    let src = if frame { w.last_rgba.view_of() } else { w.last_output.view_of() }
+    let written = if dst.len() < src.len() { 0u32 } else { std.slice.copy_bytes(mut dst, src).to_u32() }
+    std.hot.box_restore(move lease, move w)
+    written
+}
+
+/// Copies a complete RGBA8 frame and returns bytes written.
+@export("bc_web_copy_fb")
+pub fn bc_web_copy_fb(handle: u64, mut dst: [u8]) -> u32 {
+    copy_result(handle, mut dst, true)
+}
+
+/// Copies the complete last output and returns bytes written.
+@export("bc_web_copy_out")
+pub fn bc_web_copy_out(handle: u64, mut dst: [u8]) -> u32 {
+    copy_result(handle, mut dst, false)
+}
+
+/// Starts orbit with zero, pan with any other button code.
+@export("bc_web_mouse_down")
+pub fn bc_web_mouse_down(handle: u64, x: i32, y: i32, button: u32) {
+    let _ = std.hot.try_with_box_mut<WebState, ()>(handle, |mut w: WebState| {
+        web_mouse_down(mut w, x, y, button != 0)
+    })
+}
+
+/// Continues a captured gesture, including outside the canvas.
+@export("bc_web_mouse_move")
+pub fn bc_web_mouse_move(handle: u64, x: i32, y: i32) {
+    let _ = std.hot.try_with_box_mut<WebState, ()>(handle, |mut w: WebState| {
+        web_mouse_move(mut w, x, y)
+    })
+}
+
+/// Completes the gesture at the release coordinates.
+@export("bc_web_mouse_up")
+pub fn bc_web_mouse_up(handle: u64, x: i32, y: i32) {
+    let _ = std.hot.try_with_box_mut<WebState, ()>(handle, |mut w: WebState| {
+        web_mouse_up(mut w, x, y)
+    })
+}
+
+/// Zooms by the browser's vertical scroll delta in pixels.
+@export("bc_web_wheel")
+pub fn bc_web_wheel(handle: u64, delta: f64) {
+    let _ = std.hot.try_with_box_mut<WebState, ()>(handle, |mut w: WebState| {
+        web_wheel(mut w, delta)
+    })
+}
+
+/// Returns one for an accepted UTF-8 shortcut.
+@export("bc_web_key")
+pub fn bc_web_key(handle: u64, key: [u8]) -> u32 {
+    std.hot.try_with_box_mut<WebState, u32>(handle, |mut w: WebState| -> u32 {
+        let .Ok(name) = try std.text.from_utf8_slice(key) else { return 0 }
+        if web_key(mut w, name) { 1 } else { 0 }
+    }) ?? 0
+}
+
+/// Refreshes measurement JSON for copy_out.
+@export("bc_web_measure_len")
+pub fn bc_web_measure_len(handle: u64) -> u32 {
+    std.hot.try_with_box_mut<WebState, u32>(handle, |mut w: WebState| -> u32 {
+        let text = web_measure_json(w)
+        output_text(mut w, text)
+    }) ?? 0
+}
+
+/// Exposes panel and selection state separately from the engine's measurement schema.
+@export("bc_web_ui_len")
+pub fn bc_web_ui_len(handle: u64) -> u32 {
+    std.hot.try_with_box_mut<WebState, u32>(handle, |mut w: WebState| -> u32 {
+        let tab: view bc_engine.DocTab = w.session.tabs[bc_engine.active_tab_index(w.session)]
+        let buf = std.bytes.Bytes.new()
+        buf.push_str("{\"title\":")
+        bc_engine.push_json_str(mut buf, tab.title)
+        buf.push_str(",\"selected\":")
+        bc_engine.push_str_list_json(mut buf, tab.selected_bodies.view_of())
+        buf.push_str(",\"browser\":${w.show_browser},\"inspector\":${w.show_inspector},\"palette\":${w.palette_open}")
+        buf.push_str(",\"grid\":${tab.show_grid},\"mode\":\"${tab.display_mode}\"")
+        buf.push_str(",\"undo\":${!tab.doc.undo_stack.is_empty()},\"redo\":${!tab.doc.redo_stack.is_empty()}")
+        buf.push_str(",\"active\":${tab.id},\"tabs\":[")
+        for i in 0..w.session.tabs.len() {
+            if i > 0 { buf.push_byte(',') }
+            buf.push_str("{\"id\":${w.session.tabs[i].id},\"title\":")
+            bc_engine.push_json_str(mut buf, w.session.tabs[i].title)
+            buf.push_byte('}')
+        }
+        buf.push_str("],\"hidden\":")
+        let hidden: Vec<str> = []
+        for b in tab.doc.bodies {
+            if !b.visible { hidden.push(b.name.clone()) }
+        }
+        bc_engine.push_str_list_json(mut buf, hidden.view_of())
+        buf.push_str(",\"features\":[")
+        for i in 0..tab.doc.features.len() {
+            if i > 0 { buf.push_byte(',') }
+            let f: view bc_doc.Feature = tab.doc.features[i]
+            buf.push_str("{\"id\":${f.id},\"name\":")
+            bc_engine.push_json_str(mut buf, f.name)
+            buf.push_str(",\"kind\":")
+            bc_engine.push_json_str(mut buf, f.kind.kind_name())
+            buf.push_byte('}')
+        }
+        buf.push_str("]}")
+        w.last_output = buf.into_vec()
+        w.last_output.len().to_u32()
+    }) ?? 0
+}
+
+/// Failed exports clear any prior file so it cannot be downloaded by mistake.
+priv fn export_file(handle: u64, format: str) -> u32 {
+    std.hot.try_with_box_mut<WebState, u32>(handle, |mut w: WebState| -> u32 {
+        w.last_output = match try web_export_format(w, format) {
+            .Ok(bytes) => move bytes
+            .Err(_) => []
+        }
+        w.last_output.len().to_u32()
+    }) ?? 0
+}
+
+/// Stages binary STL for copy_out and returns the file size.
+@export("bc_web_export_stl")
+pub fn bc_web_export_stl(handle: u64) -> u32 {
+    export_file(handle, "stl")
+}
+
+/// Stages STEP for copy_out and returns the file size.
+@export("bc_web_export_step")
+pub fn bc_web_export_step(handle: u64) -> u32 {
+    export_file(handle, "step")
+}

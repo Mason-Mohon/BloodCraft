@@ -1,0 +1,271 @@
+/// CLI entry point for BloodCraft Desktop CAD (native Linux X11 + headless PNG mode).
+namespace bloodcraft
+
+priv const APP_VERSION: str = "BloodCraft Desktop CAD 0.1.0"
+
+/// Writes a line of text to standard output.
+priv fn write_stdout_line(line: str) needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.with_capacity(line.len() + 1)
+    buf.push_str(line)
+    buf.push_byte('\n')
+    try {
+        std.sys.Stdio.write_out(buf.view_of())?
+    } catch {
+        e => std.sys.Stdio.eprintln("BloodCraft: stdout write error: ${e.kind.message()}")
+    }
+}
+
+/// Prints CLI usage instructions.
+priv fn print_usage() needs { std.sys.Stdio } {
+    write_stdout_line(APP_VERSION)
+    write_stdout_line("Usage: bloodcraft [OPTIONS]")
+    write_stdout_line("")
+    write_stdout_line("Options:")
+    write_stdout_line("  --help, -h                  Print this help text and exit")
+    write_stdout_line("  --version, -V               Print version information and exit")
+    write_stdout_line("  --demo                      Load the parametric demo CAD bracket")
+    write_stdout_line("  --in <file>                 Open a design (.json, .step, .stl, .obj, .ply, .3mf)")
+    write_stdout_line("  --width <px>                Set window or render width (default: 1280)")
+    write_stdout_line("  --height <px>               Set window or render height (default: 720)")
+    write_stdout_line("  --theme <dark|light>        Set UI theme (default: dark)")
+    write_stdout_line("  --headless-render <out.png> Render the full CAD IDE to PNG and exit")
+}
+
+/// Infers a CAD import format from the lowercase file extension of `path`.
+priv fn detect_import_format(path: str) -> str {
+    let low = bc_catalog.to_ascii_lower(path.trim())
+    if low.ends_with(".step") || low.ends_with(".stp") { return "step" }
+    if low.ends_with(".iges") || low.ends_with(".igs") { return "iges" }
+    if low.ends_with(".stl") { return "stl" }
+    if low.ends_with(".obj") { return "obj" }
+    if low.ends_with(".ply") { return "ply" }
+    if low.ends_with(".glb") { return "glb" }
+    if low.ends_with(".3mf") { return "3mf" }
+    if low.ends_with(".usda") || low.ends_with(".usd") { return "usda" }
+    "json"
+}
+
+/// Loads an input design or CAD file into `app` and frames the camera.
+priv fn load_input_file(mut app: DesktopApp, path: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let fmt = detect_import_format(path)
+    let res = if fmt == "json" {
+        try bc_engine.open_design_file(mut app.session, path)
+    } else {
+        try bc_engine.import_from_file(mut app.session, path, fmt, path)
+    }
+    match res {
+        .Ok(_) => {
+            let tidx = bc_engine.active_tab_index(app.session)
+            if tidx < app.session.tabs.len() {
+                let aabb = bc_engine.scene_aabb(app.session)
+                let cam = bc_render.Camera.standard(.Iso, aabb)
+                cam.fit_aabb(aabb, app.width.to_f64() / app.height.to_f64())
+                app.session.tabs[tidx].camera = cam
+            }
+            app.last_status = "Opened $path"
+            app.dirty_viewport = true
+            app.dirty_ui = true
+            true
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("BloodCraft: failed to open $path: ${e.message}")
+            false
+        }
+    }
+}
+
+/// Runs the interactive native X11 window event loop.
+priv fn run_x11_window(mut app: DesktopApp) -> u8 needs { std.sys.Stdio, std.sys.Clock, WinHost } {
+    let _start_ns = std.sys.Clock.now()
+    let handle = WinHost.open(app.width.to_i32(), app.height.to_i32(), c"BloodCraft")
+    if handle == 0u64 {
+        std.sys.Stdio.eprintln("BloodCraft: X11 display is unavailable. Pass --headless-render <out.png> for headless mode.")
+        return 1u8
+    }
+
+    render_frame(mut app)
+    let _ = WinHost.present_rgba(
+        handle,
+        app.last_frame.rgba.view_of(),
+        app.last_frame.width.to_i32(),
+        app.last_frame.height.to_i32(),
+    )
+
+    let running = true
+    while running {
+        let ev_type: i32 = 0
+        let ev_a: i32 = 0
+        let ev_b: i32 = 0
+        let ev_c: i32 = 0
+
+        while WinHost.poll_event(handle, mut ev_type, mut ev_a, mut ev_b, mut ev_c) != 0 {
+            if ev_type == EV_CLOSE {
+                running = false
+                break
+            } else if ev_type == EV_RESIZE {
+                if ev_a >= 64 && ev_b >= 64 {
+                    app.width = ev_a.to_u32()
+                    app.height = ev_b.to_u32()
+                    app.dirty_viewport = true
+                    app.dirty_ui = true
+                }
+            } else if ev_type == EV_MOUSE_DOWN {
+                handle_mouse_down(mut app, ev_a, ev_b, ev_c)
+            } else if ev_type == EV_MOUSE_UP {
+                handle_mouse_up(mut app, ev_a, ev_b, ev_c)
+            } else if ev_type == EV_MOUSE_MOVE {
+                handle_mouse_move(mut app, ev_a, ev_b, ev_c)
+            } else if ev_type == EV_WHEEL {
+                handle_wheel(mut app, ev_a, ev_b, ev_c)
+            } else if ev_type == EV_KEY_DOWN {
+                if handle_key(mut app, ev_a, ev_b, ev_c) {
+                    running = false
+                    break
+                }
+            }
+        }
+
+        if !running {
+            break
+        }
+
+        if app.dirty_viewport || app.dirty_ui {
+            render_frame(mut app)
+            let _ = WinHost.present_rgba(
+                handle,
+                app.last_frame.rgba.view_of(),
+                app.last_frame.width.to_i32(),
+                app.last_frame.height.to_i32(),
+            )
+        }
+
+        WinHost.sleep_ms(16)
+    }
+
+    WinHost.close(handle)
+    0u8
+}
+
+/// Native desktop and headless CAD entry point.
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    let args = std.os.args()
+    let width: u32 = 1280u32
+    let height: u32 = 720u32
+    let load_demo = false
+    let input_path: Option<str> = .None
+    let headless_out: Option<str> = .None
+    let theme_kind: bc_color.ThemeKind = .Dark
+
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--help" || arg == "-h" {
+            print_usage()
+            return 0u8
+        } else if arg == "--version" || arg == "-V" {
+            write_stdout_line(APP_VERSION)
+            return 0u8
+        } else if arg == "--demo" {
+            load_demo = true
+        } else if arg == "--in" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("BloodCraft: --in requires a file path")
+                return 2u8
+            }
+            i += 1
+            input_path = .Some(args[i].clone())
+        } else if arg == "--width" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("BloodCraft: --width requires an integer")
+                return 2u8
+            }
+            i += 1
+            let parsed: Option<u64> = try std.num.parse_u64(args[i])
+            match parsed {
+                .Some(v) => {
+                    if v >= 320 && v <= 7680 { width = v.to_u32() }
+                }
+                .None => {
+                    std.sys.Stdio.eprintln("BloodCraft: invalid --width value: ${args[i]}")
+                    return 2u8
+                }
+            }
+        } else if arg == "--height" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("BloodCraft: --height requires an integer")
+                return 2u8
+            }
+            i += 1
+            let parsed: Option<u64> = try std.num.parse_u64(args[i])
+            match parsed {
+                .Some(v) => {
+                    if v >= 240 && v <= 4320 { height = v.to_u32() }
+                }
+                .None => {
+                    std.sys.Stdio.eprintln("BloodCraft: invalid --height value: ${args[i]}")
+                    return 2u8
+                }
+            }
+        } else if arg == "--theme" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("BloodCraft: --theme requires dark or light")
+                return 2u8
+            }
+            i += 1
+            let low = bc_catalog.to_ascii_lower(args[i].trim())
+            if low == "light" {
+                theme_kind = .Light
+            } else if low == "dark" {
+                theme_kind = .Dark
+            } else {
+                std.sys.Stdio.eprintln("BloodCraft: unknown theme: ${args[i]}")
+                return 2u8
+            }
+        } else if arg == "--headless-render" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("BloodCraft: --headless-render requires an output PNG path")
+                return 2u8
+            }
+            i += 1
+            headless_out = .Some(args[i].clone())
+        } else {
+            std.sys.Stdio.eprintln("BloodCraft: unknown option: $arg")
+            return 2u8
+        }
+        i += 1
+    }
+
+    let app = DesktopApp.new(width, height)
+    app.session.theme = theme_kind
+
+    if load_demo {
+        load_demo_model(mut app)
+    }
+    if input_path is .Some(in_file) {
+        if !load_input_file(mut app, in_file) {
+            return 1u8
+        }
+    }
+
+    // Headless PNG screenshot mode requires no display server.
+    if headless_out is .Some(out_path) {
+        let png_bytes = render_headless_png(mut app, width, height)
+        let png_len = png_bytes.len()
+        let write_res = try std.sys.Fs.write(out_path, png_bytes)
+        match write_res {
+            .Ok(_) => {
+                write_stdout_line("Rendered ${width}x${height} CAD IDE PNG ($png_len bytes) to $out_path")
+                return 0u8
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("BloodCraft: failed writing $out_path: ${e.kind.message()}")
+                return 1u8
+            }
+        }
+    }
+
+    // Interactive native X11 window mode.
+    provide { WinHost } {
+        run_x11_window(mut app)
+    }
+}

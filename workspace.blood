@@ -21,5 +21,9 @@ Workspace {
         "pkg/bc_doc"
         "pkg/bc_ui_kit"
         "pkg/bc_engine"
+        "apps/bloodcraft"
+        "apps/bloodcraft_web"
+        "pkg/bc_mcp"
+        "bench/bloodcraft_bench"
     ]
 }

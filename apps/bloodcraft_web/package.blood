@@ -1,0 +1,15 @@
+Package {
+    name: "bloodcraft_web"
+    caps: [.Fs]
+    test_caps: [.Fs]
+    ffi: Ffi { symbols: ["bc_web_*"] }
+    deps: [
+        Dep { name: "bc_math", source: .Path { path: "../../pkg/bc_math" } }
+        Dep { name: "bc_color", source: .Path { path: "../../pkg/bc_color" } }
+        Dep { name: "bc_catalog", source: .Path { path: "../../pkg/bc_catalog" } }
+        Dep { name: "bc_render", source: .Path { path: "../../pkg/bc_render" } }
+        Dep { name: "bc_ui_kit", source: .Path { path: "../../pkg/bc_ui_kit" } }
+        Dep { name: "bc_doc", source: .Path { path: "../../pkg/bc_doc" } }
+        Dep { name: "bc_engine", caps: [.Fs], source: .Path { path: "../../pkg/bc_engine" } }
+    ]
+}

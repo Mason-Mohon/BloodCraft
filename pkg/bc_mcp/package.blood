@@ -1,0 +1,15 @@
+Package {
+    name: "bc_mcp"
+    caps: [.Fs, .Stdio, .Net, .Env, .Clock]
+    test_caps: [.Fs, .Stdio, .Net, .Env, .Clock]
+    deps: [
+        Dep { name: "bc_math", source: .Path { path: "../bc_math" } }
+        Dep { name: "bc_color", source: .Path { path: "../bc_color" } }
+        Dep { name: "bc_catalog", source: .Path { path: "../bc_catalog" } }
+        Dep { name: "bc_script", source: .Path { path: "../bc_script" } }
+        Dep { name: "bc_render", source: .Path { path: "../bc_render" } }
+        Dep { name: "bc_doc", source: .Path { path: "../bc_doc" } }
+        Dep { name: "bc_engine", source: .Path { path: "../bc_engine" }, caps: [.Fs] }
+        Dep { name: "bc_mcp_proto", source: .Path { path: "../bc_mcp_proto" }, caps: [.Stdio, .Net, .Fs] }
+    ]
+}

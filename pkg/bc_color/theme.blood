@@ -1,6 +1,6 @@
 namespace bc_color
 
-/// Built-in SolidCraft palette families.
+/// Built-in BloodCraft crimson/oxblood palette families.
 @derive(Copy, Eq, Show)
 pub enum ThemeKind { Dark, Light }
 
@@ -44,57 +44,55 @@ pub struct CadTheme {
     pub section_cap: Rgba,
 }
 
-/// Dark chrome and the uniform dark viewport.
+/// Dark BloodCraft obsidian-oxblood chrome and crimson-tinted dark viewport.
 pub fn CadTheme.dark() -> CadTheme {
     CadTheme.for_kind(.Dark)
 }
 
-/// Light chrome and the light gradient viewport.
+/// Light BloodCraft warm-parchment chrome and rose-slate gradient viewport.
 pub fn CadTheme.light() -> CadTheme {
     CadTheme.for_kind(.Light)
 }
 
-/// Resolve all tokens together. Axes, selection and section colors keep
-/// their meaning across palette switches.
+/// Resolve all tokens together in BloodCraft's crimson/oxblood visual direction.
+/// Engineering XYZ axis colors remain canonical red/green/blue for spatial clarity.
 pub fn CadTheme.for_kind(k: ThemeKind) -> CadTheme {
     let dark = k == .Dark
-    let accent = if dark { from_u8(58, 136, 238) } else { from_u8(38, 120, 218) }
-    let error = if dark { from_u8(240, 100, 96) } else { from_u8(214, 54, 54) }
-    // SolidCraft theme/src/palettes.rs maps window to file_background,
-    // ribbon to toolbar, elevated to dialog_body and input to control_fill.
+    let accent = if dark { from_u8(216, 48, 66) } else { from_u8(190, 32, 50) }
+    let error = if dark { from_u8(255, 102, 74) } else { from_u8(224, 62, 42) }
     CadTheme {
         kind: k,
-        bg_window: if dark { from_u8(31, 35, 43) } else { from_u8(247, 249, 251) },
-        bg_panel: if dark { from_u8(39, 43, 52) } else { from_u8(250, 251, 252) },
-        bg_ribbon: if dark { from_u8(39, 43, 52) } else { from_u8(246, 247, 249) },
-        bg_elevated: if dark { from_u8(39, 43, 52) } else { from_u8(255, 255, 255) },
-        bg_input: if dark { from_u8(28, 31, 38) } else { from_u8(255, 255, 255) },
-        border: if dark { from_u8(63, 69, 82) } else { from_u8(208, 212, 220) },
+        bg_window: if dark { from_u8(24, 18, 20) } else { from_u8(251, 246, 246) },
+        bg_panel: if dark { from_u8(34, 24, 27) } else { from_u8(253, 249, 249) },
+        bg_ribbon: if dark { from_u8(34, 24, 27) } else { from_u8(247, 239, 240) },
+        bg_elevated: if dark { from_u8(44, 30, 34) } else { from_u8(255, 255, 255) },
+        bg_input: if dark { from_u8(20, 14, 16) } else { from_u8(255, 255, 255) },
+        border: if dark { from_u8(76, 48, 54) } else { from_u8(222, 202, 206) },
         border_focus: accent,
-        text_primary: if dark { from_u8(222, 226, 232) } else { from_u8(38, 42, 50) },
-        text_secondary: if dark { from_u8(180, 187, 200) } else { from_u8(74, 88, 104) },
-        text_muted: if dark { from_u8(148, 155, 168) } else { from_u8(110, 116, 128) },
+        text_primary: if dark { from_u8(242, 232, 234) } else { from_u8(44, 28, 32) },
+        text_secondary: if dark { from_u8(204, 182, 187) } else { from_u8(96, 66, 72) },
+        text_muted: if dark { from_u8(166, 138, 145) } else { from_u8(134, 102, 108) },
         accent,
-        accent_hover: if dark { from_u8(92, 160, 255) } else { from_u8(50, 139, 211) },
-        accent_pressed: if dark { from_u8(46, 99, 149) } else { from_u8(35, 110, 173) },
+        accent_hover: if dark { from_u8(240, 82, 98) } else { from_u8(220, 56, 74) },
+        accent_pressed: if dark { from_u8(162, 28, 44) } else { from_u8(142, 20, 36) },
         danger: error,
-        warning: if dark { from_u8(236, 170, 70) } else { from_u8(222, 150, 30) },
-        success: if dark { from_u8(143, 219, 154) } else { from_u8(39, 107, 44) },
-        vp_bg_top: if dark { from_u8(46, 52, 64) } else { from_u8(240, 243, 247) },
-        vp_bg_bottom: if dark { from_u8(46, 52, 64) } else { from_u8(203, 210, 221) },
-        vp_grid_major: if dark { from_u8(73, 79, 90) } else { from_u8(170, 178, 190) },
-        vp_grid_minor: if dark { from_u8(59, 65, 76) } else { from_u8(196, 202, 212) },
+        warning: if dark { from_u8(242, 178, 68) } else { from_u8(216, 142, 26) },
+        success: if dark { from_u8(124, 214, 146) } else { from_u8(39, 114, 52) },
+        vp_bg_top: if dark { from_u8(40, 27, 31) } else { from_u8(248, 241, 242) },
+        vp_bg_bottom: if dark { from_u8(28, 19, 22) } else { from_u8(224, 208, 211) },
+        vp_grid_major: if dark { from_u8(86, 56, 63) } else { from_u8(186, 160, 166) },
+        vp_grid_minor: if dark { from_u8(62, 41, 46) } else { from_u8(212, 194, 198) },
         axis_x: from_u8(220, 60, 60),
         axis_y: from_u8(60, 170, 60),
         axis_z: from_u8(60, 100, 230),
-        selection: from_u8(0, 127, 255),
-        pre_highlight: from_u8(255, 128, 0),
-        sketch_constrained: if dark { from_u8(232, 234, 238) } else { from_u8(20, 20, 20) },
-        sketch_underconstrained: if dark { from_u8(64, 130, 255) } else { from_u8(30, 90, 200) },
-        sketch_construction: if dark { from_u8(167, 93, 0) } else { from_u8(156, 86, 0) },
+        selection: from_u8(235, 56, 76),
+        pre_highlight: from_u8(255, 148, 64),
+        sketch_constrained: if dark { from_u8(242, 234, 236) } else { from_u8(28, 18, 20) },
+        sketch_underconstrained: if dark { from_u8(238, 86, 104) } else { from_u8(196, 36, 56) },
+        sketch_construction: if dark { from_u8(204, 128, 52) } else { from_u8(168, 92, 16) },
         sketch_error: error,
-        edge_visible: if dark { from_u8(16, 16, 18) } else { from_u8(40, 44, 52) },
-        edge_hidden: if dark { from_u8(84, 86, 90) } else { from_u8(108, 115, 125) },
-        section_cap: from_u8(214, 128, 72),
+        edge_visible: if dark { from_u8(18, 12, 14) } else { from_u8(44, 30, 34) },
+        edge_hidden: if dark { from_u8(108, 78, 84) } else { from_u8(126, 98, 104) },
+        section_cap: from_u8(214, 62, 72),
     }
 }

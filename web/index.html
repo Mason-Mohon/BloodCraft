@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>BloodCraft · CAD</title>
+<style>
+:root { color-scheme:dark; --ink:#f5ecee; --muted:#b89ca2; --edge:#3f2d32; --panel:#22181b;
+  --accent:#d83042; --crimson:#ff5c6c; --crimson-soft:#e84858; --mono:ui-monospace,"SFMono-Regular",Consolas,monospace }
+* { box-sizing:border-box }
+body { margin:0; height:100dvh; overflow:hidden; background:#181214; color:var(--ink);
+  font:13px/1.45 system-ui,sans-serif; display:grid; grid-template-rows:auto auto 1fr auto auto }
+header,nav,footer,.row,button,form,.dock,summary,h2 { display:flex; align-items:center; gap:8px }
+header,nav { padding:0 16px; border-bottom:1px solid var(--edge) }
+header { height:56px }
+nav { height:46px; background:var(--panel); gap:4px }
+.brand { font-size:18px; font-weight:680; letter-spacing:-.65px }
+.logo { width:29px; height:32px }
+.spacer { flex:1 }
+.sep { height:21px; border-left:1px solid var(--edge); margin:0 8px }
+button,input,select { color:inherit; font:inherit; border:0; border-radius:6px }
+button,select,summary { cursor:pointer }
+button,select { background:transparent; padding:7px 10px; white-space:nowrap; justify-content:center; font-weight:500 }
+button:hover,select:hover,summary:hover { background:#ff607016 }
+button[aria-pressed=true] { color:var(--crimson); background:#d830422a }
+button:disabled { opacity:.38; cursor:default }
+button:active:not(:disabled) { background:#ff60702c }
+:focus-visible { outline:2px solid var(--crimson); outline-offset:-2px }
+svg { flex:none; height:17px; width:17px; stroke:currentColor; fill:none; stroke-width:1.65; stroke-linecap:round; stroke-linejoin:round }
+button:has(>svg:only-child) { padding:8px }
+button.outline { border:1px solid #593b42; padding:7px 13px }
+button.primary { background:var(--accent); color:#fff5f6; font-weight:700; padding:7px 14px }
+button.primary:hover { background:#ee3e50 }
+select { min-width:0; text-overflow:ellipsis; max-width:220px }
+option { background:var(--panel) }
+main { position:relative; display:flex; min-height:0; min-width:0 }
+aside { flex:none; width:218px; background:var(--panel); overflow:auto; scrollbar-width:thin; z-index:1 }
+#browser { border-right:1px solid var(--edge) }
+#inspector { border-left:1px solid var(--edge); width:240px }
+h2 { margin:0; padding:0 16px; height:46px; font-size:13px; font-weight:600; border-bottom:1px solid var(--edge) }
+h2 svg,nav svg { color:#d6b8be }
+details { padding:8px; border-bottom:1px solid var(--edge) }
+summary,h3 { color:var(--muted); font-size:11px; font-weight:650; letter-spacing:1px; text-transform:uppercase; padding:9px; margin:0 }
+summary::-webkit-details-marker { display:none }
+summary::before { content:''; width:5px; height:5px; border:solid currentColor; border-width:0 1.5px 1.5px 0; transform:rotate(-45deg); margin-right:4px }
+details[open] summary::before { transform:rotate(45deg) }
+summary span { margin-left:auto; font:12px var(--mono) }
+.tree .row { gap:0; border-radius:6px }
+.tree button { color:#eadbde; gap:10px; justify-content:flex-start; min-width:0 }
+.tree button:first-child { flex:1; padding-left:17px }
+.tree span { overflow:hidden; text-overflow:ellipsis }
+.tree .selected { background:#4d232b }
+.tree .selected button,.tree button:first-child svg { color:var(--crimson) }
+.tree .hidden button { color:var(--muted) }
+#history button { width:100%; padding-left:17px }
+#history button svg { color:var(--muted) }
+#inspector section { padding:15px 16px; border-bottom:1px solid var(--edge) }
+#inspector h3 { padding:0 0 12px }
+#subject { font-size:16px; font-weight:600; overflow-wrap:anywhere }
+small { font-size:12px; color:var(--muted) }
+dl { display:grid; grid-template-columns:auto 1fr; align-items:center; gap:13px 5px; margin:0 }
+dt { color:#cfb6bc }
+dd { font:12px var(--mono); margin:0; text-align:right }
+dt.axis { font:600 12px var(--mono) }
+dt.axis:nth-of-type(1) { color:#ff6e7a }
+dt.axis:nth-of-type(2) { color:#86d7ad }
+dt.axis:nth-of-type(3) { color:#e8a87c }
+#viewport { position:relative; min-width:0; flex:1; background:#281b1f }
+canvas { display:block; width:100%; height:100%; touch-action:none; cursor:crosshair }
+canvas.drag { cursor:grabbing }
+.dock { position:absolute; bottom:20px; left:50%; transform:translateX(-50%); padding:5px; gap:3px;
+  border:1px solid #593b42; border-radius:10px; background:#1e1417ec; box-shadow:0 4px 15px #0005 }
+.dock .sep { margin:0 3px }
+#command { padding:10px 14px; border-top:1px solid var(--edge); background:var(--panel); position:relative }
+.entry { display:flex; align-items:center; flex:1; min-width:0; background:#160f11; color:var(--muted); border-radius:6px; border:1px solid #4c3339; padding:0 10px; gap:9px }
+.entry:focus-within { border-color:var(--crimson) }
+.entry svg { color:var(--crimson) }
+input { padding:10px 0; font:13px var(--mono); flex:1; min-width:0; background:none; color:var(--ink) }
+input:focus-visible { outline:0 }
+input::placeholder { color:#9c7f86 }
+kbd { font:12px var(--mono); color:var(--muted); border:1px solid #593b42; border-radius:4px; padding:1px 5px }
+footer { padding:4px 16px; min-height:29px; color:var(--muted); font-size:12px; gap:16px }
+#last { padding:1px 4px; color:var(--crimson) }
+#status { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; color:#e2cfd3 }
+#status.error { color:#ff808e }
+#status::before { content:''; display:inline-block; background:#70d5ac; width:7px; height:7px; border-radius:50%; margin-right:8px }
+#status.error::before { background:var(--accent) }
+#palette { background:var(--panel); position:absolute; bottom:100%; left:14px; right:14px; z-index:3; border:1px solid #593b42; border-radius:8px; padding:5px; max-height:40vh; overflow:auto; box-shadow:0 8px 25px #0005 }
+#palette button { justify-content:flex-start; width:100%; font:13px var(--mono); overflow:hidden }
+#palette small { margin-left:auto; font-family:system-ui }
+#result { background:#181214; border:1px solid var(--edge); padding:14px; width:min(600px,92vw); border-radius:10px }
+#result::backdrop { background:#12080a99 }
+pre { max-height:55vh; white-space:pre-wrap; overflow:auto; overflow-wrap:anywhere; color:#f5ced3 }
+[hidden] { display:none!important }
+@media(max-width:1000px) {
+  aside,#inspector { width:190px }
+  #inspector section { padding:14px 10px }
+  .help { display:none }
+}
+@media(max-width:820px) {
+  aside,#inspector { position:absolute; top:0; bottom:0; width:min(230px,75%); box-shadow:0 6px 18px #0004 }
+  #inspector { right:0 }
+  header,nav { padding:0 8px; gap:3px }
+  .sep { margin:0 3px }
+  nav button span,.brand { display:none }
+  select { max-width:140px }
+}
+@media(max-width:530px) {
+  .outline svg,.primary svg,.logo + span,header .sep,.entry kbd { display:none }
+  .logo { width:24px }
+  header .outline,header .primary { padding:6px 9px }
+  header { height:48px }
+  nav { overflow:auto; scrollbar-width:none }
+  nav button,.dock button { padding:6px!important }
+  .dock { bottom:10px }
+  #command { padding:8px }
+  #command button.primary { padding:8px }
+  footer { padding:4px 10px; gap:6px }
+}
+@media(max-height:670px) {
+  #viewport { display:flex; flex-direction:column; align-items:center }
+  canvas { flex:1; min-height:0; height:0 }
+  .dock { position:static; transform:none; margin:0 0 6px }
+}
+</style>
+</head>
+<body inert>
+<header>
+  <svg class="logo" viewBox="0 0 32 36" stroke="none" aria-hidden="true" style="stroke:none">
+    <path fill="#eb384c" d="M16 1 30 9 16 17 2 9Z"/>
+    <path fill="#a81c2c" d="M2 12 14.5 19.2V35L2 27.5Z"/>
+    <path fill="#ff6675" d="M17.5 19.2 30 12V18L17.5 25.2Zm0 9.8L30 21.8v5.7L17.5 35Z"/>
+  </svg>
+  <span class="brand">BloodCraft</span><span class="sep"></span>
+  <select id="tabs" aria-label="Active document"></select>
+  <button id="new" data-icon="plus" title="New document"></button>
+  <span class="spacer"></span>
+  <button class="outline" data-icon="download" data-format="stl"><span>STL</span></button>
+  <button class="outline" data-icon="download" data-format="step"><span>STEP</span></button>
+</header>
+<nav aria-label="Model tools">
+  <button data-key="b" data-icon="left" title="Model browser (B)"></button>
+  <span class="sep"></span>
+  <button id="undo" data-icon="undo" title="Undo (Ctrl Z)"></button>
+  <button id="redo" data-icon="redo" title="Redo (Ctrl Shift Z)"></button>
+  <span class="sep"></span>
+  <button data-tool="box" data-icon="box" title="Create box"><span>Box</span></button>
+  <button data-tool="cylinder" data-icon="cylinder" title="Create cylinder"><span>Cylinder</span></button>
+  <button data-tool="sphere" data-icon="sphere" title="Create sphere"><span>Sphere</span></button>
+  <button data-tool="hole" data-icon="hole" title="Cut hole"><span>Hole</span></button>
+  <div class="spacer"></div>
+  <button data-key="i" data-icon="right" title="Inspector (I)"></button>
+</nav>
+<main>
+  <aside id="browser">
+    <h2>Model browser</h2>
+    <details open><summary>Bodies <span id="count"></span></summary><div id="bodies" class="tree"></div></details>
+    <details open><summary>History <span id="steps"></span></summary><div id="history" class="tree"></div></details>
+  </aside>
+  <div id="viewport">
+    <canvas aria-label="CAD model viewport" tabindex="0"></canvas>
+    <div class="dock" role="toolbar" aria-label="View controls">
+      <button data-key="f" data-icon="fit" title="Fit to view (F)"></button>
+      <button data-key="0" data-icon="box" title="Isometric view (0)"></button>
+      <button data-key="1" title="Front view (1)">Front</button>
+      <button data-key="2" title="Top view (2)">Top</button>
+      <button data-key="3" title="Right view (3)">Right</button>
+      <span class="sep"></span>
+      <button data-key="g" data-icon="grid" title="Grid (G)"></button>
+      <button id="wire" data-icon="wire" title="Wireframe (W)"></button>
+    </div>
+  </div>
+  <aside id="inspector">
+    <h2>Inspector</h2>
+    <section><div id="subject"></div><small id="subtitle"></small></section>
+    <section><h3>Dimensions</h3><dl id="dimensions"></dl></section>
+    <section><h3>Physical properties</h3><dl id="properties"></dl></section>
+    <section><h3>Geometry</h3><dl id="geometry"></dl></section>
+  </aside>
+</main>
+<form id="command" autocomplete="off">
+  <div id="palette" hidden></div>
+  <label class="entry" data-icon="terminal">
+    <input id="input" aria-label="CAD command" spellcheck="false" placeholder='Enter command, e.g. solid.box {"length":30,"width":20,"height":10}'>
+    <kbd>/</kbd>
+  </label>
+  <button type="submit" class="primary" data-icon="enter"><span>Run</span></button>
+</form>
+<footer>
+  <div role="status" id="status">Loading BloodCraft…</div>
+  <span class="spacer"></span>
+  <span class="help">Drag to orbit &nbsp; · &nbsp; Shift-drag to pan &nbsp; · &nbsp; Scroll to zoom</span>
+  <button id="last" hidden>View reply</button>
+  <span>mm</span>
+</footer>
+<dialog id="result"><form method="dialog"><strong>Command reply</strong><span class="spacer"></span><button>Close</button></form><pre></pre></dialog>
+<script type="module" src="bloodcraft.js"></script>
+</body>
+</html>

@@ -1,0 +1,82 @@
+/// Verification tests for all 10 benchmark workloads, comparison script, and output formatters.
+namespace bloodcraft_bench
+
+test "workload parametric box rebuild verifies geometry and rebuild" {
+    let checksum = workload_parametric_box_rebuild()?
+    assert checksum > 0
+}
+
+test "workload sketch lm qr solve converges to zero dof" {
+    let checksum = workload_sketch_lm_qr_solve()?
+    assert checksum >= 11000
+}
+
+test "workload bsp boolean subtract verifies cut and interference" {
+    let checksum = workload_bsp_boolean_subtract()?
+    assert checksum > 25000
+}
+
+test "workload step ap214 roundtrip preserves faces and volume" {
+    let checksum = workload_step_ap214_roundtrip()?
+    assert checksum > 1000
+}
+
+test "workload mesh exports all five formats cleanly" {
+    let checksum = workload_mesh_exports_all()?
+    assert checksum > 1000
+}
+
+test "workload drawing hlr svg pdf produces four views and multipage pdf" {
+    let checksum = workload_drawing_hlr_svg_pdf()?
+    assert checksum > 1000
+}
+
+test "workload headless pbr screenshot encodes valid 640x480 png" {
+    let byte_len = workload_headless_pbr_screenshot()?
+    assert byte_len > 2000
+}
+
+test "workload bvh pathtrace render encodes valid 160x120 png" {
+    let byte_len = workload_bvh_pathtrace_render()?
+    assert byte_len > 1000
+}
+
+test "workload catalog fuzzy search covers all 1223 commands" {
+    let checksum = workload_catalog_fuzzy_search()?
+    assert checksum > 100
+}
+
+test "workload ts script and wasm plugin executes loops and sandbox" {
+    let checksum = workload_ts_script_and_wasm_plugin()?
+    assert checksum > 17000
+}
+
+test "compare workload runs raspberry pi enclosure script cleanly" {
+    let cmp = run_compare_workload()?
+    assert cmp.verified
+    assert cmp.body_count == 5
+    assert cmp.face_count >= 20
+    assert cmp.volume_mm3 > 20000.0 && cmp.volume_mm3 < 50000.0
+    assert bc_math.approx_f64(cmp.bbox_max.x - cmp.bbox_min.x, 92.0, 0.5)
+    assert bc_math.approx_f64(cmp.bbox_max.y - cmp.bbox_min.y, 62.0, 0.5)
+    assert bc_math.approx_f64(cmp.bbox_max.z - cmp.bbox_min.z, 26.0, 0.5)
+
+    let txt = format_compare_output(cmp, false)
+    assert txt.contains("rpi_enclosure") && txt.contains("Volume (mm^3):")
+    let js = format_compare_output(cmp, true)
+    assert js.contains("\"name\":\"rpi_enclosure\"") && js.contains("\"verified\":true")
+}
+
+test "benchmark result json and markdown formatters produce valid output" {
+    let sample: Vec<BenchResult> = [
+        BenchResult { name: "parametric_box_rebuild", iterations: 5u64, total_ms: 12.345, per_iter_ms: 2.469, verified: true },
+        BenchResult { name: "sketch_lm_qr_solve", iterations: 50u64, total_ms: 4.500, per_iter_ms: 0.090, verified: true },
+    ]
+    let js = format_results_json(sample.view_of())
+    assert js.starts_with("[") && js.contains("\"parametric_box_rebuild\"") && js.contains("\"per_iter_ms\":2.469")
+    let cur = std.json.Cursor.new(js)
+    assert (try cur.kind()) is .Ok(.Array)
+
+    let md = format_results_markdown(sample.view_of())
+    assert md.contains("| Workload |") && md.contains("`parametric_box_rebuild`") && md.contains("PASS")
+}

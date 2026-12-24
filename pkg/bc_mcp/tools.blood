@@ -1,0 +1,2128 @@
+/// Complete 42-tool BloodCraft MCP dispatcher implementing CAD command execution,
+/// Conjure mode (auto-deltas, invalid-solid rollback, auto-screenshots), multi-view renders,
+/// cross sections, pixel image comparison, path-gated file I/O, and assistant/session tools.
+namespace bc_mcp
+
+/// Internal preference key caching the most recent rendered PNG (base64) for `compare_picture`.
+priv const LAST_SCREENSHOT_PREF_KEY: str = "__bc_mcp_last_screenshot_b64"
+
+/// Maximum PNG byte size cached in preferences for automatic `compare_picture` fallback.
+priv const MAX_CACHED_PNG_BYTES: u64 = 2_000_000
+
+// ---------------------------------------------------------------------------
+// Internal JSON, Formatting, Health, and Helper Utilities
+// ---------------------------------------------------------------------------
+
+priv fn clamp_u32(v: u64, lo: u32, hi: u32) -> u32 {
+    let lo64 = lo.to_u64()
+    let hi64 = hi.to_u64()
+    if v < lo64 {
+        lo
+    } else if v > hi64 {
+        hi
+    } else {
+        v.to_u32()
+    }
+}
+
+priv fn make_reply(opts: McpOptions, text: str, is_error: bool) -> bc_mcp_proto.ToolReply {
+    let structured: Option<str> = if opts.structured {
+        .Some(text.clone())
+    } else {
+        .None
+    }
+    bc_mcp_proto.ToolReply {
+        content: [bc_mcp_proto.ContentItem.Text(text.clone())]
+        structured_json: structured
+        is_error
+    }
+}
+
+priv fn make_error_reply(opts: McpOptions, msg: str) -> bc_mcp_proto.ToolReply {
+    let jb = bc_mcp_proto.JsonBuf.with_capacity(msg.len() + 32)
+    jb.push_raw("{\"ok\":false,\"error\":")
+    jb.push_str_lit(msg)
+    jb.push_byte('}')
+    make_reply(opts, jb.finish(), true)
+}
+
+priv fn attach_png_block(mut reply: bc_mcp_proto.ToolReply, png: [u8]) {
+    reply.content.push(bc_mcp_proto.ContentItem.ImageBase64 {
+        data: bc_mcp_proto.base64_encode(png)
+        mime_type: "image/png"
+    })
+}
+
+priv fn extract_raw_object_field(cur: std.json.Cursor, key: str) -> Result<str, str> {
+    let .Some(c) = bc_engine.param_opt_field(cur, key) else {
+        return .Ok("{}")
+    }
+    let k_res: Result<std.json.Kind, std.json.Bad> = try c.kind()
+    let .Ok(k) = k_res else {
+        return .Err("invalid JSON for field `$key`")
+    }
+    if !(k is .Object) {
+        return .Err("field `$key` must be a JSON object")
+    }
+    let raw = try {
+        c.raw()?
+    } catch {
+        std.json.Bad { .. } => return .Err("failed reading JSON object for `$key`"),
+    }
+    let txt = try {
+        std.text.from_utf8_slice(raw)?
+    } catch {
+        std.Malformed { .. } => return .Err("invalid UTF-8 in `$key`"),
+    }
+    .Ok(txt)
+}
+
+priv fn is_read_only_engine_command(cmd_id: str) -> bool {
+    let low = bc_catalog.to_ascii_lower(cmd_id.trim())
+    if low.starts_with("inspect.")
+        || low.starts_with("engine.")
+        || low.starts_with("diagnostics.")
+        || low.starts_with("view.")
+    {
+        return low != "inspect.section"
+    }
+    match low {
+        "parameters.list" | "parameters.eval" | "expr.eval" | "expr.evaluate" => true
+        "timeline.list" | "timeline.inspect" => true
+        "config.list" | "config.table" => true
+        "appearance.list" | "appearance.library" | "material.list" | "material.info" | "material.inspect" => true
+        "document.inspect" | "doc.info" | "document.list" | "tab.list" | "tab.view.list" => true
+        "selection.get" | "panel.list" | "settings.get" | "storage.get" => true
+        "note.list" | "markup.list" | "plugin.list" | "plugin.inspect" | "render.lights.list" => true
+        _ => false
+    }
+}
+
+priv fn infer_format_from_path(path: str, fallback: str) -> str {
+    let b: [u8] = path
+    let last_slash: u64 = 0
+    let has_slash = false
+    for i in 0..b.len() {
+        if b[i] == '/' || b[i] == '\\' {
+            last_slash = i
+            has_slash = true
+        }
+    }
+    let start = if has_slash { last_slash + 1 } else { 0u64 }
+    let dot_pos = b.len()
+    for i in start..b.len() {
+        if b[i] == '.' {
+            dot_pos = i
+        }
+    }
+    if dot_pos + 1 >= b.len() {
+        return fallback.clone()
+    }
+    let ext_v: view str = path[(dot_pos + 1)..path.len()]
+    let ext = bc_catalog.to_ascii_lower(ext_v.to_owned())
+    match ext {
+        "step" | "stp" => "step"
+        "iges" | "igs" => "iges"
+        "stl" => "stl"
+        "stla" => "stla"
+        "3mf" => "3mf"
+        "obj" => "obj"
+        "ply" => "ply"
+        "glb" => "glb"
+        "usda" | "usd" => "usda"
+        "dxf" => "dxf"
+        "svg" => "svg"
+        "pdf" => "pdf"
+        "urdf" => "urdf"
+        "mjcf" => "mjcf"
+        "json" | "sc" | "bloodcraft" => "json"
+        "snapshot" => "snapshot"
+        "xyz" => "xyz"
+        "pcd" => "pcd"
+        _ => fallback.clone()
+    }
+}
+
+/// Counts failed features and invalid/non-watertight bodies in the active document tab.
+priv struct HealthReport {
+    priv failed_features: u64
+    priv invalid_bodies: u64
+    priv non_watertight_bodies: u64
+    priv body_count: u64
+    priv problems: Vec<str>
+}
+
+priv fn evaluate_design_health(s: bc_engine.Session, body_filter: Option<str>) -> HealthReport {
+    let failed_features: u64 = 0
+    let problems: Vec<str> = []
+    if !s.tabs.is_empty() {
+        let tidx = bc_engine.active_tab_index(s)
+        let feats = s.tabs[tidx].doc.features
+        for i in 0..feats.len() {
+            if feats[i].status == .Failed {
+                failed_features += 1
+                let msg = if feats[i].error_msg.is_empty() {
+                    "feature `${feats[i].name}` failed"
+                } else {
+                    "feature `${feats[i].name}` failed: ${feats[i].error_msg}"
+                }
+                problems.push(move msg)
+            }
+        }
+    }
+
+    let mjson = bc_engine.measure_json(s, body_filter)
+    let invalid_bodies: u64 = 0
+    let non_watertight_bodies: u64 = 0
+    let body_count: u64 = 0
+    if (try bc_engine.parse_params(mjson)) is .Ok(mcur) {
+        body_count = bc_engine.param_u64(mcur, "body_count", 0u64)
+        if bc_engine.param_opt_field(mcur, "bodies") is .Some(bcur) {
+            if (try bcur.kind()) is .Ok(.Array) {
+                let arr = bcur
+                loop {
+                    let el_res: Result<Option<std.json.Cursor>, std.json.Bad> = try arr.next_elem()
+                    let .Ok(.Some(el)) = el_res else { break }
+                    let bname = bc_engine.param_str(el, "name", "unnamed")
+                    let valid = bc_engine.param_bool(el, "is_valid", true)
+                    let watertight = bc_engine.param_bool(el, "is_watertight", true)
+                    let vol = bc_engine.param_f64(el, "volume", 0.0)
+                    if !valid {
+                        invalid_bodies += 1
+                        problems.push("body `$bname` is invalid")
+                    }
+                    if !watertight {
+                        non_watertight_bodies += 1
+                        problems.push("body `$bname` is not watertight/manifold")
+                    }
+                    if vol <= 0.0 {
+                        invalid_bodies += 1
+                        problems.push("body `$bname` has non-positive volume ($vol)")
+                    }
+                }
+            }
+        }
+    }
+    HealthReport {
+        failed_features
+        invalid_bodies
+        non_watertight_bodies
+        body_count
+        problems
+    }
+}
+
+priv fn inject_delta_into_result(result_json: str, delta_opt: Option<bc_engine.StepDelta>) -> str {
+    let .Some(delta) = delta_opt else {
+        return result_json.clone()
+    }
+    let djson = bc_engine.step_delta_to_json(delta)
+    let trimmed: view str = result_json.trim_view()
+    if trimmed.starts_with("{") && trimmed.ends_with("}") && !trimmed.contains("\"delta\":") {
+        let out = std.bytes.Bytes.with_capacity(trimmed.len() + djson.len() + 16)
+        let inner: view str = trimmed[0..(trimmed.len() - 1)]
+        out.push_str(inner.to_owned())
+        if trimmed.len() > 2 {
+            out.push_byte(',')
+        }
+        out.push_str("\"delta\":")
+        out.push_str(djson)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+    let jb = bc_mcp_proto.JsonBuf.with_capacity(result_json.len() + djson.len() + 32)
+    jb.push_raw("{\"result\":")
+    jb.push_raw(result_json)
+    jb.push_raw(",\"delta\":")
+    jb.push_raw(djson)
+    jb.push_byte('}')
+    jb.finish()
+}
+
+priv fn render_conjure_iso_png(s: bc_engine.Session) -> Vec<u8> {
+    bc_engine.render_screenshot_png(
+        s,
+        bc_engine.ScreenshotOptions {
+            width: 320u32
+            height: 240u32
+            view: .Some("iso")
+            mode: .None
+            show_grid: true
+            show_axes: true
+            transparent: false
+            supersample: 1u32
+        },
+    )
+}
+
+priv fn cache_last_screenshot(mut st: McpServerState, png: [u8]) {
+    if png.len() > 0 && png.len() <= MAX_CACHED_PNG_BYTES {
+        st.session.preferences.insert(
+            LAST_SCREENSHOT_PREF_KEY.clone(),
+            bc_mcp_proto.base64_encode(png),
+        )
+    }
+}
+
+priv fn resolve_tab_index(s: bc_engine.Session, tab_id_opt: Option<u64>) -> Result<u64, str> {
+    if s.tabs.is_empty() {
+        return .Err("no open document tabs")
+    }
+    match tab_id_opt {
+        .Some(tid) => match s.find_tab_index(tid) {
+            .Some(idx) => .Ok(idx)
+            .None => .Err("tab id $tid not found")
+        }
+        .None => .Ok(bc_engine.active_tab_index(s))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Catalog & Discovery Tools
+// ---------------------------------------------------------------------------
+
+priv fn tool_version(opts: McpOptions) -> bc_mcp_proto.ToolReply {
+    let text = "{\"version\":\"0.71.0-blood\",\"engine\":\"bloodcraft\",\"language\":\"blood\",\"mode\":\"headless\"}"
+    make_reply(opts, text, false)
+}
+
+priv fn tool_find_commands(opts: McpOptions, cur: std.json.Cursor) -> bc_mcp_proto.ToolReply {
+    let query = bc_engine.param_str(cur, "query", "")
+    let raw_limit = bc_engine.param_u64(cur, "limit", 5u64)
+    let limit = if raw_limit == 0u64 { 5u64 } else if raw_limit > 50u64 { 50u64 } else { raw_limit }
+    let detail = bc_engine.param_bool(cur, "detail", false)
+
+    let hits = bc_catalog.find_commands(query, limit)
+    let jb = bc_mcp_proto.JsonBuf.with_capacity(hits.len() * 200 + 64)
+    jb.push_raw("{\"ok\":true,\"query\":")
+    jb.push_str_lit(query)
+    jb.push_raw(",\"count\":")
+    jb.push_u64(hits.len())
+    jb.push_raw(",\"matches\":[")
+    for i in 0..hits.len() {
+        if i > 0 {
+            jb.push_byte(',')
+        }
+        let h = hits[i]
+        jb.push_raw("{\"id\":")
+        jb.push_str_lit(h.meta.id)
+        jb.push_raw(",\"label\":")
+        jb.push_str_lit(h.meta.label)
+        jb.push_raw(",\"tab\":")
+        jb.push_str_lit(h.meta.tab)
+        jb.push_raw(",\"panel\":")
+        jb.push_str_lit(h.meta.panel)
+        jb.push_raw(",\"shortcut\":")
+        jb.push_str_lit(h.meta.shortcut)
+        jb.push_raw(",\"score\":")
+        jb.push_u64(h.score)
+        jb.push_raw(",\"doc\":")
+        jb.push_str_lit(h.meta.params_doc)
+        if detail || !h.meta.input_schema.is_empty() {
+            jb.push_raw(",\"input\":")
+            if h.meta.input_schema.is_empty() {
+                jb.push_null()
+            } else {
+                jb.push_raw(h.meta.input_schema)
+            }
+        }
+        jb.push_byte('}')
+    }
+    jb.push_raw("]}")
+    make_reply(opts, jb.finish(), false)
+}
+
+priv fn tool_list_commands(opts: McpOptions, cur: std.json.Cursor) -> bc_mcp_proto.ToolReply {
+    let filter_opt = bc_engine.param_opt_str(cur, "filter")
+    let prefix_opt = bc_engine.param_opt_str(cur, "prefix")
+    let panel_opt = bc_engine.param_opt_str(cur, "panel")
+    let limit_opt = bc_engine.param_opt_u64(cur, "limit")
+    let offset = bc_engine.param_u64(cur, "offset", 0u64)
+    let has_filter = filter_opt.is_some() || prefix_opt.is_some() || panel_opt.is_some()
+    let compact = bc_engine.param_bool(cur, "compact", !has_filter)
+
+    let fl = match filter_opt {
+        .Some(f) => bc_catalog.to_ascii_lower(f.trim())
+        .None => ""
+    }
+    let pl = match prefix_opt {
+        .Some(p) => bc_catalog.to_ascii_lower(p.trim())
+        .None => ""
+    }
+    let pnl = match panel_opt {
+        .Some(p) => bc_catalog.to_ascii_lower(p.trim())
+        .None => ""
+    }
+
+    let all = bc_catalog.all_commands()
+    let matched: Vec<bc_catalog.CommandMeta> = []
+    for i in 0..all.len() {
+        let c = all[i]
+        let id_l = bc_catalog.to_ascii_lower(c.id)
+        if !pl.is_empty() && !id_l.starts_with(pl) {
+            continue
+        }
+        if !pnl.is_empty() {
+            let tab_l = bc_catalog.to_ascii_lower(c.tab)
+            let panel_l = bc_catalog.to_ascii_lower(c.panel)
+            if tab_l != pnl && panel_l != pnl {
+                continue
+            }
+        }
+        if !fl.is_empty() {
+            let label_l = bc_catalog.to_ascii_lower(c.label)
+            let tab_l = bc_catalog.to_ascii_lower(c.tab)
+            let panel_l = bc_catalog.to_ascii_lower(c.panel)
+            if !id_l.contains(fl) && !label_l.contains(fl) && !tab_l.contains(fl) && !panel_l.contains(fl) {
+                continue
+            }
+        }
+        matched.push(c.clone())
+    }
+
+    let total = matched.len()
+    let start = if offset > total { total } else { offset }
+    let end = match limit_opt {
+        .Some(lim) => {
+            let cap = if lim == 0u64 { 1u64 } else { lim }
+            if start + cap > total { total } else { start + cap }
+        }
+        .None => total
+    }
+
+    let jb = bc_mcp_proto.JsonBuf.with_capacity((end - start) * 80 + 96)
+    jb.push_raw("{\"ok\":true,\"total\":")
+    jb.push_u64(total)
+    jb.push_raw(",\"offset\":")
+    jb.push_u64(start)
+    if end < total {
+        jb.push_raw(",\"next_offset\":")
+        jb.push_u64(end)
+    } else {
+        jb.push_raw(",\"next_offset\":null")
+    }
+    jb.push_raw(",\"commands\":[")
+    for i in start..end {
+        if i > start {
+            jb.push_byte(',')
+        }
+        let c = matched[i]
+        if compact {
+            jb.push_raw("{\"id\":")
+            jb.push_str_lit(c.id)
+            jb.push_raw(",\"label\":")
+            jb.push_str_lit(c.label)
+            jb.push_byte('}')
+        } else {
+            jb.push_raw(bc_catalog.format_command_json(c, false))
+        }
+    }
+    jb.push_raw("]}")
+    make_reply(opts, jb.finish(), false)
+}
+
+priv fn tool_describe_command(opts: McpOptions, cur: std.json.Cursor) -> bc_mcp_proto.ToolReply {
+    let id = bc_engine.param_opt_str(cur, "id") ?? bc_engine.param_opt_str(cur, "command") ?? ""
+    if id.trim_view().is_empty() {
+        return make_error_reply(opts, "describe_command: missing required parameter `id`")
+    }
+    let include_schemas = bc_engine.param_bool(cur, "schemas", true)
+    let .Some(meta) = bc_catalog.find_by_id(id.trim()) else {
+        return make_error_reply(opts, "describe_command: unknown command `$id`")
+    }
+    let cjson = bc_catalog.format_command_json(meta, include_schemas)
+    let jb = bc_mcp_proto.JsonBuf.with_capacity(cjson.len() + 32)
+    jb.push_raw("{\"ok\":true,\"command\":")
+    jb.push_raw(cjson)
+    jb.push_byte('}')
+    make_reply(opts, jb.finish(), false)
+}
+
+// ---------------------------------------------------------------------------
+// Execution, Batch, and Scripting Tools
+// ---------------------------------------------------------------------------
+
+priv fn run_engine_command_with_conjure(
+    mut st: McpServerState,
+    cmd_id: str,
+    params_json: str,
+    want_delta: bool,
+    want_shot: bool,
+    want_rollback: bool,
+) -> bc_mcp_proto.ToolReply {
+    let read_only = is_read_only_engine_command(cmd_id)
+    let do_rollback = want_rollback && !read_only
+    let tidx = bc_engine.active_tab_index(st.session)
+    let has_tab = !st.session.tabs.is_empty()
+    let pre_tab: Option<bc_engine.DocTab> = if do_rollback && has_tab {
+        .Some(st.session.tabs[tidx].clone())
+    } else {
+        .None
+    }
+    let pre_hist = st.session.command_history.len()
+    let pre_log = st.session.step_log.len()
+    let pre_health = if do_rollback {
+        evaluate_design_health(st.session, .None)
+    } else {
+        HealthReport { failed_features: 0u64, invalid_bodies: 0u64, non_watertight_bodies: 0u64, body_count: 0u64, problems: [] }
+    }
+
+    let reply = bc_engine.execute(mut st.session, cmd_id, params_json, want_delta)
+
+    if !reply.ok {
+        let rolled_back = false
+        if do_rollback && pre_tab is .Some(backup) && tidx < st.session.tabs.len() {
+            st.session.tabs[tidx] = move backup
+            st.session.command_history.truncate(pre_hist)
+            st.session.step_log.truncate(pre_log)
+            rolled_back = true
+        }
+        let jb = bc_mcp_proto.JsonBuf.with_capacity(reply.result_json.len() + 96)
+        jb.push_raw("{\"ok\":false,\"command\":")
+        jb.push_str_lit(cmd_id)
+        jb.push_raw(",\"error\":")
+        jb.push_str_lit(reply.error ?? "command execution failed")
+        if rolled_back {
+            jb.push_raw(",\"rolled_back\":true,\"hint\":\"Command failed; active document rolled back to previous valid state.\"")
+        }
+        jb.push_byte('}')
+        let out = make_reply(st.options, jb.finish(), true)
+        if rolled_back && want_shot {
+            let png = render_conjure_iso_png(st.session)
+            attach_png_block(mut out, png.view_of())
+        }
+        return out
+    }
+
+    if do_rollback {
+        let post_health = evaluate_design_health(st.session, .None)
+        if post_health.invalid_bodies > pre_health.invalid_bodies
+            || post_health.failed_features > pre_health.failed_features
+        {
+            if pre_tab is .Some(backup) && tidx < st.session.tabs.len() {
+                st.session.tabs[tidx] = move backup
+                st.session.command_history.truncate(pre_hist)
+                st.session.step_log.truncate(pre_log)
+            }
+            let jb = bc_mcp_proto.JsonBuf.with_capacity(256)
+            jb.push_raw("{\"ok\":false,\"command\":")
+            jb.push_str_lit(cmd_id)
+            jb.push_raw(",\"rolled_back\":true,\"error\":\"mutation produced invalid solid or failed feature\",\"problems\":[")
+            for i in 0..post_health.problems.len() {
+                if i > 0 { jb.push_byte(',') }
+                jb.push_str_lit(post_health.problems[i])
+            }
+            jb.push_raw("],\"hint\":\"Check dimensions, picks, and feature order before retrying.\"}")
+            let out = make_reply(st.options, jb.finish(), true)
+            if want_shot {
+                let png = render_conjure_iso_png(st.session)
+                attach_png_block(mut out, png.view_of())
+            }
+            return out
+        }
+    }
+
+    let final_json = inject_delta_into_result(reply.result_json, reply.delta)
+    let out = make_reply(st.options, final_json, false)
+    if want_shot && !read_only {
+        let png = render_conjure_iso_png(st.session)
+        cache_last_screenshot(mut st, png.view_of())
+        attach_png_block(mut out, png.view_of())
+    }
+    out
+}
+
+priv fn tool_call_command(mut st: McpServerState, cur: std.json.Cursor, prefer_command: bool) -> bc_mcp_proto.ToolReply {
+    let cmd_id = if prefer_command {
+        bc_engine.param_opt_str(cur, "command") ?? bc_engine.param_opt_str(cur, "id") ?? ""
+    } else {
+        bc_engine.param_opt_str(cur, "id") ?? bc_engine.param_opt_str(cur, "command") ?? ""
+    }
+    if cmd_id.trim_view().is_empty() {
+        let expected_key = if prefer_command { "command" } else { "id" }
+        return make_error_reply(st.options, "missing required string parameter `$expected_key`")
+    }
+    let params_json = match extract_raw_object_field(cur, "params") {
+        .Ok(p) => p
+        .Err(e) => return make_error_reply(st.options, e)
+    }
+    let want_delta = bc_engine.param_opt_bool(cur, "delta") ?? st.options.effective_step_mode()
+    let want_shot = bc_engine.param_opt_bool(cur, "screenshot") ?? st.options.auto_screenshot()
+    let want_rollback = bc_engine.param_opt_bool(cur, "auto_rollback") ?? st.options.conjure
+    run_engine_command_with_conjure(mut st, cmd_id.trim(), params_json, want_delta, want_shot, want_rollback)
+}
+
+priv fn tool_batch(mut st: McpServerState, cur: std.json.Cursor) -> bc_mcp_proto.ToolReply {
+    let .Some(scur) = bc_engine.param_opt_field(cur, "steps") else {
+        return make_error_reply(st.options, "batch: missing required `steps` array")
+    }
+    let sk_res: Result<std.json.Kind, std.json.Bad> = try scur.kind()
+    if !(sk_res is .Ok(.Array)) {
+        return make_error_reply(st.options, "batch: `steps` must be a JSON array")
+    }
+
+    let steps: Vec<bc_engine.BatchStep> = []
+    let arr = scur
+    let idx: u64 = 0
+    loop {
+        let el_res: Result<Option<std.json.Cursor>, std.json.Bad> = try arr.next_elem()
+        let .Ok(.Some(el)) = el_res else { break }
+        let ek_res: Result<std.json.Kind, std.json.Bad> = try el.kind()
+        if !(ek_res is .Ok(.Object)) {
+            return make_error_reply(st.options, "batch: step $idx must be a JSON object")
+        }
+        let cid = bc_engine.param_opt_str(el, "id") ?? bc_engine.param_opt_str(el, "command") ?? ""
+        if cid.trim_view().is_empty() {
+            return make_error_reply(st.options, "batch: step $idx missing `id` or `command`")
+        }
+        let pjson = match extract_raw_object_field(el, "params") {
+            .Ok(p) => p
+            .Err(e) => return make_error_reply(st.options, "batch step $idx: $e")
+        }
+        steps.push(bc_engine.BatchStep { command: cid.trim(), params_json: pjson })
+        idx += 1
+    }
+
+    let coalesce = bc_engine.param_bool(cur, "coalesce_parameters", true)
+    let want_delta = bc_engine.param_opt_bool(cur, "delta") ?? st.options.effective_step_mode()
+    let report = bc_engine.param_bool(cur, "report", false)
+    let dry_run = bc_engine.param_bool(cur, "dry_run", false)
+    let want_shot = bc_engine.param_opt_bool(cur, "screenshot") ?? st.options.auto_screenshot()
+    let want_rollback = bc_engine.param_opt_bool(cur, "auto_rollback") ?? st.options.conjure
+
+    let tidx = bc_engine.active_tab_index(st.session)
+    let has_tab = !st.session.tabs.is_empty()
+    let pre_tab: Option<bc_engine.DocTab> = if (dry_run || want_rollback) && has_tab {
+        .Some(st.session.tabs[tidx].clone())
+    } else {
+        .None
+    }
+    let pre_hist = st.session.command_history.len()
+    let pre_log = st.session.step_log.len()
+    let pre_health = if want_rollback && !dry_run {
+        evaluate_design_health(st.session, .None)
+    } else {
+        HealthReport { failed_features: 0u64, invalid_bodies: 0u64, non_watertight_bodies: 0u64, body_count: 0u64, problems: [] }
+    }
+
+    let bopts = bc_engine.BatchOptions {
+        coalesce_parameters: coalesce
+        with_delta: want_delta
+    }
+    let breply = bc_engine.execute_batch(mut st.session, steps.view_of(), bopts)
+
+    if !breply.ok {
+        let jb = bc_mcp_proto.JsonBuf.with_capacity(256)
+        jb.push_raw("{\"ok\":false,\"rolled_back\":true,\"completed\":")
+        jb.push_u64(breply.completed)
+        if breply.failed_step is .Some(fs) {
+            jb.push_raw(",\"failed_step\":")
+            jb.push_u64(fs)
+        }
+        jb.push_raw(",\"error\":")
+        jb.push_str_lit(breply.error ?? "batch step failed")
+        jb.push_byte('}')
+        return make_reply(st.options, jb.finish(), true)
+    }
+
+    if want_rollback && !dry_run {
+        let post_health = evaluate_design_health(st.session, .None)
+        if post_health.invalid_bodies > pre_health.invalid_bodies
+            || post_health.failed_features > pre_health.failed_features
+        {
+            if pre_tab is .Some(backup) && tidx < st.session.tabs.len() {
+                st.session.tabs[tidx] = move backup
+                st.session.command_history.truncate(pre_hist)
+                st.session.step_log.truncate(pre_log)
+            }
+            let jb = bc_mcp_proto.JsonBuf.with_capacity(256)
+            jb.push_raw("{\"ok\":false,\"rolled_back\":true,\"error\":\"batch produced invalid solid or failed feature\",\"problems\":[")
+            for i in 0..post_health.problems.len() {
+                if i > 0 { jb.push_byte(',') }
+                jb.push_str_lit(post_health.problems[i])
+            }
+            jb.push_raw("]}")
+            let out = make_reply(st.options, jb.finish(), true)
+            if want_shot {
+                let png = render_conjure_iso_png(st.session)
+                attach_png_block(mut out, png.view_of())
+            }
+            return out
+        }
+    }
+
+    let report_json: Option<str> = if report {
+        .Some(bc_engine.measure_json(st.session, .None))
+    } else {
+        .None
+    }
+
+    if dry_run && pre_tab is .Some(backup) && tidx < st.session.tabs.len() {
+        st.session.tabs[tidx] = move backup
+        st.session.command_history.truncate(pre_hist)
+        st.session.step_log.truncate(pre_log)
+    }
+
+    let jb = bc_mcp_proto.JsonBuf.with_capacity(breply.results.len() * 128 + 128)
+    jb.push_raw("{\"ok\":true,\"completed\":")
+    jb.push_u64(breply.completed)
+    jb.push_raw(",\"coalesce_parameters\":")
+    jb.push_bool(coalesce)
+    if dry_run {
+        jb.push_raw(",\"dry_run\":true")
+    }
+    jb.push_raw(",\"results\":[")
+    for i in 0..breply.results.len() {
+        if i > 0 {
+            jb.push_byte(',')
+        }
+        let r = breply.results[i]
+        jb.push_raw("{\"command\":")
+        jb.push_str_lit(r.command)
+        jb.push_raw(",\"ok\":")
+        jb.push_bool(r.ok)
+        jb.push_raw(",\"result\":")
+        jb.push_raw(r.result_json)
+        if r.delta is .Some(d) {
+            jb.push_raw(",\"delta\":")
+            jb.push_raw(bc_engine.step_delta_to_json(d))
+        }
+        jb.push_byte('}')
+    }
+    jb.push_byte(']')
+    if report_json is .Some(rj) {
+        jb.push_raw(",\"report\":")
+        jb.push_raw(rj)
+    }
+    jb.push_byte('}')
+
+    let out = make_reply(st.options, jb.finish(), false)
+    if want_shot && !dry_run && !steps.is_empty() {
+        let png = render_conjure_iso_png(st.session)
+        cache_last_screenshot(mut st, png.view_of())
+        attach_png_block(mut out, png.view_of())
+    }
+    out
+}
+
+priv fn tool_run_script(mut st: McpServerState, cur: std.json.Cursor) -> bc_mcp_proto.ToolReply {
+    let source = bc_engine.param_opt_str(cur, "script") ?? bc_engine.param_opt_str(cur, "code") ?? ""
+    if source.trim_view().is_empty() {
+        return make_error_reply(st.options, "run_script: missing required `script` or `code` string")
+    }
+    let limits = bc_script.ScriptLimits {
+        max_steps: bc_engine.param_u64(cur, "max_steps", 200_000u64)
+        max_call_depth: bc_engine.param_u64(cur, "max_call_depth", 64u64)
+        max_commands: bc_engine.param_u64(cur, "max_commands", 5000u64)
+    }
+    let reply = bc_engine.run_cad_script(mut st.session, source, limits)
+    let out = make_reply(st.options, reply.result_json, !reply.ok)
+    if reply.ok && st.options.auto_screenshot() {
+        let png = render_conjure_iso_png(st.session)
+        cache_last_screenshot(mut st, png.view_of())
+        attach_png_block(mut out, png.view_of())
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Inspection, Measurement, Parameters
+// ---------------------------------------------------------------------------
+
+priv fn tool_inspect_design(st: McpServerState, cur: std.json.Cursor) -> bc_mcp_proto.ToolReply {
+    let opts = bc_engine.InspectOptions {
+        include_measure: bc_engine.param_bool(cur, "measure", true)
+        include_sketches: bc_engine.param_bool(cur, "sketches", true)
+        compact: bc_engine.param_bool(cur, "compact", st.options.compact)
+    }
+    let json = bc_engine.inspect_design_json(st.session, opts)
+    make_reply(st.options, json, false)
+}
+
+priv fn tool_measure(st: McpServerState, cur: std.json.Cursor) -> bc_mcp_proto.ToolReply {
+    let body_opt: Option<str> = match bc_engine.param_opt_str(cur, "body") {
+        .Some(b) => .Some(b)
+        .None => {
+            let bs = bc_engine.param_str_list(cur, "bodies")
+            if bs.len() == 1 { .Some(bs[0].clone()) } else { .None }
+        }
+    }
+    let json = bc_engine.measure_json(st.session, body_opt)
+    make_reply(st.options, json, false)
+}
+
+priv fn tool_body_topology(st: McpServerState, cur: std.json.Cursor) -> bc_mcp_proto.ToolReply {
+    let body_name = match bc_engine.param_opt_str(cur, "body") {
+        .Some(b) => b
+        .None => {
+            let doc = st.session.active_doc()
+            if doc.bodies.len() == 1 {
+                doc.bodies[0].name.clone()
+            } else if doc.bodies.is_empty() {
+                return make_error_reply(st.options, "body_topology: no bodies in active document")
+            } else {
+                return make_error_reply(st.options, "body_topology: specify `body` name (multiple bodies exist)")
+            }
+        }
+    }
+    match try bc_engine.body_topology_json(st.session, body_name) {
+        .Ok(json) => make_reply(st.options, json, false)
+        .Err(e) => make_error_reply(st.options, e.message)
+    }
+}
+
+priv fn tool_set_parameter(mut st: McpServerState, cur: std.json.Cursor) -> bc_mcp_proto.ToolReply {
+    let name = bc_engine.param_str(cur, "name", "")
+    if name.trim_view().is_empty() {
+        return make_error_reply(st.options, "set_parameter: missing required parameter `name`")
+    }
+    let expr_opt: Option<str> = if bc_engine.param_opt_expr(cur, "expression") is .Some(e) {
+        .Some(e)
+    } else if bc_engine.param_opt_expr(cur, "value") is .Some(e) {
+        .Some(e)
+    } else {
+        bc_engine.param_opt_expr(cur, "expr")
+    }
+    let .Some(expr) = expr_opt else {
+        return make_error_reply(st.options, "set_parameter: missing `expression` or `value`")
+    }
+    let jb = bc_mcp_proto.JsonBuf.with_capacity(name.len() + expr.len() + 48)
+    jb.push_raw("{\"name\":")
+    jb.push_str_lit(name)
+    jb.push_raw(",\"expression\":")
+    jb.push_str_lit(expr)
+    jb.push_byte('}')
+    let want_delta = bc_engine.param_opt_bool(cur, "delta") ?? st.options.effective_step_mode()
+    let want_shot = bc_engine.param_opt_bool(cur, "screenshot") ?? st.options.auto_screenshot()
+    let want_rollback = bc_engine.param_opt_bool(cur, "auto_rollback") ?? st.options.conjure
+    run_engine_command_with_conjure(mut st, "parameters.change", jb.finish(), want_delta, want_shot, want_rollback)
+}
+
+priv fn parse_override_entry_expr(c: std.json.Cursor) -> Option<str> {
+    let k_res: Result<std.json.Kind, std.json.Bad> = try c.kind()
+    let .Ok(k) = k_res else { return .None }
+    match k {
+        .Str => match try c.as_str() {
+            .Ok(s) => .Some(s)
+            .Err(_) => .None
+        }
+        .Number => match try c.as_f64() {
+            .Ok(v) => {
+                if !std.f64.is_finite(v) { return .None }
+                let s: str = ""
+                std.text.push_f64_shortest(mut s, v)
+                .Some(s)
+            }
+            .Err(_) => .None
+        }
+        _ => .None
+    }
+}
+
+priv fn extract_param_overrides(cur: std.json.Cursor) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let field_opt: Option<std.json.Cursor> = if bc_engine.param_opt_field(cur, "overrides") is .Some(c) {
+        .Some(c)
+    } else if bc_engine.param_opt_field(cur, "changes") is .Some(c) {
+        .Some(c)
+    } else {
+        bc_engine.param_opt_field(cur, "set")
+    }
+    let .Some(fc) = field_opt else { return out }
+    let k_res: Result<std.json.Kind, std.json.Bad> = try fc.kind()
+    match k_res {
+        .Ok(.Object) => {
+            let obj = fc
+            loop {
+                let f_res: Result<Option<std.json.Field>, std.json.Bad> = try obj.next_field()
+                let .Ok(.Some(field)) = f_res else { break }
+                let kname = try {
+                    field.key_str()?
+                } catch {
+                    std.json.Bad { .. } => continue,
+                }
+                if parse_override_entry_expr(field.value) is .Some(expr) {
+                    out.push((kname, expr))
+                }
+            }
+        }
+        .Ok(.Array) => {
+            let arr = fc
+            loop {
+                let el_res: Result<Option<std.json.Cursor>, std.json.Bad> = try arr.next_elem()
+                let .Ok(.Some(el)) = el_res else { break }
+                let pname = bc_engine.param_str(el, "name", "")
+                let expr_opt: Option<str> = if bc_engine.param_opt_expr(el, "expression") is .Some(e) {
+                    .Some(e)
+                } else if bc_engine.param_opt_expr(el, "value") is .Some(e) {
+                    .Some(e)
+                } else {
+                    bc_engine.param_opt_expr(el, "expr")
+                }
+                if !pname.is_empty() && expr_opt is .Some(expr) {
+                    out.push((pname, expr))
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn tool_check_parameters(mut st: McpServerState, cur: std.json.Cursor) -> bc_mcp_proto.ToolReply {
+    let overrides = extract_param_overrides(cur)
+    let json = bc_engine.check_parameters_json(mut st.session, overrides)
+    let is_err = json.contains("\"ok\":false")
+    make_reply(st.options, json, is_err)
+}
+
+// ---------------------------------------------------------------------------
+// Visual Rendering Tools: screenshot, capture_views, cross_section, compare_picture
+// ---------------------------------------------------------------------------
+
+priv fn tool_screenshot(mut st: McpServerState, cur: std.json.Cursor) -> bc_mcp_proto.ToolReply needs { std.sys.Fs } {
+    let width = clamp_u32(bc_engine.param_u64(cur, "width", 640u64), 16u32, 2048u32)
+    let height = clamp_u32(bc_engine.param_u64(cur, "height", 480u64), 16u32, 2048u32)
+    let view_opt = bc_engine.param_opt_str(cur, "view")
+    let mode_opt: Option<bc_render.DisplayMode> = match bc_engine.param_opt_str(cur, "mode") {
+        .Some(m) => parse_mcp_display_mode(m)
+        .None => .None
+    }
+    let show_grid = bc_engine.param_bool(cur, "grid", bc_engine.param_bool(cur, "show_grid", true))
+    let show_axes = bc_engine.param_bool(cur, "axes", bc_engine.param_bool(cur, "show_axes", true))
+    let transparent = bc_engine.param_bool(cur, "transparent", false)
+    let supersample = clamp_u32(bc_engine.param_u64(cur, "supersample", 1u64), 1u32, 2u32)
+
+    let sopts = bc_engine.ScreenshotOptions {
+        width
+        height
+        view: view_opt.clone()
+        mode: mode_opt
+        show_grid
+        show_axes
+        transparent
+        supersample
+    }
+    let png = bc_engine.render_screenshot_png(st.session, sopts)
+    cache_last_screenshot(mut st, png.view_of())
+
+    let saved_path: Option<str> = .None
+    if bc_engine.param_opt_str(cur, "path") is .Some(raw_path) {
+        let clean = try {
+            check_path_allowed(st.options, raw_path)?
+        } catch {
+            e => return make_error_reply(st.options, e.message)
+        }
+        std.sys.Fs.write(clean, png) catch {
+            std.sys.IoError { kind, path: p } => {
+                return make_error_reply(st.options, "screenshot: failed writing $p: ${kind.message()}")
+            }
+        }
+        saved_path = .Some(clean)
+    }
+
+    let vlabel = view_opt ?? "active"
+    let jb = bc_mcp_proto.JsonBuf.with_capacity(160)
+    jb.push_raw("{\"ok\":true,\"view\":")
+    jb.push_str_lit(vlabel)
+    jb.push_raw(",\"width\":")
+    jb.push_u64(width.to_u64())
+    jb.push_raw(",\"height\":")
+    jb.push_u64(height.to_u64())
+    jb.push_raw(",\"bytes\":")
+    jb.push_u64(png.len())
+    if saved_path is .Some(sp) {
+        jb.push_raw(",\"path\":")
+        jb.push_str_lit(sp)
+    }
+    jb.push_byte('}')
+    let caption = jb.finish()
+    let reply = bc_mcp_proto.ToolReply.image(png.view_of(), caption)
+    if st.options.structured {
+        reply.structured_json = .Some(caption)
+    }
+    reply
+}
+
+priv fn tool_capture_views(mut st: McpServerState, cur: std.json.Cursor) -> bc_mcp_proto.ToolReply {
+    let raw_views = bc_engine.param_str_list(cur, "views")
+    let views: Vec<str> = if raw_views.is_empty() {
+        ["iso", "front", "top", "right"]
+    } else {
+        raw_views
+    }
+    if views.len() > 9 {
+        return make_error_reply(st.options, "capture_views: at most 9 views may be captured in one call")
+    }
+    for i in 0..views.len() {
+        if parse_mcp_view(views[i]).is_none() {
+            return make_error_reply(st.options, "capture_views: unknown view `${views[i]}`")
+        }
+    }
+
+    let width = clamp_u32(bc_engine.param_u64(cur, "width", 320u64), 16u32, 2048u32)
+    let height = clamp_u32(bc_engine.param_u64(cur, "height", 240u64), 16u32, 2048u32)
+    let mode_opt: Option<bc_render.DisplayMode> = match bc_engine.param_opt_str(cur, "mode") {
+        .Some(m) => parse_mcp_display_mode(m)
+        .None => .None
+    }
+    let show_grid = bc_engine.param_bool(cur, "grid", true)
+    let show_axes = bc_engine.param_bool(cur, "axes", true)
+
+    let items: Vec<bc_mcp_proto.ContentItem> = Vec.with_capacity<bc_mcp_proto.ContentItem>(views.len() + 1)
+    let jb = bc_mcp_proto.JsonBuf.with_capacity(256)
+    jb.push_raw("{\"ok\":true,\"width\":")
+    jb.push_u64(width.to_u64())
+    jb.push_raw(",\"height\":")
+    jb.push_u64(height.to_u64())
+    jb.push_raw(",\"views\":[")
+
+    for i in 0..views.len() {
+        let vname = views[i]
+        let png = bc_engine.render_screenshot_png(
+            st.session,
+            bc_engine.ScreenshotOptions {
+                width
+                height
+                view: .Some(vname.clone())
+                mode: mode_opt
+                show_grid
+                show_axes
+                transparent: false
+                supersample: 1u32
+            },
+        )
+        if i == 0 {
+            cache_last_screenshot(mut st, png.view_of())
+        }
+        items.push(bc_mcp_proto.ContentItem.ImageBase64 {
+            data: bc_mcp_proto.base64_encode(png.view_of())
+            mime_type: "image/png"
+        })
+        if i > 0 {
+            jb.push_byte(',')
+        }
+        jb.push_raw("{\"view\":")
+        jb.push_str_lit(vname)
+        jb.push_raw(",\"bytes\":")
+        jb.push_u64(png.len())
+        jb.push_byte('}')
+    }
+
+    jb.push_raw("]}")
+    let summary = jb.finish()
+    items.push(bc_mcp_proto.ContentItem.Text(summary.clone()))
+    let structured: Option<str> = if st.options.structured { .Some(summary) } else { .None }
+    bc_mcp_proto.ToolReply {
+        content: move items
+        structured_json: structured
+        is_error: false
+    }
+}
+
+priv fn parse_section_plane_args(cur: std.json.Cursor) -> Result<(bc_math.Plane, str), str> {
+    let plane_origin = bc_math.Vec3.zero()
+    let plane_normal = bc_math.Vec3.unit_z()
+    let default_view = "top"
+
+    if bc_engine.param_opt_field(cur, "plane") is .Some(pc) {
+        let k_res: Result<std.json.Kind, std.json.Bad> = try pc.kind()
+        match k_res {
+            .Ok(.Str) => {
+                let s = match try pc.as_str() {
+                    .Ok(v) => bc_catalog.to_ascii_lower(v.trim())
+                    .Err(_) => return .Err("cross_section: invalid `plane` string")
+                }
+                match s {
+                    "xy" | "z" => {
+                        plane_normal = bc_math.Vec3.unit_z()
+                        default_view = "top"
+                    }
+                    "xz" | "y" => {
+                        plane_normal = bc_math.Vec3.unit_y()
+                        default_view = "front"
+                    }
+                    "yz" | "x" => {
+                        plane_normal = bc_math.Vec3.unit_x()
+                        default_view = "right"
+                    }
+                    _ => return .Err("cross_section: unknown plane `$s` (use XY, XZ, YZ, or {origin, normal})")
+                }
+            }
+            .Ok(.Object) => {
+                plane_origin = bc_engine.param_vec3(pc, "origin", bc_math.Vec3.zero())
+                let raw_n = bc_engine.param_vec3(pc, "normal", bc_math.Vec3.unit_z())
+                let .Some(unit_n) = raw_n.try_normalize() else {
+                    return .Err("cross_section: plane `normal` must be non-zero")
+                }
+                plane_normal = unit_n
+                default_view = "iso"
+            }
+            _ => return .Err("cross_section: `plane` must be a plane name (XY/XZ/YZ) or {origin, normal}")
+        }
+    }
+
+    let offset = bc_engine.param_f64(cur, "offset", 0.0)
+    if std.f64.abs(offset) > 0.0 {
+        plane_origin = plane_origin.add(plane_normal.scale(offset))
+    }
+    if bc_engine.param_bool(cur, "flip", false) {
+        plane_normal = plane_normal.scale(-1.0)
+    }
+
+    let plane = bc_math.Plane.from_origin_normal(plane_origin, plane_normal)
+    .Ok((plane, default_view))
+}
+
+priv fn tool_cross_section(mut st: McpServerState, cur: std.json.Cursor) -> bc_mcp_proto.ToolReply {
+    let (plane, default_view) = match parse_section_plane_args(cur) {
+        .Ok(pair) => pair
+        .Err(e) => return make_error_reply(st.options, e)
+    }
+    let width = clamp_u32(bc_engine.param_u64(cur, "width", 480u64), 16u32, 2048u32)
+    let height = clamp_u32(bc_engine.param_u64(cur, "height", 360u64), 16u32, 2048u32)
+    let show_grid = bc_engine.param_bool(cur, "grid", false)
+    let show_axes = bc_engine.param_bool(cur, "axes", true)
+    let keep = bc_engine.param_bool(cur, "keep", false)
+    let view_name = bc_engine.param_opt_str(cur, "view") ?? default_view
+    if parse_mcp_view(view_name).is_none() {
+        return make_error_reply(st.options, "cross_section: unknown view `$view_name`")
+    }
+
+    let tidx = bc_engine.active_tab_index(st.session)
+    let prev_plane: Option<bc_math.Plane> = if !st.session.tabs.is_empty() {
+        st.session.tabs[tidx].section_plane
+    } else {
+        .None
+    }
+
+    // Apply section plane through engine to compute intersection segment diagnostics
+    let pre_hist = st.session.command_history.len()
+    let pre_log = st.session.step_log.len()
+    let pbuf = bc_mcp_proto.JsonBuf.with_capacity(128)
+    pbuf.push_raw("{\"plane\":{\"origin\":[")
+    pbuf.push_f64(plane.origin.x); pbuf.push_byte(',')
+    pbuf.push_f64(plane.origin.y); pbuf.push_byte(',')
+    pbuf.push_f64(plane.origin.z)
+    pbuf.push_raw("],\"normal\":[")
+    pbuf.push_f64(plane.normal.x); pbuf.push_byte(',')
+    pbuf.push_f64(plane.normal.y); pbuf.push_byte(',')
+    pbuf.push_f64(plane.normal.z)
+    pbuf.push_raw("]}}")
+    let sec_reply = bc_engine.execute(mut st.session, "inspect.section", pbuf.finish(), false)
+    if !keep {
+        st.session.command_history.truncate(pre_hist)
+        st.session.step_log.truncate(pre_log)
+    }
+
+    if !st.session.tabs.is_empty() {
+        st.session.tabs[tidx].section_plane = .Some(plane)
+    }
+    let png = bc_engine.render_screenshot_png(
+        st.session,
+        bc_engine.ScreenshotOptions {
+            width
+            height
+            view: .Some(view_name.clone())
+            mode: .None
+            show_grid
+            show_axes
+            transparent: false
+            supersample: 1u32
+        },
+    )
+    if !keep && !st.session.tabs.is_empty() {
+        st.session.tabs[tidx].section_plane = prev_plane
+    }
+
+    let seg_count: u64 = match try bc_engine.parse_params(sec_reply.result_json) {
+        .Ok(sc) => bc_engine.param_u64(sc, "segment_count", 0u64)
+        .Err(_) => 0u64
+    }
+
+    let jb = bc_mcp_proto.JsonBuf.with_capacity(192)
+    jb.push_raw("{\"ok\":true,\"view\":")
+    jb.push_str_lit(view_name)
+    jb.push_raw(",\"width\":")
+    jb.push_u64(width.to_u64())
+    jb.push_raw(",\"height\":")
+    jb.push_u64(height.to_u64())
+    jb.push_raw(",\"segment_count\":")
+    jb.push_u64(seg_count)
+    jb.push_raw(",\"origin\":[")
+    jb.push_f64(plane.origin.x); jb.push_byte(',')
+    jb.push_f64(plane.origin.y); jb.push_byte(',')
+    jb.push_f64(plane.origin.z)
+    jb.push_raw("],\"normal\":[")
+    jb.push_f64(plane.normal.x); jb.push_byte(',')
+    jb.push_f64(plane.normal.y); jb.push_byte(',')
+    jb.push_f64(plane.normal.z)
+    jb.push_raw("],\"kept\":")
+    jb.push_bool(keep)
+    jb.push_raw(",\"bytes\":")
+    jb.push_u64(png.len())
+    jb.push_byte('}')
+    let caption = jb.finish()
+    let reply = bc_mcp_proto.ToolReply.image(png.view_of(), caption)
+    if st.options.structured {
+        reply.structured_json = .Some(caption)
+    }
+    reply
+}
+
+priv fn tool_compare_picture(st: McpServerState, cur: std.json.Cursor) -> bc_mcp_proto.ToolReply needs { std.sys.Fs } {
+    let view_opt = bc_engine.param_opt_str(cur, "view")
+    let show_grid = bc_engine.param_bool(cur, "grid", true)
+    let show_axes = bc_engine.param_bool(cur, "axes", true)
+
+    let ref_fb_opt: Option<bc_render.Framebuffer> = .None
+    let ref_source = ""
+
+    let ref_path_opt: Option<str> = if bc_engine.param_opt_str(cur, "reference") is .Some(p) {
+        .Some(p)
+    } else if bc_engine.param_opt_str(cur, "reference_path") is .Some(p) {
+        .Some(p)
+    } else {
+        bc_engine.param_opt_str(cur, "path")
+    }
+
+    if bc_engine.param_opt_str(cur, "reference_base64") is .Some(b64) {
+        let raw_png = try {
+            bc_mcp_proto.base64_decode(b64)?
+        } catch {
+            e => return make_error_reply(st.options, "compare_picture: ${e.message}")
+        }
+        let fb = try {
+            decode_png_rgba(raw_png.view_of())?
+        } catch {
+            e => return make_error_reply(st.options, "compare_picture: ${e.message}")
+        }
+        ref_fb_opt = .Some(move fb)
+        ref_source = "reference_base64"
+    } else if ref_path_opt is .Some(raw_path) {
+        let clean = try {
+            check_path_allowed(st.options, raw_path)?
+        } catch {
+            e => return make_error_reply(st.options, e.message)
+        }
+        let buf = std.bytes.Bytes.new()
+        std.sys.Fs.read_into(clean, mut buf) catch {
+            std.sys.IoError { kind, path: p } => {
+                return make_error_reply(st.options, "compare_picture: failed reading $p: ${kind.message()}")
+            }
+        }
+        let raw_png = buf.into_vec()
+        let fb = try {
+            decode_png_rgba(raw_png.view_of())?
+        } catch {
+            e => return make_error_reply(st.options, "compare_picture: ${e.message}")
+        }
+        ref_fb_opt = .Some(move fb)
+        ref_source = clean
+    } else if bc_engine.param_opt_str(cur, "compare_view") is .Some(cv) {
+        if parse_mcp_view(cv).is_none() {
+            return make_error_reply(st.options, "compare_picture: unknown compare_view `$cv`")
+        }
+        let w = clamp_u32(bc_engine.param_u64(cur, "width", 320u64), 16u32, 2048u32)
+        let h = clamp_u32(bc_engine.param_u64(cur, "height", 240u64), 16u32, 2048u32)
+        ref_fb_opt = .Some(render_session_framebuffer(st.session, w, h, .Some(cv.clone()), .None, show_grid, show_axes))
+        ref_source = "view:$cv"
+    } else if st.session.preferences.get_cloned(LAST_SCREENSHOT_PREF_KEY) is .Some(prev_b64) {
+        let raw_png = try {
+            bc_mcp_proto.base64_decode(prev_b64)?
+        } catch {
+            e => return make_error_reply(st.options, "compare_picture: cached capture invalid: ${e.message}")
+        }
+        let fb = try {
+            decode_png_rgba(raw_png.view_of())?
+        } catch {
+            e => return make_error_reply(st.options, "compare_picture: cached capture invalid: ${e.message}")
+        }
+        ref_fb_opt = .Some(move fb)
+        ref_source = "previous_capture"
+    }
+
+    let .Some(ref_fb) = ref_fb_opt else {
+        return make_error_reply(
+            st.options,
+            "compare_picture: provide `reference` path, `reference_base64`, `compare_view`, or capture a `screenshot` first",
+        )
+    }
+
+    let width = match bc_engine.param_opt_u64(cur, "width") {
+        .Some(w) => clamp_u32(w, 16u32, 2048u32)
+        .None => ref_fb.width
+    }
+    let height = match bc_engine.param_opt_u64(cur, "height") {
+        .Some(h) => clamp_u32(h, 16u32, 2048u32)
+        .None => ref_fb.height
+    }
+
+    let cmp_view: str = view_opt ?? "iso"
+    let cur_fb = render_session_framebuffer(
+        st.session,
+        width,
+        height,
+        .Some(cmp_view),
+        .None,
+        show_grid,
+        show_axes,
+    )
+    let diff = bc_render.compare_images(cur_fb, ref_fb)
+
+    let jb = bc_mcp_proto.JsonBuf.with_capacity(256)
+    jb.push_raw("{\"ok\":true,\"reference\":")
+    jb.push_str_lit(ref_source)
+    jb.push_raw(",\"width\":")
+    jb.push_u64(cur_fb.width.to_u64())
+    jb.push_raw(",\"height\":")
+    jb.push_u64(cur_fb.height.to_u64())
+    jb.push_raw(",\"reference_width\":")
+    jb.push_u64(ref_fb.width.to_u64())
+    jb.push_raw(",\"reference_height\":")
+    jb.push_u64(ref_fb.height.to_u64())
+    jb.push_raw(",\"rmse\":")
+    jb.push_f64(diff.rmse)
+    jb.push_raw(",\"max_diff\":")
+    jb.push_u64(diff.max_diff.to_u64())
+    jb.push_raw(",\"diff_pixel_fraction\":")
+    jb.push_f64(diff.diff_pixel_fraction)
+    jb.push_raw(",\"psnr_db\":")
+    if std.f64.is_finite(diff.psnr_db) {
+        jb.push_f64(diff.psnr_db)
+    } else {
+        jb.push_null()
+    }
+    jb.push_raw(",\"identical\":")
+    jb.push_bool(diff.max_diff == 0u8 && cur_fb.width == ref_fb.width && cur_fb.height == ref_fb.height)
+    jb.push_byte('}')
+    make_reply(st.options, jb.finish(), false)
+}
+
+// ---------------------------------------------------------------------------
+// File I/O, Export, and Finalization Tools (Path-Policy Enforced)
+// ---------------------------------------------------------------------------
+
+priv fn tool_export(st: McpServerState, cur: std.json.Cursor) -> bc_mcp_proto.ToolReply needs { std.sys.Fs } {
+    let path_opt = bc_engine.param_opt_str(cur, "path")
+    let body_opt = bc_engine.param_opt_str(cur, "body")
+    let fmt = match bc_engine.param_opt_str(cur, "format") {
+        .Some(f) => f
+        .None => match path_opt {
+            .Some(p) => infer_format_from_path(p, "step")
+            .None => "step"
+        }
+    }
+
+    match path_opt {
+        .Some(raw_path) => {
+            let clean = try {
+                check_path_allowed(st.options, raw_path)?
+            } catch {
+                e => return make_error_reply(st.options, e.message)
+            }
+            let written = try {
+                bc_engine.export_to_file(st.session, clean, fmt, body_opt)?
+            } catch {
+                e => return make_error_reply(st.options, e.message)
+            }
+            let jb = bc_mcp_proto.JsonBuf.with_capacity(128)
+            jb.push_raw("{\"ok\":true,\"path\":")
+            jb.push_str_lit(clean)
+            jb.push_raw(",\"format\":")
+            jb.push_str_lit(fmt)
+            jb.push_raw(",\"bytes\":")
+            jb.push_u64(written)
+            jb.push_byte('}')
+            make_reply(st.options, jb.finish(), false)
+        }
+        .None => {
+            let data = try {
+                bc_engine.export_format_bytes(st.session, fmt, body_opt)?
+            } catch {
+                e => return make_error_reply(st.options, e.message)
+            }
+            let b64 = bc_mcp_proto.base64_encode(data.view_of())
+            let jb = bc_mcp_proto.JsonBuf.with_capacity(b64.len() + 96)
+            jb.push_raw("{\"ok\":true,\"format\":")
+            jb.push_str_lit(fmt)
+            jb.push_raw(",\"bytes\":")
+            jb.push_u64(data.len())
+            jb.push_raw(",\"base64\":")
+            jb.push_str_lit(b64)
+            jb.push_byte('}')
+            make_reply(st.options, jb.finish(), false)
+        }
+    }
+}
+
+priv fn tool_finalize_part(mut st: McpServerState, cur: std.json.Cursor) -> bc_mcp_proto.ToolReply needs { std.sys.Fs } {
+    let raw_path = bc_engine.param_str(cur, "path", "")
+    if raw_path.trim_view().is_empty() {
+        return make_error_reply(st.options, "finalize_part: `path` is required")
+    }
+    let clean_path = try {
+        check_path_allowed(st.options, raw_path)?
+    } catch {
+        e => return make_error_reply(st.options, e.message)
+    }
+    let fmt = bc_engine.param_opt_str(cur, "format") ?? infer_format_from_path(clean_path, "step")
+    let body_opt = bc_engine.param_opt_str(cur, "body")
+    let allow_multiple = bc_engine.param_bool(cur, "allow_multiple", false)
+    let allow_interference = bc_engine.param_bool(cur, "allow_interference", false)
+    let verify_views = bc_engine.param_bool(cur, "verify_views", false)
+
+    // 1. Validate timeline health, body count, solid validity, and manifoldness/watertightness.
+    let health = evaluate_design_health(st.session, body_opt)
+    let problems = health.problems
+    if health.body_count == 0u64 {
+        problems.push("no solid bodies to export")
+    } else if !allow_multiple && body_opt.is_none() && health.body_count > 1u64 {
+        problems.push("expected 1 body (found ${health.body_count}); pass allow_multiple: true or specify `body`")
+    }
+
+    // 2. Run B-Rep validation and interference check without polluting command history.
+    let pre_hist = st.session.command_history.len()
+    let pre_log = st.session.step_log.len()
+    let val_reply = bc_engine.execute(mut st.session, "diagnostics.validation", "{}", false)
+    let int_reply = bc_engine.execute(mut st.session, "inspect.interference", "{}", false)
+    st.session.command_history.truncate(pre_hist)
+    st.session.step_log.truncate(pre_log)
+
+    let val_issues: u64 = match try bc_engine.parse_params(val_reply.result_json) {
+        .Ok(vc) => bc_engine.param_u64(vc, "issues", 0u64)
+        .Err(_) => 0u64
+    }
+    if val_issues > 0u64 {
+        problems.push("solid validation reported $val_issues topological/manifold issue(s)")
+    }
+
+    let interfering_count: u64 = match try bc_engine.parse_params(int_reply.result_json) {
+        .Ok(ic) => bc_engine.param_u64(ic, "interfering_count", 0u64)
+        .Err(_) => 0u64
+    }
+    if !allow_interference && interfering_count > 0u64 {
+        problems.push("interference check found $interfering_count overlapping body pair(s)")
+    }
+
+    if !problems.is_empty() {
+        let jb = bc_mcp_proto.JsonBuf.with_capacity(256)
+        jb.push_raw("{\"ok\":false,\"valid\":false,\"interfering_count\":")
+        jb.push_u64(interfering_count)
+        jb.push_raw(",\"validation_issues\":")
+        jb.push_u64(val_issues)
+        jb.push_raw(",\"problems\":[")
+        for i in 0..problems.len() {
+            if i > 0 { jb.push_byte(',') }
+            jb.push_str_lit(problems[i])
+        }
+        jb.push_raw("]}")
+        return make_reply(st.options, jb.finish(), true)
+    }
+
+    // 3. Export bytes and write to disk.
+    let data = try {
+        bc_engine.export_format_bytes(st.session, fmt, body_opt)?
+    } catch {
+        e => return make_error_reply(st.options, e.message)
+    }
+    let byte_len = data.len()
+    std.sys.Fs.write(clean_path, data) catch {
+        std.sys.IoError { kind, path: p } => {
+            return make_error_reply(st.options, "finalize_part: failed writing $p: ${kind.message()}")
+        }
+    }
+
+    // 4. Fresh-session round-trip verification for STEP exports.
+    let roundtrip_ok = true
+    let fmt_l = bc_catalog.to_ascii_lower(fmt)
+    if fmt_l == "step" || fmt_l == "stp" {
+        let check_sess = bc_engine.Session.new()
+        roundtrip_ok = (try bc_engine.import_format_bytes(mut check_sess, "step", data.view_of(), "RoundTrip")).is_ok()
+    }
+
+    let mjson = bc_engine.measure_json(st.session, body_opt)
+    let jb = bc_mcp_proto.JsonBuf.with_capacity(mjson.len() + 256)
+    jb.push_raw("{\"ok\":true,\"valid\":true,\"watertight\":true,\"path\":")
+    jb.push_str_lit(clean_path)
+    jb.push_raw(",\"format\":")
+    jb.push_str_lit(fmt)
+    jb.push_raw(",\"bytes\":")
+    jb.push_u64(byte_len)
+    jb.push_raw(",\"interfering_count\":")
+    jb.push_u64(interfering_count)
+    jb.push_raw(",\"validation_issues\":0,\"roundtrip_ok\":")
+    jb.push_bool(roundtrip_ok)
+    jb.push_raw(",\"measure\":")
+    jb.push_raw(mjson)
+    jb.push_byte('}')
+
+    let out = make_reply(st.options, jb.finish(), false)
+    if verify_views && !st.options.conjure_text_only {
+        let png = render_conjure_iso_png(st.session)
+        attach_png_block(mut out, png.view_of())
+    }
+    out
+}
+
+priv fn tool_open(mut st: McpServerState, cur: std.json.Cursor) -> bc_mcp_proto.ToolReply needs { std.sys.Fs } {
+    let raw_path = bc_engine.param_str(cur, "path", "")
+    if raw_path.trim_view().is_empty() {
+        return make_error_reply(st.options, "open: `path` is required")
+    }
+    let clean_path = try {
+        check_path_allowed(st.options, raw_path)?
+    } catch {
+        e => return make_error_reply(st.options, e.message)
+    }
+    let fmt = bc_engine.param_opt_str(cur, "format") ?? infer_format_from_path(clean_path, "json")
+    let fmt_l = bc_catalog.to_ascii_lower(fmt)
+    let res_json = if fmt_l == "json" || fmt_l == "sc" || fmt_l == "bloodcraft" {
+        try {
+            bc_engine.open_design_file(mut st.session, clean_path)?
+        } catch {
+            e => return make_error_reply(st.options, e.message)
+        }
+    } else {
+        let name = bc_engine.param_str(cur, "name", "Imported")
+        try {
+            bc_engine.import_from_file(mut st.session, clean_path, fmt, name)?
+        } catch {
+            e => return make_error_reply(st.options, e.message)
+        }
+    }
+    let out = make_reply(st.options, res_json, false)
+    if st.options.auto_screenshot() {
+        let png = render_conjure_iso_png(st.session)
+        attach_png_block(mut out, png.view_of())
+    }
+    out
+}
+
+priv fn tool_save(mut st: McpServerState, cur: std.json.Cursor) -> bc_mcp_proto.ToolReply needs { std.sys.Fs } {
+    let raw_path = match bc_engine.param_opt_str(cur, "path") {
+        .Some(p) => p
+        .None => {
+            if !st.session.tabs.is_empty() {
+                let tidx = bc_engine.active_tab_index(st.session)
+                match st.session.tabs[tidx].file_path {
+                    .Some(fp) => fp.clone()
+                    .None => return make_error_reply(st.options, "save: `path` is required (document has no saved path yet)")
+                }
+            } else {
+                return make_error_reply(st.options, "save: `path` is required")
+            }
+        }
+    }
+    let clean_path = try {
+        check_path_allowed(st.options, raw_path)?
+    } catch {
+        e => return make_error_reply(st.options, e.message)
+    }
+    let res_json = try {
+        bc_engine.save_design_file(mut st.session, clean_path)?
+    } catch {
+        e => return make_error_reply(st.options, e.message)
+    }
+    make_reply(st.options, res_json, false)
+}
+
+priv fn tool_new_design(mut st: McpServerState, cur: std.json.Cursor) -> bc_mcp_proto.ToolReply {
+    let name = bc_engine.param_str(cur, "name", "Untitled")
+    let new_tab = bc_engine.param_bool(cur, "new_tab", false)
+    let jb = bc_mcp_proto.JsonBuf.with_capacity(name.len() + 48)
+    jb.push_raw("{\"name\":")
+    jb.push_str_lit(name)
+    jb.push_raw(",\"new_tab\":")
+    jb.push_bool(new_tab)
+    jb.push_byte('}')
+    let reply = bc_engine.execute(mut st.session, "file.new", jb.finish(), false)
+    make_reply(st.options, reply.result_json, !reply.ok)
+}
+
+// ---------------------------------------------------------------------------
+// History, Checkpoints, Conjure Mode, and Skills
+// ---------------------------------------------------------------------------
+
+priv fn tool_undo_redo(mut st: McpServerState, cmd_id: str, cur: std.json.Cursor) -> bc_mcp_proto.ToolReply {
+    let want_delta = bc_engine.param_opt_bool(cur, "delta") ?? st.options.effective_step_mode()
+    let want_shot = bc_engine.param_opt_bool(cur, "screenshot") ?? st.options.auto_screenshot()
+    let reply = bc_engine.execute(mut st.session, cmd_id, "{}", want_delta)
+    if !reply.ok {
+        return make_reply(st.options, reply.result_json, true)
+    }
+    let out = make_reply(st.options, inject_delta_into_result(reply.result_json, reply.delta), false)
+    if want_shot {
+        let png = render_conjure_iso_png(st.session)
+        attach_png_block(mut out, png.view_of())
+    }
+    out
+}
+
+priv fn tool_checkpoint(mut st: McpServerState, cur: std.json.Cursor) -> bc_mcp_proto.ToolReply {
+    let action = bc_catalog.to_ascii_lower(bc_engine.param_str(cur, "action", "save").trim())
+    if action == "list" {
+        let doc = st.session.active_doc()
+        let jb = bc_mcp_proto.JsonBuf.with_capacity(doc.checkpoints.len() * 32 + 48)
+        jb.push_raw("{\"ok\":true,\"checkpoints\":[")
+        for i in 0..doc.checkpoints.len() {
+            if i > 0 { jb.push_byte(',') }
+            jb.push_str_lit(doc.checkpoints[i].0)
+        }
+        jb.push_raw("]}")
+        return make_reply(st.options, jb.finish(), false)
+    }
+    let jb = bc_mcp_proto.JsonBuf.with_capacity(64)
+    jb.push_byte('{')
+    if bc_engine.param_opt_str(cur, "name") is .Some(cname) {
+        jb.push_key("name")
+        jb.push_str_lit(cname)
+    }
+    jb.push_byte('}')
+    let reply = bc_engine.execute(mut st.session, "edit.checkpoint", jb.finish(), false)
+    make_reply(st.options, reply.result_json, !reply.ok)
+}
+
+priv fn tool_restore_checkpoint(mut st: McpServerState, cur: std.json.Cursor) -> bc_mcp_proto.ToolReply {
+    let cname = match bc_engine.param_opt_str(cur, "name") {
+        .Some(n) => n
+        .None => {
+            let doc = st.session.active_doc()
+            if doc.checkpoints.is_empty() {
+                return make_error_reply(st.options, "restore_checkpoint: no checkpoints saved")
+            }
+            doc.checkpoints[doc.checkpoints.len() - 1].0.clone()
+        }
+    }
+    let jb = bc_mcp_proto.JsonBuf.with_capacity(cname.len() + 24)
+    jb.push_raw("{\"name\":")
+    jb.push_str_lit(cname)
+    jb.push_byte('}')
+    let want_delta = bc_engine.param_opt_bool(cur, "delta") ?? st.options.effective_step_mode()
+    let want_shot = bc_engine.param_opt_bool(cur, "screenshot") ?? st.options.auto_screenshot()
+    let reply = bc_engine.execute(mut st.session, "edit.restore_checkpoint", jb.finish(), want_delta)
+    if !reply.ok {
+        return make_reply(st.options, reply.result_json, true)
+    }
+    let out = make_reply(st.options, inject_delta_into_result(reply.result_json, reply.delta), false)
+    if want_shot {
+        let png = render_conjure_iso_png(st.session)
+        attach_png_block(mut out, png.view_of())
+    }
+    out
+}
+
+priv fn tool_conjure_mode(mut st: McpServerState, cur: std.json.Cursor) -> bc_mcp_proto.ToolReply {
+    let enable = bc_engine.param_bool(cur, "enable", true)
+    let text_only = bc_engine.param_opt_bool(cur, "text_only") ?? st.options.conjure_text_only
+    st.options.conjure = enable
+    st.options.conjure_text_only = text_only
+    st.session.conjure_mode = enable
+    st.session.conjure_text_only = text_only
+
+    let active_defs = tool_definitions(st.options)
+    let mjson = bc_engine.measure_json(st.session, .None)
+    let jb = bc_mcp_proto.JsonBuf.with_capacity(mjson.len() + 512)
+    jb.push_raw("{\"ok\":true,\"conjure_mode\":")
+    jb.push_bool(enable)
+    jb.push_raw(",\"text_only\":")
+    jb.push_bool(text_only)
+    jb.push_raw(",\"active_tool_count\":")
+    jb.push_u64(active_defs.len())
+    jb.push_raw(",\"active_tools\":[")
+    for i in 0..active_defs.len() {
+        if i > 0 { jb.push_byte(',') }
+        jb.push_str_lit(active_defs[i].name)
+    }
+    jb.push_raw("],\"workflow\":")
+    jb.push_str_lit(server_instructions(st.options))
+    jb.push_raw(",\"current_measurements\":")
+    jb.push_raw(mjson)
+    jb.push_byte('}')
+
+    let out = make_reply(st.options, jb.finish(), false)
+    if enable && !text_only {
+        let png = render_conjure_iso_png(st.session)
+        attach_png_block(mut out, png.view_of())
+    }
+    out
+}
+
+priv fn tool_skill_reference(opts: McpOptions, cur: std.json.Cursor) -> bc_mcp_proto.ToolReply {
+    let name_opt: Option<str> = if bc_engine.param_opt_str(cur, "skill") is .Some(s) {
+        .Some(s)
+    } else {
+        bc_engine.param_opt_str(cur, "name")
+    }
+    let file_opt = bc_engine.param_opt_str(cur, "file")
+
+    match name_opt {
+        .None => {
+            let skills = bc_catalog.all_skills()
+            let jb = bc_mcp_proto.JsonBuf.with_capacity(skills.len() * 140 + 48)
+            jb.push_raw("{\"ok\":true,\"skills\":[")
+            for i in 0..skills.len() {
+                if i > 0 { jb.push_byte(',') }
+                jb.push_raw("{\"name\":")
+                jb.push_str_lit(skills[i].name)
+                jb.push_raw(",\"file\":")
+                jb.push_str_lit(skills[i].file)
+                jb.push_raw(",\"summary\":")
+                jb.push_str_lit(skills[i].summary)
+                jb.push_byte('}')
+            }
+            jb.push_raw("]}")
+            make_reply(opts, jb.finish(), false)
+        }
+        .Some(sname) => {
+            if sname.trim_view().is_empty() {
+                let skills = bc_catalog.all_skills()
+                let jb = bc_mcp_proto.JsonBuf.with_capacity(skills.len() * 140 + 48)
+                jb.push_raw("{\"ok\":true,\"skills\":[")
+                for i in 0..skills.len() {
+                    if i > 0 { jb.push_byte(',') }
+                    jb.push_raw("{\"name\":")
+                    jb.push_str_lit(skills[i].name)
+                    jb.push_raw(",\"file\":")
+                    jb.push_str_lit(skills[i].file)
+                    jb.push_raw(",\"summary\":")
+                    jb.push_str_lit(skills[i].summary)
+                    jb.push_byte('}')
+                }
+                jb.push_raw("]}")
+                return make_reply(opts, jb.finish(), false)
+            }
+            let .Some(doc) = bc_catalog.find_skill(sname, file_opt) else {
+                return make_error_reply(opts, "skill_reference: unknown skill `$sname`")
+            }
+            let jb = bc_mcp_proto.JsonBuf.with_capacity(doc.body.len() + 160)
+            jb.push_raw("{\"ok\":true,\"name\":")
+            jb.push_str_lit(doc.name)
+            jb.push_raw(",\"file\":")
+            jb.push_str_lit(doc.file)
+            jb.push_raw(",\"summary\":")
+            jb.push_str_lit(doc.summary)
+            jb.push_raw(",\"body\":")
+            jb.push_str_lit(doc.body)
+            jb.push_byte('}')
+            make_reply(opts, jb.finish(), false)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Session, Desktop, Assistant, and Lifecycle Tools
+// ---------------------------------------------------------------------------
+
+priv fn tool_documents(mut st: McpServerState, cur: std.json.Cursor) -> bc_mcp_proto.ToolReply {
+    let action = bc_catalog.to_ascii_lower(bc_engine.param_str(cur, "action", "list").trim())
+    match action {
+        "new" => {
+            let title = bc_engine.param_str(cur, "title", bc_engine.param_str(cur, "name", "Untitled"))
+            let tid = st.session.new_tab(title)
+            let jb = bc_mcp_proto.JsonBuf.with_capacity(96)
+            jb.push_raw("{\"ok\":true,\"action\":\"new\",\"tab_id\":")
+            jb.push_u64(tid)
+            jb.push_raw(",\"title\":")
+            jb.push_str_lit(title)
+            jb.push_byte('}')
+            make_reply(st.options, jb.finish(), false)
+        }
+        "switch" | "activate" => {
+            let .Some(tid) = bc_engine.param_opt_u64(cur, "id") else {
+                return make_error_reply(st.options, "documents: `id` is required for action `$action`")
+            }
+            if !st.session.switch_tab(tid) {
+                return make_error_reply(st.options, "documents: tab id $tid not found")
+            }
+            make_reply(st.options, "{\"ok\":true,\"action\":\"switch\",\"active_tab_id\":$tid}", false)
+        }
+        "close" => {
+            let tid = bc_engine.param_opt_u64(cur, "id") ?? (
+                if !st.session.tabs.is_empty() {
+                    st.session.tabs[bc_engine.active_tab_index(st.session)].id
+                } else {
+                    0u64
+                }
+            )
+            if !st.session.close_tab(tid) {
+                return make_error_reply(st.options, "documents: tab id $tid not found")
+            }
+            make_reply(st.options, "{\"ok\":true,\"action\":\"close\",\"closed_id\":$tid,\"tab_count\":${st.session.tabs.len()}}", false)
+        }
+        _ => {
+            let active_idx = bc_engine.active_tab_index(st.session)
+            let jb = bc_mcp_proto.JsonBuf.with_capacity(st.session.tabs.len() * 96 + 64)
+            jb.push_raw("{\"ok\":true,\"active_index\":")
+            jb.push_u64(active_idx)
+            jb.push_raw(",\"documents\":[")
+            for i in 0..st.session.tabs.len() {
+                if i > 0 { jb.push_byte(',') }
+                let tab = st.session.tabs[i]
+                jb.push_raw("{\"id\":")
+                jb.push_u64(tab.id)
+                jb.push_raw(",\"title\":")
+                jb.push_str_lit(tab.title)
+                jb.push_raw(",\"active\":")
+                jb.push_bool(i == active_idx)
+                jb.push_raw(",\"bodies\":")
+                jb.push_u64(tab.doc.bodies.len())
+                jb.push_raw(",\"dirty\":")
+                jb.push_bool(tab.doc.dirty)
+                jb.push_byte('}')
+            }
+            jb.push_raw("]}")
+            make_reply(st.options, jb.finish(), false)
+        }
+    }
+}
+
+priv fn tool_preferences(mut st: McpServerState, cur: std.json.Cursor) -> bc_mcp_proto.ToolReply {
+    let action = bc_catalog.to_ascii_lower(bc_engine.param_str(cur, "action", "list").trim())
+    match action {
+        "get" => {
+            let key = bc_engine.param_str(cur, "key", "")
+            if key.is_empty() {
+                return make_error_reply(st.options, "preferences: `key` is required for get")
+            }
+            let jb = bc_mcp_proto.JsonBuf.with_capacity(96)
+            jb.push_raw("{\"ok\":true,\"key\":")
+            jb.push_str_lit(key)
+            jb.push_raw(",\"value\":")
+            match st.session.preferences.get_view(key) {
+                .Some(v) => jb.push_str_lit(v)
+                .None => jb.push_null()
+            }
+            jb.push_byte('}')
+            make_reply(st.options, jb.finish(), false)
+        }
+        "set" => {
+            let key = bc_engine.param_str(cur, "key", "")
+            if key.is_empty() || key.starts_with("__bc_mcp_") {
+                return make_error_reply(st.options, "preferences: invalid or reserved preference key")
+            }
+            let val = bc_engine.param_opt_expr(cur, "value") ?? bc_engine.param_str(cur, "value", "")
+            st.session.preferences.insert(key.clone(), val.clone())
+            let jb = bc_mcp_proto.JsonBuf.with_capacity(96)
+            jb.push_raw("{\"ok\":true,\"key\":")
+            jb.push_str_lit(key)
+            jb.push_raw(",\"value\":")
+            jb.push_str_lit(val)
+            jb.push_byte('}')
+            make_reply(st.options, jb.finish(), false)
+        }
+        "delete" | "remove" => {
+            let key = bc_engine.param_str(cur, "key", "")
+            let _ = st.session.preferences.remove(key)
+            let jb = bc_mcp_proto.JsonBuf.with_capacity(64)
+            jb.push_raw("{\"ok\":true,\"removed\":")
+            jb.push_str_lit(key)
+            jb.push_byte('}')
+            make_reply(st.options, jb.finish(), false)
+        }
+        _ => {
+            let jb = bc_mcp_proto.JsonBuf.with_capacity(256)
+            jb.push_raw("{\"ok\":true,\"preferences\":{")
+            let first = true
+            st.session.preferences.for_each { k, v =>
+                if !k.starts_with("__bc_mcp_") {
+                    if !first { jb.push_byte(',') }
+                    first = false
+                    jb.push_key(k)
+                    jb.push_str_lit(v)
+                }
+            }
+            jb.push_raw("},\"mcp_options\":{\"compact\":")
+            jb.push_bool(st.options.compact)
+            jb.push_raw(",\"step_mode\":")
+            jb.push_bool(st.options.step_mode)
+            jb.push_raw(",\"conjure\":")
+            jb.push_bool(st.options.conjure)
+            jb.push_raw(",\"conjure_text_only\":")
+            jb.push_bool(st.options.conjure_text_only)
+            jb.push_raw("}}")
+            make_reply(st.options, jb.finish(), false)
+        }
+    }
+}
+
+priv fn tool_agent_cursor(mut st: McpServerState, cur: std.json.Cursor) -> bc_mcp_proto.ToolReply {
+    let action_opt = bc_engine.param_opt_str(cur, "action")
+    let action = match action_opt {
+        .Some(a) => bc_catalog.to_ascii_lower(a.trim())
+        .None => {
+            let has_pos = bc_engine.param_opt_vec3(cur, "position").is_some()
+                || bc_engine.param_opt_vec3(cur, "pos").is_some()
+                || bc_engine.param_opt_f64(cur, "x").is_some()
+            if has_pos { "set" } else { "get" }
+        }
+    }
+
+    match action {
+        "clear" | "hide" => {
+            st.agent_cursor_pos = .None
+            make_reply(st.options, "{\"ok\":true,\"visible\":false,\"position\":null}", false)
+        }
+        "set" => {
+            let p_opt: Option<bc_math.Vec3> = if bc_engine.param_opt_vec3(cur, "position") is .Some(v) {
+                .Some(v)
+            } else {
+                bc_engine.param_opt_vec3(cur, "pos")
+            }
+            let pos = match p_opt {
+                .Some(v) => v
+                .None => {
+                    let ox = bc_engine.param_opt_f64(cur, "x")
+                    let oy = bc_engine.param_opt_f64(cur, "y")
+                    let oz = bc_engine.param_opt_f64(cur, "z")
+                    if ox.is_none() && oy.is_none() && oz.is_none() {
+                        return make_error_reply(st.options, "agent_cursor: `position` or x/y/z required for set")
+                    }
+                    bc_math.Vec3.new(ox ?? 0.0, oy ?? 0.0, oz ?? 0.0)
+                }
+            }
+            st.agent_cursor_pos = .Some(pos)
+            let jb = bc_mcp_proto.JsonBuf.with_capacity(96)
+            jb.push_raw("{\"ok\":true,\"visible\":true,\"position\":[")
+            jb.push_f64(pos.x); jb.push_byte(',')
+            jb.push_f64(pos.y); jb.push_byte(',')
+            jb.push_f64(pos.z)
+            jb.push_raw("]}")
+            make_reply(st.options, jb.finish(), false)
+        }
+        _ => {
+            let jb = bc_mcp_proto.JsonBuf.with_capacity(96)
+            jb.push_raw("{\"ok\":true,\"visible\":")
+            match st.agent_cursor_pos {
+                .Some(pos) => {
+                    jb.push_raw("true,\"position\":[")
+                    jb.push_f64(pos.x); jb.push_byte(',')
+                    jb.push_f64(pos.y); jb.push_byte(',')
+                    jb.push_f64(pos.z)
+                    jb.push_raw("]}")
+                }
+                .None => jb.push_raw("false,\"position\":null}")
+            }
+            make_reply(st.options, jb.finish(), false)
+        }
+    }
+}
+
+priv fn tool_assistant_list(st: McpServerState) -> bc_mcp_proto.ToolReply {
+    let jb = bc_mcp_proto.JsonBuf.with_capacity(st.session.tabs.len() * 80 + 48)
+    jb.push_raw("{\"ok\":true,\"assistants\":[")
+    for i in 0..st.session.tabs.len() {
+        if i > 0 { jb.push_byte(',') }
+        let tab = st.session.tabs[i]
+        jb.push_raw("{\"tab_id\":")
+        jb.push_u64(tab.id)
+        jb.push_raw(",\"title\":")
+        jb.push_str_lit(tab.title)
+        jb.push_raw(",\"message_count\":")
+        jb.push_u64(tab.assistant_messages.len())
+        jb.push_raw(",\"busy\":false}")
+    }
+    jb.push_raw("]}")
+    make_reply(st.options, jb.finish(), false)
+}
+
+priv fn tool_assistant_read(st: McpServerState, cur: std.json.Cursor) -> bc_mcp_proto.ToolReply {
+    let idx = match resolve_tab_index(st.session, bc_engine.param_opt_u64(cur, "tab_id")) {
+        .Ok(i) => i
+        .Err(e) => return make_error_reply(st.options, "assistant_read: $e")
+    }
+    let tab = st.session.tabs[idx]
+    let total = tab.assistant_messages.len()
+    let since = bc_engine.param_u64(cur, "since", 0u64)
+    let start = if since > total { total } else { since }
+    let end = match bc_engine.param_opt_u64(cur, "limit") {
+        .Some(lim) => if start + lim > total { total } else { start + lim }
+        .None => total
+    }
+
+    let jb = bc_mcp_proto.JsonBuf.with_capacity((end - start) * 96 + 64)
+    jb.push_raw("{\"ok\":true,\"tab_id\":")
+    jb.push_u64(tab.id)
+    jb.push_raw(",\"total\":")
+    jb.push_u64(total)
+    jb.push_raw(",\"messages\":[")
+    for i in start..end {
+        if i > start { jb.push_byte(',') }
+        let (role, content) = tab.assistant_messages[i]
+        jb.push_raw("{\"index\":")
+        jb.push_u64(i)
+        jb.push_raw(",\"role\":")
+        jb.push_str_lit(role)
+        jb.push_raw(",\"content\":")
+        jb.push_str_lit(content)
+        jb.push_byte('}')
+    }
+    jb.push_raw("]}")
+    make_reply(st.options, jb.finish(), false)
+}
+
+priv fn tool_assistant_send(mut st: McpServerState, cur: std.json.Cursor) -> bc_mcp_proto.ToolReply {
+    let msg = bc_engine.param_opt_str(cur, "message") ?? bc_engine.param_opt_str(cur, "prompt") ?? ""
+    if msg.trim_view().is_empty() {
+        return make_error_reply(st.options, "assistant_send: `message` is required")
+    }
+    let idx = match resolve_tab_index(st.session, bc_engine.param_opt_u64(cur, "tab_id")) {
+        .Ok(i) => i
+        .Err(e) => return make_error_reply(st.options, "assistant_send: $e")
+    }
+    st.session.tabs[idx].assistant_messages.push(("user", msg.clone()))
+    let count = st.session.tabs[idx].assistant_messages.len()
+    let tid = st.session.tabs[idx].id
+    let jb = bc_mcp_proto.JsonBuf.with_capacity(96)
+    jb.push_raw("{\"ok\":true,\"tab_id\":")
+    jb.push_u64(tid)
+    jb.push_raw(",\"message_count\":")
+    jb.push_u64(count)
+    jb.push_raw(",\"accepted\":true}")
+    make_reply(st.options, jb.finish(), false)
+}
+
+priv fn tool_assistant_stop(st: McpServerState, cur: std.json.Cursor) -> bc_mcp_proto.ToolReply {
+    let idx = match resolve_tab_index(st.session, bc_engine.param_opt_u64(cur, "tab_id")) {
+        .Ok(i) => i
+        .Err(e) => return make_error_reply(st.options, "assistant_stop: $e")
+    }
+    let tid = st.session.tabs[idx].id
+    make_reply(st.options, "{\"ok\":true,\"tab_id\":$tid,\"stopped\":true,\"busy\":false}", false)
+}
+
+priv fn tool_assistant_reset(mut st: McpServerState, cur: std.json.Cursor) -> bc_mcp_proto.ToolReply {
+    let idx = match resolve_tab_index(st.session, bc_engine.param_opt_u64(cur, "tab_id")) {
+        .Ok(i) => i
+        .Err(e) => return make_error_reply(st.options, "assistant_reset: $e")
+    }
+    let cleared = st.session.tabs[idx].assistant_messages.len()
+    st.session.tabs[idx].assistant_messages.clear()
+    let tid = st.session.tabs[idx].id
+    make_reply(st.options, "{\"ok\":true,\"tab_id\":$tid,\"cleared\":$cleared}", false)
+}
+
+priv fn tool_assistant_wait(st: McpServerState, cur: std.json.Cursor) -> bc_mcp_proto.ToolReply {
+    let idx = match resolve_tab_index(st.session, bc_engine.param_opt_u64(cur, "tab_id")) {
+        .Ok(i) => i
+        .Err(e) => return make_error_reply(st.options, "assistant_wait: $e")
+    }
+    let tid = st.session.tabs[idx].id
+    let cnt = st.session.tabs[idx].assistant_messages.len()
+    make_reply(st.options, "{\"ok\":true,\"tab_id\":$tid,\"done\":true,\"busy\":false,\"message_count\":$cnt}", false)
+}
+
+priv fn tool_crash_reports(st: McpServerState, cur: std.json.Cursor) -> bc_mcp_proto.ToolReply {
+    if bc_engine.param_opt_u64(cur, "id") is .Some(idx) {
+        if idx >= st.crash_reports.len() {
+            return make_error_reply(st.options, "crash_reports: report id $idx not found")
+        }
+        let jb = bc_mcp_proto.JsonBuf.with_capacity(st.crash_reports[idx].len() + 48)
+        jb.push_raw("{\"ok\":true,\"id\":")
+        jb.push_u64(idx)
+        jb.push_raw(",\"report\":")
+        jb.push_str_lit(st.crash_reports[idx])
+        jb.push_byte('}')
+        return make_reply(st.options, jb.finish(), false)
+    }
+    let total = st.crash_reports.len()
+    let limit = match bc_engine.param_opt_u64(cur, "limit") {
+        .Some(l) => if l < total { l } else { total }
+        .None => total
+    }
+    let jb = bc_mcp_proto.JsonBuf.with_capacity(limit * 64 + 64)
+    jb.push_raw("{\"ok\":true,\"count\":")
+    jb.push_u64(total)
+    jb.push_raw(",\"reports\":[")
+    for i in 0..limit {
+        if i > 0 { jb.push_byte(',') }
+        jb.push_raw("{\"id\":")
+        jb.push_u64(i)
+        jb.push_raw(",\"summary\":")
+        jb.push_str_lit(st.crash_reports[i])
+        jb.push_byte('}')
+    }
+    jb.push_raw("]}")
+    make_reply(st.options, jb.finish(), false)
+}
+
+priv fn tool_cancel(st: McpServerState, cur: std.json.Cursor) -> bc_mcp_proto.ToolReply {
+    let rid = bc_engine.param_opt_id(cur, "id") ?? bc_engine.param_opt_id(cur, "request_id") ?? ""
+    let jb = bc_mcp_proto.JsonBuf.with_capacity(64 + rid.len())
+    jb.push_raw("{\"ok\":true,\"cancelled\":true,\"id\":")
+    if rid.is_empty() {
+        jb.push_null()
+    } else {
+        jb.push_str_lit(rid)
+    }
+    jb.push_byte('}')
+    make_reply(st.options, jb.finish(), false)
+}
+
+// ---------------------------------------------------------------------------
+// Top-Level 42-Tool Dispatcher
+// ---------------------------------------------------------------------------
+
+/// Dispatches any of the 42 BloodCraft MCP tools by `name` with JSON object `args_json`.
+///
+/// Every tool answers when invoked by name regardless of whether `tools/list` currently
+/// advertises `CORE_TOOLS` (11), `CONJURE_TOOLS` (19), or all 42 tools.
+pub fn dispatch_tool(
+    mut st: McpServerState,
+    name: str,
+    args_json: str,
+) -> bc_mcp_proto.ToolReply needs { std.sys.Fs } {
+    let cur = match try bc_engine.parse_params(args_json) {
+        .Ok(c) => c
+        .Err(e) => return make_error_reply(st.options, "invalid tool arguments: ${e.message}")
+    }
+
+    match name {
+        "version" => tool_version(st.options)
+        "find_commands" => tool_find_commands(st.options, cur)
+        "list_commands" => tool_list_commands(st.options, cur)
+        "describe_command" => tool_describe_command(st.options, cur)
+        "call_command" => tool_call_command(mut st, cur, false)
+        "execute" => tool_call_command(mut st, cur, true)
+        "batch" => tool_batch(mut st, cur)
+        "run_script" => tool_run_script(mut st, cur)
+        "inspect_design" => tool_inspect_design(st, cur)
+        "measure" => tool_measure(st, cur)
+        "body_topology" => tool_body_topology(st, cur)
+        "set_parameter" => tool_set_parameter(mut st, cur)
+        "check_parameters" => tool_check_parameters(mut st, cur)
+        "screenshot" => tool_screenshot(mut st, cur)
+        "capture_views" => tool_capture_views(mut st, cur)
+        "cross_section" => tool_cross_section(mut st, cur)
+        "compare_picture" => tool_compare_picture(st, cur)
+        "export" => tool_export(st, cur)
+        "finalize_part" => tool_finalize_part(mut st, cur)
+        "open" => tool_open(mut st, cur)
+        "save" => tool_save(mut st, cur)
+        "new_design" => tool_new_design(mut st, cur)
+        "undo" => tool_undo_redo(mut st, "edit.undo", cur)
+        "redo" => tool_undo_redo(mut st, "edit.redo", cur)
+        "checkpoint" => tool_checkpoint(mut st, cur)
+        "restore_checkpoint" => tool_restore_checkpoint(mut st, cur)
+        "conjure_mode" => tool_conjure_mode(mut st, cur)
+        "skill_reference" => tool_skill_reference(st.options, cur)
+        "documents" => tool_documents(mut st, cur)
+        "preferences" => tool_preferences(mut st, cur)
+        "agent_cursor" => tool_agent_cursor(mut st, cur)
+        "assistant_list" => tool_assistant_list(st)
+        "assistant_read" => tool_assistant_read(st, cur)
+        "assistant_send" => tool_assistant_send(mut st, cur)
+        "assistant_stop" => tool_assistant_stop(st, cur)
+        "assistant_reset" => tool_assistant_reset(mut st, cur)
+        "assistant_wait" => tool_assistant_wait(st, cur)
+        "running" => make_reply(st.options, "{\"ok\":true,\"running\":[],\"count\":0,\"mode\":\"headless\"}", false)
+        "pending" => make_reply(st.options, "{\"ok\":true,\"pending\":null,\"done\":true,\"note\":\"nothing is running\"}", false)
+        "cancel" => tool_cancel(st, cur)
+        "crash_reports" => tool_crash_reports(st, cur)
+        "quit_app" => {
+            st.quit_requested = true
+            make_reply(st.options, "{\"ok\":true,\"quit_requested\":true}", false)
+        }
+        _ => make_error_reply(st.options, "unknown tool: `$name`")
+    }
+}

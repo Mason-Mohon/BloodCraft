@@ -1,0 +1,1108 @@
+/// BloodCraft performance and parity benchmark harness.
+namespace bloodcraft_bench
+
+/// Error raised when a benchmark workload or geometric check fails.
+@derive(Eq, Show)
+pub struct BenchError {
+    pub workload: str
+    pub message: str
+}
+
+/// Constructs a `BenchError`.
+pub fn BenchError.new(workload: str, message: str) -> BenchError {
+    BenchError { workload: workload.clone(), message: message.clone() }
+}
+
+/// Timing and verification summary for one benchmark workload.
+pub struct BenchResult {
+    pub name: str
+    pub iterations: u64
+    pub total_ms: f64
+    pub per_iter_ms: f64
+    pub verified: bool
+}
+
+/// Timing and geometry summary for the `--compare-workload` enclosure script.
+pub struct CompareResult {
+    pub name: str
+    pub body_count: u64
+    pub face_count: u64
+    pub volume_mm3: f64
+    pub bbox_min: bc_math.Vec3
+    pub bbox_max: bc_math.Vec3
+    pub wall_ms: f64
+    pub verified: bool
+}
+
+// ---------------------------------------------------------------------------
+// Internal Verification Helpers
+// ---------------------------------------------------------------------------
+
+priv fn require_ok(workload: str, cond: bool, message: str) fails { BenchError } {
+    if !cond {
+        fail BenchError.new(workload, message)
+    }
+}
+
+priv fn require_reply(workload: str, reply: bc_engine.CommandReply, step: str) fails { BenchError } {
+    if !reply.ok {
+        let detail = reply.error ?? reply.result_json
+        fail BenchError.new(workload, "$step failed: $detail")
+    }
+}
+
+priv fn has_png_magic(bytes: [u8]) -> bool {
+    bytes.len() >= 8
+        && bytes[0] == 0x89u8
+        && bytes[1] == 0x50u8
+        && bytes[2] == 0x4eu8
+        && bytes[3] == 0x47u8
+        && bytes[4] == 0x0du8
+        && bytes[5] == 0x0au8
+        && bytes[6] == 0x1au8
+        && bytes[7] == 0x0au8
+}
+
+priv fn has_pdf14_magic(bytes: [u8]) -> bool {
+    bytes.len() >= 8
+        && bytes[0] == '%'
+        && bytes[1] == 'P'
+        && bytes[2] == 'D'
+        && bytes[3] == 'F'
+        && bytes[4] == '-'
+        && bytes[5] == '1'
+        && bytes[6] == '.'
+        && bytes[7] == '4'
+}
+
+priv fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let bytes: [u8] = s
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_byte(' ')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn push_f64_fixed(mut out: std.bytes.Bytes, val: f64, decimals: u64) {
+    let clean = if std.f64.is_finite(val) { val } else { 0.0 }
+    out.push_str(std.text.fmt_f64_fixed(clean, decimals))
+}
+
+priv fn build_multi_feature_plate() -> bc_brep.Solid fails { BenchError } {
+    let rect = bc_brep.Profile2D.rect(0.0, 0.0, 60.0, 40.0)
+    let hole_l = bc_brep.Profile2D.circle(-15.0, 0.0, 5.0, 24)
+    let hole_r = bc_brep.Profile2D.circle(15.0, 0.0, 5.0, 24)
+    let prof = bc_brep.Profile2D.new(rect.outer, [hole_l.outer, hole_r.outer])
+    try {
+        bc_brep.extrude_profile("MountingPlate", bc_math.Plane.xy(), prof, 10.0, 0.0, 0.0, .None)?
+    } catch {
+        e => fail BenchError.new("plate_builder", e.message)
+    }
+}
+
+priv fn build_render_scene_session(workload: str) -> bc_engine.Session fails { BenchError } {
+    let s = bc_engine.Session.new()
+    require_reply(
+        workload,
+        bc_engine.execute(mut s, "solid.box", "{\"name\":\"Chassis\",\"length\":60,\"width\":40,\"height\":18}", false),
+        "solid.box",
+    )?
+    require_reply(
+        workload,
+        bc_engine.execute(mut s, "solid.cylinder", "{\"name\":\"Boss\",\"radius\":9,\"height\":14,\"base\":[30,20,18]}", false),
+        "solid.cylinder",
+    )?
+    require_reply(
+        workload,
+        bc_engine.execute(mut s, "appearance.assign", "{\"bodies\":[\"Chassis\"],\"color\":\"#2d6cdf\",\"opacity\":1.0,\"pbr\":{\"metallic\":0.6,\"roughness\":0.32}}", false),
+        "appearance.assign chassis",
+    )?
+    require_reply(
+        workload,
+        bc_engine.execute(mut s, "appearance.assign", "{\"bodies\":[\"Boss\"],\"color\":\"#d4a648\",\"opacity\":1.0,\"pbr\":{\"metallic\":0.9,\"roughness\":0.22}}", false),
+        "appearance.assign boss",
+    )?
+    s
+}
+
+// ---------------------------------------------------------------------------
+// Minimal Wasm MVP Encoder for Sandboxed Plugin Benchmark
+// ---------------------------------------------------------------------------
+
+priv fn wasm_put_uleb(mut b: Vec<u8>, v: u64) {
+    let x: u64 = v
+    loop {
+        let byte: u8 = (x & 0x7fu64).to_u8()
+        x >>= 7
+        if x == 0 {
+            b.push(byte)
+            return
+        }
+        b.push(byte | 0x80u8)
+    }
+}
+
+priv fn wasm_put_sleb32(mut b: Vec<u8>, value: i32) {
+    let v: i32 = value
+    loop {
+        let byte: u8 = (v.to_u32() & 0x7fu32).to_u8()
+        let sign: bool = (byte & 0x40u8) != 0
+        v >>= 7
+        if (v == 0 && !sign) || (v == -1i32 && sign) {
+            b.push(byte)
+            return
+        }
+        b.push(byte | 0x80u8)
+    }
+}
+
+priv fn wasm_emit_section(mut out: Vec<u8>, id: u8, payload: Vec<u8>) {
+    out.push(id)
+    wasm_put_uleb(mut out, payload.len())
+    out.push_bytes(payload.view_of())
+}
+
+priv fn wasm_put_name(mut b: Vec<u8>, s: str) {
+    wasm_put_uleb(mut b, s.len())
+    b.push_str(s)
+}
+
+/// Builds a valid Wasm MVP module that emits a host CAD command JSON payload.
+priv fn build_wasm_host_emit_module(payload: str) -> Vec<u8> {
+    let out: Vec<u8> = [0u8, 0x61u8, 0x73u8, 0x6du8, 1u8, 0u8, 0u8, 0u8]
+
+    let types: Vec<u8> = []
+    wasm_put_uleb(mut types, 2)
+    types.push(0x60u8)
+    wasm_put_uleb(mut types, 2)
+    types.push(0x7fu8)
+    types.push(0x7fu8)
+    wasm_put_uleb(mut types, 0)
+    types.push(0x60u8)
+    wasm_put_uleb(mut types, 0)
+    wasm_put_uleb(mut types, 0)
+    wasm_emit_section(mut out, 1u8, types)
+
+    let imports: Vec<u8> = []
+    wasm_put_uleb(mut imports, 1)
+    wasm_put_name(mut imports, "env")
+    wasm_put_name(mut imports, "host_emit_command")
+    imports.push(0u8)
+    wasm_put_uleb(mut imports, 0)
+    wasm_emit_section(mut out, 2u8, imports)
+
+    let funcs: Vec<u8> = []
+    wasm_put_uleb(mut funcs, 1)
+    wasm_put_uleb(mut funcs, 1)
+    wasm_emit_section(mut out, 3u8, funcs)
+
+    let mem: Vec<u8> = []
+    wasm_put_uleb(mut mem, 1)
+    mem.push(0u8)
+    wasm_put_uleb(mut mem, 1)
+    wasm_emit_section(mut out, 5u8, mem)
+
+    let exports: Vec<u8> = []
+    wasm_put_uleb(mut exports, 1)
+    wasm_put_name(mut exports, "run")
+    exports.push(0u8)
+    wasm_put_uleb(mut exports, 1)
+    wasm_emit_section(mut out, 7u8, exports)
+
+    let body: Vec<u8> = []
+    wasm_put_uleb(mut body, 0)
+    body.push(0x41u8)
+    wasm_put_sleb32(mut body, 0i32)
+    body.push(0x41u8)
+    wasm_put_sleb32(mut body, payload.len().to_i32())
+    body.push(0x10u8)
+    wasm_put_uleb(mut body, 0)
+    body.push(0x0bu8)
+
+    let code: Vec<u8> = []
+    wasm_put_uleb(mut code, 1)
+    wasm_put_uleb(mut code, body.len())
+    code.push_bytes(body.view_of())
+    wasm_emit_section(mut out, 10u8, code)
+
+    let data: Vec<u8> = []
+    wasm_put_uleb(mut data, 1)
+    wasm_put_uleb(mut data, 0)
+    data.push(0x41u8)
+    wasm_put_sleb32(mut data, 0i32)
+    data.push(0x0bu8)
+    wasm_put_uleb(mut data, payload.len())
+    data.push_str(payload)
+    wasm_emit_section(mut out, 11u8, data)
+
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 10 Real End-to-End CAD Workloads
+// ---------------------------------------------------------------------------
+
+priv fn push_doc_feature(mut doc: bc_doc.Document, fname: str, move kind: bc_doc.FeatureKind, body_name: str) {
+    let fid = doc.alloc_id()
+    doc.features.push(bc_doc.Feature {
+        id: fid
+        name: fname.clone()
+        kind: move kind
+        body_name: body_name.clone()
+        suppressed: false
+        status: .Ok
+        error_msg: ""
+        produced_bodies: []
+    })
+}
+
+/// Workload 1: Parametric box (`L=80, W=50, H=24`), fillet 4 edges, shell 2.5 mm,
+/// drill 4 M5 holes, perturb `L=100`, and rebuild.
+pub fn workload_parametric_box_rebuild() -> u64 fails { BenchError } {
+    let w = "parametric_box_rebuild"
+    let doc = bc_doc.Document.new("ParametricEnclosure")
+    try {
+        doc.add_param("L", "80", .Length, "length")?
+        doc.add_param("W", "50", .Length, "width")?
+        doc.add_param("H", "24", .Length, "height")?
+        doc.add_param("wall", "2.5", .Length, "wall thickness")?
+    } catch {
+        e => fail BenchError.new(w, e.message)
+    }
+
+    push_doc_feature(
+        mut doc,
+        "BaseBox",
+        move bc_doc.FeatureKind.Box {
+            length_expr: "L"
+            width_expr: "W"
+            height_expr: "H"
+            origin: bc_math.Vec3.new(0.0, 0.0, 12.0)
+            centered: true
+            op: .NewBody
+            target_body: .None
+        },
+        "Enclosure",
+    )
+    push_doc_feature(
+        mut doc,
+        "CornerFillets",
+        move bc_doc.FeatureKind.Fillet {
+            target_body: "Enclosure"
+            edge_picks: [
+                bc_math.Vec3.new(-60.0, -35.0, 12.0),
+                bc_math.Vec3.new(60.0, -35.0, 12.0),
+                bc_math.Vec3.new(60.0, 35.0, 12.0),
+                bc_math.Vec3.new(-60.0, 35.0, 12.0),
+            ]
+            radius_expr: "3"
+        },
+        "Enclosure",
+    )
+    push_doc_feature(
+        mut doc,
+        "TopShell",
+        move bc_doc.FeatureKind.Shell {
+            target_body: "Enclosure"
+            open_face_picks: [bc_math.Vec3.new(0.0, 0.0, 40.0)]
+            thickness_expr: "wall"
+            outward: true
+        },
+        "Enclosure",
+    )
+
+    let holes: [(f64, f64); 4] = [
+        (-28.0, -15.0),
+        (28.0, -15.0),
+        (28.0, 15.0),
+        (-28.0, 15.0),
+    ]
+    for i in 0..4u64 {
+        let (hx, hy) = holes[i]
+        push_doc_feature(
+            mut doc,
+            "HoleM5_$i",
+            move bc_doc.FeatureKind.Hole {
+                target_body: "Enclosure"
+                origin: bc_math.Vec3.new(hx, hy, 1.0)
+                axis: bc_math.Vec3.new(0.0, 0.0, -1.0)
+                dia_expr: ""
+                depth_expr: ""
+                through_all: true
+                standard: "M5"
+                cbore_dia_expr: ""
+                cbore_depth_expr: ""
+                csink_dia_expr: ""
+                csink_angle_deg: 0.0
+            },
+            "Enclosure",
+        )
+    }
+
+    let rep1 = bc_doc.rebuild(mut doc)
+    if rep1.features_failed > 0 || rep1.body_count != 1 {
+        let emsg = if !rep1.errors.is_empty() { rep1.errors[0].1 } else { "unknown" }
+        fail BenchError.new(w, "initial parametric build failed: $emsg")
+    }
+    let vol_initial = doc.body_volume("Enclosure") ?? 0.0
+    require_ok(w, vol_initial > 10000.0 && vol_initial < 80.0 * 50.0 * 24.0, "initial shelled+holed volume ($vol_initial) out of range")?
+    let .Some(b1) = doc.find_body("Enclosure") else {
+        fail BenchError.new(w, "Enclosure body missing after initial build")
+    }
+    let aabb1 = b1.solid.aabb()
+    require_ok(w, bc_math.approx_f64(aabb1.max.x - aabb1.min.x, 85.0, 0.5), "initial outer length is not 85 mm")?
+
+    try {
+        doc.set_param("L", "100")?
+    } catch {
+        e => fail BenchError.new(w, e.message)
+    }
+    let rep2 = bc_doc.rebuild(mut doc)
+    if rep2.features_failed > 0 || rep2.body_count != 1 {
+        let fid_err = if !rep2.errors.is_empty() { rep2.errors[0].0 } else { 0u64 }
+        let emsg = if !rep2.errors.is_empty() { rep2.errors[0].1 } else { "unknown" }
+        fail BenchError.new(w, "perturbed L=100 rebuild failed (feat $fid_err): $emsg")
+    }
+    let vol_rebuilt = doc.body_volume("Enclosure") ?? 0.0
+    require_ok(w, vol_rebuilt > vol_initial + 2000.0, "rebuilt volume ($vol_rebuilt) did not increase over initial ($vol_initial)")?
+
+    let .Some(body) = doc.find_body("Enclosure") else {
+        fail BenchError.new(w, "Enclosure body missing after rebuild")
+    }
+    let aabb2 = body.solid.aabb()
+    require_ok(w, bc_math.approx_f64(aabb2.max.x - aabb2.min.x, 105.0, 0.5), "rebuilt outer length is not 105 mm")?
+    require_ok(w, body.solid.faces.len() >= 10 && body.solid.mesh.tri_count() > 20, "rebuilt solid topology invalid")?
+
+    vol_rebuilt.to_u64() + body.solid.faces.len()
+}
+
+/// Workload 2: Constrained parametric 2D rectangle and circle with tangent,
+/// distance, and fix constraints solved by LM + QR DOF to `dof == 0`.
+pub fn workload_sketch_lm_qr_solve() -> u64 fails { BenchError } {
+    let w = "sketch_lm_qr_solve"
+    let sk = bc_sketch.Sketch.new(1u64, "ParametricPlate", bc_math.Plane.xy())
+    let params = bc_expr.ParamTable.new()
+    try {
+        params.add("W", "60 mm", .Length, "")?
+        params.add("H", "40 mm", .Length, "")?
+        params.add("R", "8 mm", .Length, "")?
+        params.add("D", "17 mm", .Length, "")?
+    } catch {
+        e => fail BenchError.new(w, e.message)
+    }
+
+    let rect = try {
+        sk.add_rectangle_two_point(bc_math.Vec2.new(2.5, -1.5), bc_math.Vec2.new(52.0, 31.0))?
+    } catch {
+        e => fail BenchError.new(w, e.message)
+    }
+    let circ = try {
+        sk.add_circle_center(bc_math.Vec2.new(14.0, 9.5), 5.5)?
+    } catch {
+        e => fail BenchError.new(w, e.message)
+    }
+
+    try {
+        sk.add_constraint(.Fix { point: rect.points[0], x: 0.0, y: 0.0 })?
+        sk.add_constraint(.HorizontalDist { p1: rect.points[0], p2: rect.points[1], value: 60.0, expr: "W" })?
+        sk.add_constraint(.VerticalDist { p1: rect.points[0], p2: rect.points[3], value: 40.0, expr: "H" })?
+        sk.add_constraint(.Radius { curve: circ.curves[0], value: 8.0, expr: "R" })?
+        sk.add_constraint(.Tangent { c1: circ.curves[0], c2: rect.curves[0] })?
+        sk.add_constraint(.Distance { p1: rect.points[0], p2: circ.points[0], value: 17.0, expr: "D" })?
+    } catch {
+        e => fail BenchError.new(w, e.message)
+    }
+
+    let rep = bc_sketch.evaluate_expressions_and_solve(mut sk, params)
+    require_ok(w, rep.converged, "sketch solver did not converge")?
+    require_ok(w, rep.dof == 0 && rep.is_fully_constrained && !rep.is_over_constrained, "sketch dof is not 0")?
+    require_ok(w, rep.residual_norm < 1.0e-8, "sketch residual norm too large")?
+
+    let p2 = try { sk.xy(rect.points[2])? } catch { e => fail BenchError.new(w, e.message) }
+    let cc = try { sk.xy(circ.points[0])? } catch { e => fail BenchError.new(w, e.message) }
+    require_ok(w, p2.dist(bc_math.Vec2.new(60.0, 40.0)) < 1.0e-7, "rectangle corner mismatch")?
+    require_ok(w, cc.dist(bc_math.Vec2.new(15.0, 8.0)) < 1.0e-7, "tangent circle center mismatch")?
+
+    (rep.rank * 1000u64) + rep.iterations
+}
+
+/// Workload 3: BSP boolean subtraction `Box(40,40,20) - Cylinder(r=10,h=30)` and interference checks.
+pub fn workload_bsp_boolean_subtract() -> u64 fails { BenchError } {
+    let w = "bsp_boolean_subtract"
+    let box_s = try {
+        bc_brep.new_box("Block", 40.0, 40.0, 20.0, bc_math.Vec3.zero(), false)?
+    } catch {
+        e => fail BenchError.new(w, e.message)
+    }
+    let cyl_s = try {
+        bc_brep.new_cylinder("Bore", 10.0, 30.0, bc_math.Vec3.new(20.0, 20.0, -5.0), bc_math.Vec3.unit_z(), 32)?
+    } catch {
+        e => fail BenchError.new(w, e.message)
+    }
+
+    let hit = bc_brep.check_interference(box_s, cyl_s)
+    require_ok(w, hit.overlaps && hit.overlap_volume > 5500.0 && hit.overlap_volume < 6600.0, "pre-cut interference mismatch")?
+
+    let diff = try {
+        bc_brep.boolean_op("BlockWithBore", box_s, cyl_s, .Subtract)?
+    } catch {
+        e => fail BenchError.new(w, e.message)
+    }
+    require_ok(w, diff.is_valid, "subtracted solid is not valid")?
+    let vol = diff.mass_properties().volume
+    require_ok(w, vol > 25000.0 && vol < 26300.0, "subtracted volume out of expected range")?
+
+    let probe = try {
+        bc_brep.new_cylinder("Probe", 4.0, 10.0, bc_math.Vec3.new(20.0, 20.0, 5.0), bc_math.Vec3.unit_z(), 16)?
+    } catch {
+        e => fail BenchError.new(w, e.message)
+    }
+    let post = bc_brep.check_interference(diff, probe)
+    require_ok(w, !post.overlaps, "probe inside subtracted bore still overlaps solid")?
+
+    vol.to_u64() + diff.mesh.tri_count() + diff.faces.len()
+}
+
+/// Workload 4: Export a multi-feature solid to ISO-10303-21 STEP AP214 and re-import into `bc_brep.Solid`.
+pub fn workload_step_ap214_roundtrip() -> u64 fails { BenchError } {
+    let w = "step_ap214_roundtrip"
+    let plate = build_multi_feature_plate()?
+    let orig_vol = plate.mass_properties().volume
+    let orig_faces = plate.faces.len()
+
+    let opts = bc_io_cad.StepOptions.default()
+    opts.product_name = "MountingPlate"
+    let step_text = bc_io_cad.export_step([bc_io_cad.StepBody.new("MountingPlate", plate, .None)], opts)
+    require_ok(w, step_text.starts_with("ISO-10303-21;"), "STEP header missing")?
+    require_ok(w, step_text.contains("MANIFOLD_SOLID_BREP") && step_text.contains("END-ISO-10303-21;"), "STEP body incomplete")?
+
+    let imported = try {
+        bc_io_cad.import_step(step_text)?
+    } catch {
+        e => fail BenchError.new(w, e.message)
+    }
+    require_ok(w, imported.len() == 1, "expected 1 imported STEP body")?
+    let solid = imported[0].solid
+    require_ok(w, solid.is_valid, "re-imported STEP solid is not valid")?
+    require_ok(w, solid.faces.len() == orig_faces, "re-imported STEP face count mismatch")?
+    let imp_vol = solid.mass_properties().volume
+    require_ok(w, std.f64.abs(imp_vol - orig_vol) <= orig_vol * 0.02, "re-imported STEP volume mismatch")?
+
+    step_text.len() + solid.faces.len() + imp_vol.to_u64()
+}
+
+/// Workload 5: Export STL binary, OBJ, 3MF (ZIP+XML), GLB, and OpenUSD `.usda`.
+pub fn workload_mesh_exports_all() -> u64 fails { BenchError } {
+    let w = "mesh_exports_all"
+    let s = bc_engine.Session.new()
+    require_reply(w, bc_engine.execute(mut s, "solid.box", "{\"name\":\"Part\",\"length\":50,\"width\":30,\"height\":12}", false), "solid.box")?
+    require_reply(w, bc_engine.execute(mut s, "solid.hole", "{\"body\":\"Part\",\"position\":[25,15,12],\"axis\":[0,0,-1],\"diameter\":10,\"through_all\":true}", false), "solid.hole")?
+
+    let doc = s.active_doc()
+    let .Some(body) = doc.find_body("Part") else {
+        fail BenchError.new(w, "Part body missing")
+    }
+    let mesh = body.solid.mesh
+    let named: Vec<bc_io_mesh.NamedMesh> = [
+        bc_io_mesh.NamedMesh { name: "Part", mesh: mesh.clone(), appearance: body.appearance.clone() },
+    ]
+
+    let stl = bc_io_mesh.export_stl_binary(mesh, "Part")
+    require_ok(w, stl.len() == 84u64 + mesh.tri_count() * 50u64, "binary STL size mismatch")?
+
+    let (obj_txt, mtl_txt) = bc_io_mesh.export_obj(named.view_of())
+    require_ok(w, obj_txt.contains("v ") && obj_txt.contains("f ") && mtl_txt.contains("newmtl"), "OBJ/MTL output invalid")?
+
+    let mf = bc_io_mesh.export_3mf(named.view_of())
+    require_ok(w, mf.len() > 100 && mf[0] == 0x50u8 && mf[1] == 0x4bu8, "3MF ZIP header invalid")?
+
+    let glb = bc_io_mesh.export_glb(named.view_of())
+    require_ok(w, glb.len() > 40 && glb[0] == 0x67u8 && glb[1] == 0x6cu8 && glb[2] == 0x54u8 && glb[3] == 0x46u8, "GLB magic invalid")?
+
+    let usda = bc_io_mesh.export_usda(named.view_of())
+    require_ok(w, usda.starts_with("#usda 1.0") && usda.contains("UsdPreviewSurface"), "USDA output invalid")?
+
+    stl.len() + obj_txt.len() + mtl_txt.len() + mf.len() + glb.len() + usda.len()
+}
+
+/// Workload 6: 4-view HLR projection, dimensions, `drawing.check`, SVG 1.1, and multi-page PDF 1.4 export.
+pub fn workload_drawing_hlr_svg_pdf() -> u64 fails { BenchError } {
+    let w = "drawing_hlr_svg_pdf"
+    let mesh = bc_geom.TriMesh.box_mesh(bc_math.Vec3.zero(), bc_math.Vec3.new(80.0, 40.0, 20.0))
+    let boss = bc_geom.TriMesh.box_mesh(bc_math.Vec3.new(0.0, 5.0, 20.0), bc_math.Vec3.new(35.0, 35.0, 45.0))
+    mesh.append_mesh(boss, 10u32)
+
+    let doc = bc_drawing.DrawingDoc.new(1u64, "Stepped Bracket")
+    let sid1 = doc.add_sheet("Sheet 1", .A3, true)
+    doc.sheets[0].title_block.part_number = "SB-100"
+    doc.sheets[0].title_block.material = "6061-T6 AL"
+    doc.sheets[0].title_block.author = "BloodCraft"
+    doc.sheets[0].title_block.date = "2026-12-24"
+
+    let vids = doc.auto_layout_standard_views(sid1, mesh)
+    require_ok(w, vids.len() == 4 && doc.sheets[0].views.len() == 4, "expected 4 standard HLR views")?
+    for i in 0..4u64 {
+        require_ok(w, doc.sheets[0].views[i].lines.len() >= 4, "projected view has too few HLR lines")?
+    }
+
+    let front_origin = doc.sheets[0].views[0].origin_mm
+    let _ = doc.add_dimension(
+        sid1,
+        .Horizontal,
+        vids[0],
+        bc_math.Vec2.new(front_origin.x - 40.0, front_origin.y - 25.0),
+        bc_math.Vec2.new(front_origin.x + 40.0, front_origin.y - 25.0),
+        bc_math.Vec2.new(front_origin.x, front_origin.y - 35.0),
+        80.0,
+    )
+    let _ = doc.add_dimension(
+        sid1,
+        .Vertical,
+        vids[0],
+        bc_math.Vec2.new(front_origin.x - 45.0, front_origin.y - 20.0),
+        bc_math.Vec2.new(front_origin.x - 45.0, front_origin.y + 25.0),
+        bc_math.Vec2.new(front_origin.x - 56.0, front_origin.y + 2.5),
+        45.0,
+    )
+
+    // Add second sheet so PDF 1.4 export exercises multi-page output.
+    let sid2 = doc.add_sheet("Sheet 2", .A3, true)
+    doc.sheets[1].title_block.part_number = "SB-100"
+    doc.sheets[1].title_block.material = "6061-T6 AL"
+    doc.sheets[1].title_block.author = "BloodCraft"
+    doc.sheets[1].title_block.date = "2026-12-24"
+    let iso_dir = bc_math.Vec3.new(1.0, -1.0, 1.0).normalize()
+    let iso_vid = doc.add_view_from_mesh(sid2, "ISO DETAIL", .Isometric, mesh, iso_dir, bc_math.Vec3.unit_z(), bc_math.Vec2.new(200.0, 150.0), 1.5, true)
+    require_ok(w, iso_vid != 0u32, "sheet 2 isometric view failed")?
+
+    let findings = bc_drawing.check_drawing(doc)
+    let err_count: u64 = 0
+    for i in 0..findings.len() {
+        if findings[i].severity == .Error {
+            err_count += 1
+        }
+    }
+    require_ok(w, err_count == 0, "drawing.check reported error findings")?
+
+    let svg = bc_drawing.export_sheet_svg(doc.sheets[0])
+    require_ok(w, svg.contains("<svg") && svg.contains("</svg>"), "SVG 1.1 export invalid")?
+
+    let pdf = bc_drawing.export_doc_pdf(doc)
+    require_ok(w, pdf.len() > 500 && has_pdf14_magic(pdf.view_of()), "multi-page PDF 1.4 export invalid")?
+
+    svg.len() + pdf.len() + doc.sheets[0].views[0].lines.len()
+}
+
+/// Workload 7: 640x480 PBR shaded-with-edges viewport screenshot and PNG encode.
+pub fn workload_headless_pbr_screenshot() -> u64 fails { BenchError } {
+    let w = "headless_pbr_screenshot"
+    let s = build_render_scene_session(w)?
+    let opts = bc_engine.ScreenshotOptions {
+        width: 640u32
+        height: 480u32
+        view: .Some("iso")
+        mode: .Some(.ShadedWithEdges)
+        show_grid: true
+        show_axes: true
+        transparent: false
+        supersample: 1u32
+    }
+    let png = bc_engine.render_screenshot_png(s, opts)
+    require_ok(w, png.len() > 2000 && has_png_magic(png.view_of()), "640x480 screenshot PNG invalid")?
+    png.len()
+}
+
+/// Workload 8: 160x120 4-spp BVH Monte Carlo path-traced studio render with ACES tone map.
+pub fn workload_bvh_pathtrace_render() -> u64 fails { BenchError } {
+    let w = "bvh_pathtrace_render"
+    let s = build_render_scene_session(w)?
+    let png = bc_engine.render_pathtraced_png(s, 160u32, 120u32, 4u32, 42u64, 0.0)
+    require_ok(w, png.len() > 1000 && has_png_magic(png.view_of()), "160x120 pathtrace PNG invalid")?
+    png.len()
+}
+
+/// Workload 9: 100 fuzzy queries across all 1,223 registered SolidCraft commands.
+pub fn workload_catalog_fuzzy_search() -> u64 fails { BenchError } {
+    let w = "catalog_fuzzy_search"
+    let total_cmds = bc_catalog.command_count()
+    require_ok(w, total_cmds == 1223u64, "expected 1223 registered commands")?
+
+    let queries: [str; 25] = [
+        "solid.box",
+        "fillet",
+        "extrude",
+        "shell",
+        "hole",
+        "sketch circle",
+        "constraint tangent",
+        "drawing view",
+        "drawing check",
+        "export step",
+        "export stl",
+        "interference",
+        "thickness",
+        "assembly bom",
+        "joint revolute",
+        "sheet flange",
+        "gear insert",
+        "render start",
+        "appearance assign",
+        "parameters change",
+        "timeline suppress",
+        "mirror",
+        "chamfer",
+        "revolve",
+        "pointcloud",
+    ]
+
+    let hit_total: u64 = 0
+    let score_sum: u64 = 0
+    for pass in 0..4u64 {
+        let _ = pass
+        for i in 0..25u64 {
+            let hits = bc_catalog.find_commands(queries[i], 10u64)
+            require_ok(w, !hits.is_empty(), "fuzzy query returned zero hits")?
+            hit_total += hits.len()
+            score_sum += hits[0].score
+        }
+    }
+    require_ok(w, hit_total >= 100u64, "total hits below 100")?
+    hit_total + score_sum
+}
+
+/// Workload 10: Multi-step TypeScript CAD script with loops and `{expect}` checks,
+/// plus sandboxed Wasm MVP plugin execution.
+pub fn workload_ts_script_and_wasm_plugin() -> u64 fails { BenchError } {
+    let w = "ts_script_and_wasm_plugin"
+    let s = bc_engine.Session.new()
+
+    let script = "
+        solid.box({ name: 'BasePlate', length: 80, width: 50, height: 4, corner: [0, 0, 0] });
+        const xs = [10, 70];
+        const ys = [10, 40];
+        let idx = 0;
+        for (let ix = 0; ix < xs.length; ix++) {
+            for (let iy = 0; iy < ys.length; iy++) {
+                solid.box({
+                    name: 'Post_' + idx,
+                    length: 6,
+                    width: 6,
+                    height: 12,
+                    corner: [xs[ix] - 3, ys[iy] - 3, 4]
+                });
+                idx = idx + 1;
+            }
+        }
+        let m = measure({ expect: { ok: true, bodies: 5, volume: { approx: 17728, tol: 10 } } });
+        m.volume;
+    "
+    let reply = bc_engine.run_cad_script(mut s, script, bc_script.ScriptLimits.default())
+    require_reply(w, reply, "run_cad_script")?
+    let doc = s.active_doc()
+    require_ok(w, doc.bodies.len() == 5, "script did not produce 5 bodies")?
+    let vol = doc.total_volume()
+    require_ok(w, bc_math.approx_f64(vol, 17728.0, 10.0), "script volume mismatch")?
+
+    // Install, approve, enable, and execute a sandboxed Wasm MVP plugin command.
+    let manifest_json = "{\"id\":\"bench-plugin\",\"name\":\"Bench Plugin\",\"version\":\"1.0.0\",\"entry_wasm\":\"plugin.wasm\",\"capabilities\":[\"register_command\",\"write_design\"],\"commands\":[{\"id\":\"bench-plugin.emit\",\"title\":\"Emit Box\",\"description\":\"emit a CAD box command\",\"input_schema\":\"{}\"}]}"
+    let manifest = try {
+        bc_plugin.parse_manifest(manifest_json)?
+    } catch {
+        e => fail BenchError.new(w, e.message)
+    }
+    let wasm_bytes = build_wasm_host_emit_module("{\"op\":\"box\"}")
+    let caps: Vec<bc_plugin.PluginCapability> = [.RegisterCommand, .WriteDesign]
+    let run_res = try {
+        bc_plugin.PluginRegistry.install(mut s.plugins, manifest, wasm_bytes)?
+        bc_plugin.PluginRegistry.approve(mut s.plugins, "bench-plugin", caps)?
+        bc_plugin.PluginRegistry.enable(mut s.plugins, "bench-plugin")?
+        bc_plugin.PluginRegistry.run_command(mut s.plugins, "bench-plugin", "bench-plugin.emit", [], bc_plugin.ResourceLimits.standard())?
+    } catch {
+        e => fail BenchError.new(w, e.message)
+    }
+    require_ok(w, run_res.emitted_commands.len() == 1 && run_res.emitted_commands[0] == "{\"op\":\"box\"}", "wasm plugin output mismatch")?
+    require_ok(w, run_res.fuel_used > 0, "wasm plugin consumed zero fuel")?
+
+    vol.to_u64() + run_res.fuel_used
+}
+
+// ---------------------------------------------------------------------------
+// Raspberry Pi-Style Enclosure Comparison Workload (`--compare-workload`)
+// ---------------------------------------------------------------------------
+
+/// Returns the TypeScript CAD script for the Raspberry Pi-style enclosure comparison workload.
+pub fn compare_enclosure_script() -> str {
+    "
+        const L = 92;
+        const W = 62;
+        const H = 26;
+        const wall = 2.5;
+        const r = 3;
+
+        parameters.add({ name: 'L', expression: L });
+        parameters.add({ name: 'W', expression: W });
+        parameters.add({ name: 'H', expression: H });
+        parameters.add({ name: 'wall', expression: wall });
+
+        solid.box({ name: 'RPiEnclosure', length: 'L', width: 'W', height: 'H', expect: { ok: true } });
+        solid.shell({ body: 'RPiEnclosure', faces: ['top'], thickness: 'wall', expect: { ok: true } });
+        solid.fillet({
+            body: 'RPiEnclosure',
+            edges: [[0, 0, H / 2], [L, 0, H / 2], [L, W, H / 2], [0, W, H / 2]],
+            radius: r,
+            expect: { ok: true }
+        });
+
+        const mx0 = (L - 58) / 2;
+        const my0 = (W - 49) / 2;
+        const holes = [
+            [mx0, my0],
+            [mx0 + 58, my0],
+            [mx0 + 58, my0 + 49],
+            [mx0, my0 + 49]
+        ];
+
+        for (let i = 0; i < holes.length; i++) {
+            const h = holes[i];
+            solid.cylinder({
+                name: 'Standoff_' + i,
+                radius: 3.0,
+                height: 5.0,
+                base: [h[0], h[1], wall]
+            });
+        }
+
+        solid.box({
+            name: 'PortCut',
+            length: 8,
+            width: 42,
+            height: 14,
+            corner: [L - 5, (W - 42) / 2, wall + 4]
+        });
+        solid.combine({ target: 'RPiEnclosure', tools: ['PortCut'], operation: 'cut' });
+
+        for (let i = 0; i < holes.length; i++) {
+            const h = holes[i];
+            solid.hole({
+                body: 'RPiEnclosure',
+                position: [h[0], h[1], wall + 0.5],
+                axis: [0, 0, -1],
+                diameter: 2.75,
+                through_all: true
+            });
+        }
+
+        let m = measure({ expect: { ok: true, bodies: 5 } });
+        m.volume;
+    "
+}
+
+/// Runs the Raspberry Pi-style enclosure script and returns exact geometry and wall-clock time.
+pub fn run_compare_workload() -> CompareResult fails { BenchError } {
+    let w = "compare_rpi_enclosure"
+    let s = bc_engine.Session.new()
+    let script = compare_enclosure_script()
+
+    let t0 = std.perf.now_ns()
+    let reply = bc_engine.run_cad_script(mut s, script, bc_script.ScriptLimits.default())
+    let t1 = std.perf.now_ns()
+
+    require_reply(w, reply, "compare script")?
+    let doc = s.active_doc()
+    require_ok(w, doc.bodies.len() == 5, "expected 5 bodies in enclosure assembly")?
+
+    let total_vol: f64 = 0.0
+    let total_faces: u64 = 0
+    let combined = bc_math.Aabb3.empty()
+    for i in 0..doc.bodies.len() {
+        let b = doc.bodies[i]
+        let mp = b.solid.mass_properties()
+        require_ok(w, mp.volume > 0.0 && b.solid.faces.len() >= 3 && b.solid.mesh.tri_count() > 0, "enclosure body invalid: ${b.name}")?
+        total_vol += mp.volume
+        total_faces += b.solid.faces.len()
+        combined = combined.union(mp.aabb)
+    }
+
+    require_ok(w, total_vol > 20000.0 && total_vol < 50000.0 && total_faces >= 20, "enclosure volume ($total_vol) or face count ($total_faces) out of hollow range")?
+    require_ok(w, bc_math.approx_f64(combined.max.x - combined.min.x, 92.0, 0.5), "enclosure X extent mismatch")?
+    require_ok(w, bc_math.approx_f64(combined.max.y - combined.min.y, 62.0, 0.5), "enclosure Y extent mismatch")?
+    require_ok(w, bc_math.approx_f64(combined.max.z - combined.min.z, 26.0, 0.5), "enclosure Z extent mismatch")?
+
+    let wall_ms = (t1 - t0).to_f64() / 1_000_000.0
+    CompareResult {
+        name: "rpi_enclosure"
+        body_count: doc.bodies.len()
+        face_count: total_faces
+        volume_mm3: total_vol
+        bbox_min: combined.min
+        bbox_max: combined.max
+        wall_ms
+        verified: true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Timing Harness & Output Formatters
+// ---------------------------------------------------------------------------
+
+priv fn time_workload(
+    name: str,
+    warmup: u64,
+    iterations: u64,
+    work: () -> u64 fails E,
+) -> BenchResult fails E {
+    let sink: u64 = 0
+    for _ in 0..warmup {
+        let v = work()?
+        sink = sink ^ v.black_box()
+    }
+    let start_ns = std.perf.now_ns()
+    for _ in 0..iterations {
+        let v = work()?
+        sink = sink ^ v.black_box()
+    }
+    let end_ns = std.perf.now_ns()
+    let _ = sink.black_box()
+
+    let elapsed_ns = if end_ns >= start_ns { end_ns - start_ns } else { 0u64 }
+    let total_ms = elapsed_ns.to_f64() / 1_000_000.0
+    let per_iter_ms = if iterations > 0 { total_ms / iterations.to_f64() } else { 0.0 }
+    BenchResult {
+        name: name.clone()
+        iterations
+        total_ms
+        per_iter_ms
+        verified: true
+    }
+}
+
+/// Runs all 10 warmed-up, verified BloodCraft CAD benchmarks.
+pub fn run_all_benchmarks() -> Vec<BenchResult> fails { BenchError } {
+    let results: Vec<BenchResult> = Vec.with_capacity(10)
+    results.push(time_workload("parametric_box_rebuild", 1u64, 2u64) { workload_parametric_box_rebuild()? }?)
+    results.push(time_workload("sketch_lm_qr_solve", 5u64, 500u64) { workload_sketch_lm_qr_solve()? }?)
+    results.push(time_workload("bsp_boolean_subtract", 1u64, 10u64) { workload_bsp_boolean_subtract()? }?)
+    results.push(time_workload("step_ap214_roundtrip", 1u64, 10u64) { workload_step_ap214_roundtrip()? }?)
+    results.push(time_workload("mesh_exports_all", 1u64, 10u64) { workload_mesh_exports_all()? }?)
+    results.push(time_workload("drawing_hlr_svg_pdf", 1u64, 20u64) { workload_drawing_hlr_svg_pdf()? }?)
+    results.push(time_workload("headless_pbr_screenshot", 1u64, 3u64) { workload_headless_pbr_screenshot()? }?)
+    results.push(time_workload("bvh_pathtrace_render", 1u64, 2u64) { workload_bvh_pathtrace_render()? }?)
+    results.push(time_workload("catalog_fuzzy_search", 1u64, 1u64) { workload_catalog_fuzzy_search()? }?)
+    results.push(time_workload("ts_script_and_wasm_plugin", 2u64, 25u64) { workload_ts_script_and_wasm_plugin()? }?)
+    results
+}
+
+/// Formats benchmark results as a clean JSON array.
+pub fn format_results_json(results: [BenchResult]) -> str {
+    let out = std.bytes.Bytes.with_capacity(results.len() * 140 + 32)
+    out.push_str("[\n")
+    for i in 0..results.len() {
+        let r = results[i]
+        out.push_str("  {\"name\":")
+        push_json_escaped(mut out, r.name)
+        out.push_str(",\"iterations\":")
+        out.push_u64(r.iterations)
+        out.push_str(",\"total_ms\":")
+        push_f64_fixed(mut out, r.total_ms, 3u64)
+        out.push_str(",\"per_iter_ms\":")
+        push_f64_fixed(mut out, r.per_iter_ms, 3u64)
+        out.push_str(",\"verified\":")
+        out.push_str(if r.verified { "true" } else { "false" })
+        if i + 1 < results.len() {
+            out.push_str("},\n")
+        } else {
+            out.push_str("}\n")
+        }
+    }
+    out.push_str("]\n")
+    out.to_str() ?? "[]\n"
+}
+
+/// Formats benchmark results as a human-readable Markdown table.
+pub fn format_results_markdown(results: [BenchResult]) -> str {
+    let out = std.bytes.Bytes.with_capacity(results.len() * 96 + 192)
+    out.push_str("| Workload | Iterations | Total (ms) | Per Iter (ms) | Verified |\n")
+    out.push_str("| --- | ---: | ---: | ---: | :---: |\n")
+    let grand_total: f64 = 0.0
+    for i in 0..results.len() {
+        let r = results[i]
+        grand_total += r.total_ms
+        out.push_str("| `")
+        out.push_str(r.name)
+        out.push_str("` | ")
+        out.push_u64(r.iterations)
+        out.push_str(" | ")
+        push_f64_fixed(mut out, r.total_ms, 3u64)
+        out.push_str(" | ")
+        push_f64_fixed(mut out, r.per_iter_ms, 3u64)
+        out.push_str(" | ")
+        out.push_str(if r.verified { "PASS" } else { "FAIL" })
+        out.push_str(" |\n")
+    }
+    out.push_str("\nTotal benchmark time: ")
+    push_f64_fixed(mut out, grand_total, 3u64)
+    out.push_str(" ms\n")
+    out.to_str() ?? ""
+}
+
+/// Formats the `--compare-workload` result as JSON or human-readable text.
+pub fn format_compare_output(res: CompareResult, as_json: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(384)
+    if as_json {
+        out.push_str("{\"name\":")
+        push_json_escaped(mut out, res.name)
+        out.push_str(",\"body_count\":")
+        out.push_u64(res.body_count)
+        out.push_str(",\"face_count\":")
+        out.push_u64(res.face_count)
+        out.push_str(",\"volume_mm3\":")
+        push_f64_fixed(mut out, res.volume_mm3, 3u64)
+        out.push_str(",\"bbox\":{\"min\":[")
+        push_f64_fixed(mut out, res.bbox_min.x, 3u64)
+        out.push_byte(',')
+        push_f64_fixed(mut out, res.bbox_min.y, 3u64)
+        out.push_byte(',')
+        push_f64_fixed(mut out, res.bbox_min.z, 3u64)
+        out.push_str("],\"max\":[")
+        push_f64_fixed(mut out, res.bbox_max.x, 3u64)
+        out.push_byte(',')
+        push_f64_fixed(mut out, res.bbox_max.y, 3u64)
+        out.push_byte(',')
+        push_f64_fixed(mut out, res.bbox_max.z, 3u64)
+        out.push_str("]},\"wall_ms\":")
+        push_f64_fixed(mut out, res.wall_ms, 3u64)
+        out.push_str(",\"verified\":")
+        out.push_str(if res.verified { "true" } else { "false" })
+        out.push_str("}\n")
+    } else {
+        out.push_str("BloodCraft Compare Workload: ")
+        out.push_str(res.name)
+        out.push_str("\nBodies: ")
+        out.push_u64(res.body_count)
+        out.push_str("\nFaces: ")
+        out.push_u64(res.face_count)
+        out.push_str("\nVolume (mm^3): ")
+        push_f64_fixed(mut out, res.volume_mm3, 3u64)
+        out.push_str("\nBBox min (mm): [")
+        push_f64_fixed(mut out, res.bbox_min.x, 3u64)
+        out.push_str(", ")
+        push_f64_fixed(mut out, res.bbox_min.y, 3u64)
+        out.push_str(", ")
+        push_f64_fixed(mut out, res.bbox_min.z, 3u64)
+        out.push_str("]\nBBox max (mm): [")
+        push_f64_fixed(mut out, res.bbox_max.x, 3u64)
+        out.push_str(", ")
+        push_f64_fixed(mut out, res.bbox_max.y, 3u64)
+        out.push_str(", ")
+        push_f64_fixed(mut out, res.bbox_max.z, 3u64)
+        out.push_str("]\nWall time (ms): ")
+        push_f64_fixed(mut out, res.wall_ms, 3u64)
+        out.push_str("\nVerified: ")
+        out.push_str(if res.verified { "true\n" } else { "false\n" })
+    }
+    out.to_str() ?? ""
+}
+
+priv fn write_stdout(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes: [u8] = text
+    std.sys.Stdio.write_out(bytes)?
+}
+
+priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let as_json = false
+    let compare_mode = false
+    let show_help = false
+
+    for i in 0..args.len() {
+        let a = args[i]
+        if a == "--json" {
+            as_json = true
+        } else if a == "--compare-workload" {
+            compare_mode = true
+        } else if a == "--help" || a == "-h" {
+            show_help = true
+        }
+    }
+
+    if show_help {
+        let usage = "Usage: bloodcraft_bench [--json] [--compare-workload]\n"
+        try {
+            write_stdout(usage)?
+        } catch {
+            std.sys.IoError { kind, path: _ } => {
+                std.sys.Stdio.eprintln("write failed: ${kind.message()}")
+                return 1u8
+            }
+        }
+        return 0u8
+    }
+
+    if compare_mode {
+        let out_text = try {
+            let cmp = run_compare_workload()?
+            format_compare_output(cmp, as_json)
+        } catch {
+            BenchError { workload, message } => {
+                std.sys.Stdio.eprintln("benchmark error [$workload]: $message")
+                return 1u8
+            }
+        }
+        try {
+            write_stdout(out_text)?
+        } catch {
+            std.sys.IoError { kind, path: _ } => {
+                std.sys.Stdio.eprintln("write failed: ${kind.message()}")
+                return 1u8
+            }
+        }
+        return 0u8
+    }
+
+    let out_text = try {
+        let results = run_all_benchmarks()?
+        if as_json {
+            format_results_json(results.view_of())
+        } else {
+            format_results_markdown(results.view_of())
+        }
+    } catch {
+        BenchError { workload, message } => {
+            std.sys.Stdio.eprintln("benchmark error [$workload]: $message")
+            return 1u8
+        }
+    }
+
+    try {
+        write_stdout(out_text)?
+    } catch {
+        std.sys.IoError { kind, path: _ } => {
+            std.sys.Stdio.eprintln("write failed: ${kind.message()}")
+            return 1u8
+        }
+    }
+    0u8
+}
+
+/// Binary entry point for `bloodcraft_bench`.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run_cli()
+    }
+}
