@@ -1,0 +1,255 @@
+namespace bc_sketch
+
+/// Stage all copies separately. A failed transformation allocates no live IDs.
+priv fn staging(sk: Sketch) -> Sketch {
+    let dst = Sketch.new(sk.id, "", sk.plane)
+    dst.next_id = sk.next_id
+    dst.is_3d = sk.is_3d
+    dst
+}
+
+priv fn publish(mut sk: Sketch, move dst: Sketch) -> Created {
+    let ids = created()
+    sk.next_id = dst.next_id
+    for p in move dst.points {
+        ids.points.push(p.id)
+        sk.points.push(p)
+    }
+    for c in move dst.curves {
+        ids.curves.push(c.id)
+        sk.curves.push(move c)
+    }
+    ids
+}
+
+priv fn selection(sk: Sketch, curve_ids: Vec<u32>, count: u64) -> Vec<u64> fails { SketchError } {
+    if curve_ids.len() == 0 || count > 100000 || curve_ids.len() * count > 1000000 {
+        fail SketchError { message: "empty selection or excessive copy count" }
+    }
+    let seen: Set<u32> = Set.new()
+    let indices: Vec<u64> = []
+    for id in curve_ids {
+        if seen.contains(id) { fail SketchError { message: "duplicate curve selection" } }
+        seen.insert(id)
+        indices.push(curve_index(sk, id)?)
+    }
+    indices
+}
+
+@derive(Copy)
+priv struct Transform {
+    priv origin: bc_math.Vec2
+    priv shift: bc_math.Vec2
+    priv angle: f64
+    priv reflect: bool
+}
+
+priv fn copy_vertex(sk: Sketch, mut dst: Sketch, mut ids: Created, mut mapped: Map<u32, u32>, id: u32, tr: Transform) -> u32 fails { SketchError } {
+    if mapped.get_cloned(id) is .Some(existing) { return existing }
+    let p = sk.points[point_index(sk, id)?]
+    let local = bc_math.Vec2.new(p.x, p.y).sub(tr.origin)
+    if tr.reflect { local.y = -local.y }
+    let pos = local.rotate(tr.angle).add(tr.origin).add(tr.shift)
+    if !pos.is_finite() { fail SketchError { message: "invalid transformed position" } }
+    reserve_ids(dst, 1)?
+    let new_id = insert_xyz(mut dst, mut ids, bc_math.Vec3.new(pos.x, pos.y, p.z))
+    let i = dst.points.len() - 1
+    dst.points[i].construction = p.construction
+    mapped.insert(id, new_id)
+    new_id
+}
+
+priv fn copy_geometry(sk: Sketch, mut dst: Sketch, indices: Vec<u64>, tr: Transform) fails { SketchError } {
+    let mapped: Map<u32, u32> = Map.new()
+    let ids = created()
+    for i in indices {
+        let c = sk.curves[i].clone()
+        c.p0 = copy_vertex(sk, mut dst, mut ids, mut mapped, c.p0, tr)?
+        c.p1 = copy_vertex(sk, mut dst, mut ids, mut mapped, c.p1, tr)?
+        if c.center is .Some(o) {
+            c.center = .Some(copy_vertex(sk, mut dst, mut ids, mut mapped, o, tr)?)
+        }
+        for j in 0..c.ctrl_points.len() {
+            c.ctrl_points[j] = copy_vertex(sk, mut dst, mut ids, mut mapped, c.ctrl_points[j], tr)?
+        }
+        if c.kind == .Ellipse {
+            c.rotation = if tr.reflect { tr.angle - c.rotation } else { tr.angle + c.rotation }
+        }
+        if tr.reflect && c.kind == .Arc {
+            let tmp = c.p0
+            c.p0 = c.p1
+            c.p1 = tmp
+        }
+        reserve_ids(dst, 1)?
+        insert_curve(mut dst, mut ids, move c)
+    }
+}
+
+/// Reflect the selected geometry across an infinite axis, preserving shared vertices.
+pub fn sketch_mirror(mut sk: Sketch, curve_ids: Vec<u32>, axis_line_id: u32) -> Created fails { SketchError } {
+    let line = line_geometry(sk, axis_line_id)?
+    let indices = selection(sk, curve_ids, 1)?
+    let dst = staging(sk)
+    copy_geometry(sk, mut dst, indices, Transform { origin: line.start, shift: bc_math.Vec2.zero(),
+        angle: 2.0 * line.end.sub(line.start).angle(), reflect: true })?
+    publish(mut sk, move dst)
+}
+
+/// Grid counts include the original instance at (0, 0).
+pub fn sketch_pattern_rect(mut sk: Sketch, curve_ids: Vec<u32>, dx: f64, dy: f64, nx: u32, ny: u32) -> Created fails { SketchError } {
+    if nx == 0 || ny == 0 || !std.f64.is_finite(dx) || !std.f64.is_finite(dy) {
+        fail SketchError { message: "invalid rectangular pattern" }
+    }
+    let indices = selection(sk, curve_ids, nx.to_u64() * ny.to_u64())?
+    let dst = staging(sk)
+    for j in 0..ny {
+        for i in 0..nx {
+            if i == 0 && j == 0 { continue }
+            let shift = bc_math.Vec2.new(i.to_f64() * dx, j.to_f64() * dy)
+            copy_geometry(sk, mut dst, indices, Transform { origin: bc_math.Vec2.zero(), shift, angle: 0.0, reflect: false })?
+        }
+    }
+    publish(mut sk, move dst)
+}
+
+/// Partial sweeps include both ends. A complete turn omits the repeated seed.
+pub fn sketch_pattern_circ(mut sk: Sketch, curve_ids: Vec<u32>, center: bc_math.Vec2, count: u32, total_rad: f64) -> Created fails { SketchError } {
+    if count == 0 || !center.is_finite() || !std.f64.is_finite(total_rad) {
+        fail SketchError { message: "invalid circular pattern" }
+    }
+    let indices = selection(sk, curve_ids, count.to_u64())?
+    let dst = staging(sk)
+    let full = std.f64.abs(std.f64.abs(total_rad) - std.f64.TAU) < bc_math.ANGLE_TOL
+    let intervals = if full { count } else { count - 1 }
+    for i in 1..count {
+        let angle = total_rad * (i.to_f64() / intervals.to_f64())
+        copy_geometry(sk, mut dst, indices, Transform { origin: center, shift: bc_math.Vec2.zero(), angle, reflect: false })?
+    }
+    publish(mut sk, move dst)
+}
+
+/// Miter consecutive straight segments. An open chain offsets to its left,
+/// while a closed chain uses positive distance for the exterior.
+priv fn offset_chain(mut dst: Sketch, pts: Vec<bc_math.Vec2>, closed: bool, dist: f64) fails { SketchError } {
+    let shift: Vec<bc_math.Vec2> = []
+    let n = pts.len()
+    if closed && n < 3 { fail SketchError { message: "invalid offset loop" } }
+    let sign = if closed && bc_geom.polygon_signed_area(pts.view_of()) > 0.0 { -1.0 } else { 1.0 }
+    for i in 0..n {
+        let before = if i == 0 && !closed { 0u64 } else { (i + n - 1) % n }
+        let after = if i + 1 == n && !closed { i } else { (i + 1) % n }
+        let u = pts[i].sub(pts[before]).normalize().perp()
+        let v = pts[after].sub(pts[i]).normalize().perp()
+        let divisor = 1.0 + u.dot(v)
+        if divisor <= bc_math.EPS { fail SketchError { message: "offset reverses at vertex" } }
+        shift.push(pts[i].add(u.add(v).scale(dist * sign / divisor)))
+    }
+    let count = if closed { n } else { n - 1 }
+    for i in 0..count {
+        let j = (i + 1) % n
+        if shift[j].sub(shift[i]).dot(pts[j].sub(pts[i])) <= 0.0 {
+            fail SketchError { message: "offset collapses an edge" }
+        }
+    }
+    let _ = dst.add_polyline(shift, closed)?
+}
+
+priv fn offset_curved(sk: Sketch, mut dst: Sketch, c: SketchCurve, dist: f64) fails { SketchError } {
+    if c.kind == .Spline || c.kind == .Ellipse {
+        let samples: Vec<bc_math.Vec2> = []
+        if c.kind == .Ellipse {
+            let .Some(o) = c.center else { fail SketchError { message: "missing ellipse center" } }
+            let ellipse = bc_geom.Ellipse2.new(sk.xy(o)?, c.radius, c.radius_minor, c.rotation, 0.0, std.f64.TAU)
+            for i in 0..128u64 {
+                let t = i.to_f64() / 128.0
+                samples.push(ellipse.eval(t).sub(ellipse.deriv(t).perp().normalize().scale(dist)))
+            }
+        } else {
+            let pts = spline_path(sk, c)?
+            let n = pts.len()
+            let sign = if c.closed && bc_geom.polygon_signed_area(pts.view_of()) > 0.0 { -1.0 } else { 1.0 }
+            for i in 0..n {
+                let prev = if !c.closed && i == 0 { 0u64 } else { (i + n - 1) % n }
+                let next = if !c.closed && i + 1 == n { i } else { (i + 1) % n }
+                let normal_dir = pts[next].sub(pts[prev]).perp().normalize()
+                samples.push(pts[i].add(normal_dir.scale(sign * dist)))
+            }
+        }
+        dst.add_spline(samples, c.closed)?
+        return
+    }
+    let .Some(id) = c.center else { fail SketchError { message: "missing center" } }
+    let center = sk.xy(id)?
+    let r = c.radius + dist
+    if !positive(r) { fail SketchError { message: "offset collapses radius" } }
+    if c.kind == .Arc {
+        let a = center.add(sk.xy(c.p0)?.sub(center).normalize().scale(r))
+        let b = center.add(sk.xy(c.p1)?.sub(center).normalize().scale(r))
+        let _ = dst.add_arc_center_point(center, a, b)?
+    } else { let _ = dst.add_circle_center(center, r)? }
+}
+
+/// At a tangent join the line normal must agree with the outward radius.
+/// This keeps slot caps and the two oppositely oriented sides connected.
+priv fn chain_side(sk: Sketch, indices: Vec<u64>, pts: Vec<bc_math.Vec2>) -> f64 fails { SketchError } {
+    let last = pts.len() - 1
+    for i in indices {
+        let c: view SketchCurve = sk.curves[i]
+        if c.kind != .Arc { continue }
+        let .Some(o) = c.center else { fail SketchError { message: "missing center" } }
+        for j in [0u64, last] {
+            let p = pts[j]
+            if p.dist(sk.xy(c.p0)?) > bc_math.DIST_TOL && p.dist(sk.xy(c.p1)?) > bc_math.DIST_TOL { continue }
+            let d = if j == 0 { pts[1].sub(p) } else { p.sub(pts[j - 1]) }
+            let dot = d.normalize().perp().dot(p.sub(sk.xy(o)?).normalize())
+            if std.f64.abs(dot) > 1.0 - bc_math.ANGLE_TOL {
+                return if dot < 0.0 { -1.0 } else { 1.0 }
+            }
+        }
+    }
+    1.0
+}
+
+/// Copy line chains and round curves at a signed distance. Noncircular
+/// freeform offsets use interpolated samples of the displaced curve.
+pub fn sketch_offset(mut sk: Sketch, curve_ids: Vec<u32>, dist: f64) -> Created fails { SketchError } {
+    if !positive(std.f64.abs(dist)) { fail SketchError { message: "invalid offset" } }
+    let indices = selection(sk, curve_ids, 1)?
+    let dst = staging(sk)
+    let used: Set<u64> = Set.new()
+    for i in indices {
+        if used.contains(i) { continue }
+        used.insert(i)
+        let c: view SketchCurve = sk.curves[i]
+        if !is_line(c.kind) {
+            offset_curved(sk, mut dst, c, dist)?
+            continue
+        }
+        let line = line_geometry(sk, c.id)?
+        let pts: Vec<bc_math.Vec2> = [line.start, line.end]
+        for pass in 0..2u64 {
+            if pass == 1 { pts.reverse() }
+            loop {
+                let last = pts[pts.len() - 1]
+                if last.dist(pts[0]) <= bc_math.DIST_TOL { break }
+                let found = for j in indices {
+                    if used.contains(j) || !is_line(sk.curves[j].kind) { continue }
+                    let next = line_geometry(sk, sk.curves[j].id)?
+                    if next.start.dist(last) <= bc_math.DIST_TOL { pts.push(next.end) }
+                    else if next.end.dist(last) <= bc_math.DIST_TOL { pts.push(next.start) }
+                    else { continue }
+                    used.insert(j)
+                    break true
+                } else { false }
+                if !found { break }
+            }
+        }
+        pts.reverse()
+        let n = pts.len() - 1
+        let closed = pts[0].dist(pts[n]) <= bc_math.DIST_TOL
+        if closed { pts.truncate(n) }
+        let side = if closed { 1.0 } else { chain_side(sk, indices, pts)? }
+        offset_chain(mut dst, pts, closed, side * dist)?
+    }
+    publish(mut sk, move dst)
+}

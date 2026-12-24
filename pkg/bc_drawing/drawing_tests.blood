@@ -1,0 +1,784 @@
+/// Comprehensive unit & integration tests for `bc_drawing`:
+/// sheets, scales, 3D mesh projection & BVH hidden-line removal, section slicing & hatching,
+/// annotations & tables, drawing quality checks, and SVG/PDF/DXF export validation.
+namespace bc_drawing
+
+/// Helper to check whether `haystack` contains `needle`.
+priv fn str_contains(haystack: str, needle: str) -> bool {
+    if needle.is_empty() { return true }
+    if needle.len() > haystack.len() { return false }
+    let limit = haystack.len() - needle.len()
+    for i in 0..=limit {
+        let matched = true
+        for j in 0..needle.len() {
+            if haystack.byte(i + j) != needle.byte(j) {
+                matched = false
+                break
+            }
+        }
+        if matched { return true }
+    }
+    false
+}
+
+/// Helper to check whether a finding list contains a finding with the given `code`.
+priv fn has_finding_code(findings: [DrawingFinding], code: str) -> bool {
+    for i in 0..findings.len() {
+        if findings[i].code == code {
+            return true
+        }
+    }
+    false
+}
+
+/// Helper to check whether a byte slice at `offset` starts with ASCII `prefix`.
+priv fn bytes_match_at(data: [u8], offset: u64, prefix: str) -> bool {
+    if offset + prefix.len() > data.len() { return false }
+    for i in 0..prefix.len() {
+        if data[offset + i] != prefix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+/// Helper to build a clean L-shaped stepped block mesh (two boxes joined) for HLR & section tests.
+priv fn make_stepped_bracket_mesh() -> bc_geom.TriMesh {
+    // Base block: [0, 80] x [0, 40] x [0, 20]
+    let m = bc_geom.TriMesh.box_mesh(
+        bc_math.Vec3.new(0.0, 0.0, 0.0),
+        bc_math.Vec3.new(80.0, 40.0, 20.0),
+    )
+    // Upper boss on left half: [0, 35] x [5, 35] x [20, 50]
+    let boss = bc_geom.TriMesh.box_mesh(
+        bc_math.Vec3.new(0.0, 5.0, 20.0),
+        bc_math.Vec3.new(35.0, 35.0, 50.0),
+    )
+    m.append_mesh(boss, 10u32)
+    m
+}
+
+test "iso standard scale selection and multi sheet document numbering" {
+    let (s1, lbl1) = auto_fit_scale(100.0, 60.0, 200.0, 120.0)
+    assert bc_math.approx_f64(s1, 2.0, 1.0e-9)
+    assert lbl1 == "2:1"
+
+    let (s2, lbl2) = auto_fit_scale(300.0, 200.0, 200.0, 150.0)
+    assert bc_math.approx_f64(s2, 0.5, 1.0e-9)
+    assert lbl2 == "1:2"
+
+    let (s3, lbl3) = auto_fit_scale(100.0, 100.0, 110.0, 110.0)
+    assert bc_math.approx_f64(s3, 1.0, 1.0e-9)
+    assert lbl3 == "1:1"
+
+    let doc = DrawingDoc.new(100u64, "Bracket Assembly")
+    let sh1 = doc.add_sheet("Sheet 1", .A3, true)
+    let sh2 = doc.add_sheet("Sheet 2", .A4, false)
+    assert doc.sheets.len() == 2
+    assert sh1 != sh2
+    assert bc_math.approx_f64(doc.sheets[0].width_mm, 420.0, 1.0e-6)
+    assert bc_math.approx_f64(doc.sheets[0].height_mm, 297.0, 1.0e-6)
+    assert bc_math.approx_f64(doc.sheets[1].width_mm, 210.0, 1.0e-6)
+    assert bc_math.approx_f64(doc.sheets[1].height_mm, 297.0, 1.0e-6)
+    assert doc.sheets[0].title_block.sheet_num == 1u32
+    assert doc.sheets[0].title_block.sheet_total == 2u32
+    assert doc.sheets[1].title_block.sheet_num == 2u32
+    assert doc.sheets[1].title_block.sheet_total == 2u32
+}
+
+test "auto layout standard four views passes drawing check cleanly" {
+    let mesh = bc_geom.TriMesh.box_mesh(
+        bc_math.Vec3.new(0.0, 0.0, 0.0),
+        bc_math.Vec3.new(100.0, 60.0, 40.0),
+    )
+
+    let doc = DrawingDoc.new(1u64, "Mounting Block")
+    let sid = doc.add_sheet("Main Sheet", .A3, true)
+    doc.sheets[0].title_block.part_number = "MB-1042"
+    doc.sheets[0].title_block.material = "6061-T6 AL"
+    doc.sheets[0].title_block.author = "A. Engineer"
+    doc.sheets[0].title_block.date = "2026-12-24"
+
+    let view_ids = doc.auto_layout_standard_views(sid, mesh)
+    assert view_ids.len() == 4
+    assert doc.sheets[0].views.len() == 4
+
+    let v_front = doc.sheets[0].views[0]
+    let v_top = doc.sheets[0].views[1]
+    let v_right = doc.sheets[0].views[2]
+    let v_iso = doc.sheets[0].views[3]
+
+    assert v_front.kind == .Base
+    assert v_top.kind == .Projected
+    assert v_right.kind == .Projected
+    assert v_iso.kind == .Isometric
+
+    // Third-angle orthographic alignment: Top directly above Front, Right directly right of Front
+    assert bc_math.approx_f64(v_top.origin_mm.x, v_front.origin_mm.x, 1.0e-6)
+    assert v_top.origin_mm.y > v_front.origin_mm.y
+    assert bc_math.approx_f64(v_right.origin_mm.y, v_front.origin_mm.y, 1.0e-6)
+    assert v_right.origin_mm.x > v_front.origin_mm.x
+
+    // Each view has real projected lines and valid non-empty bounds
+    assert v_front.lines.len() >= 4
+    assert v_top.lines.len() >= 4
+    assert v_right.lines.len() >= 4
+    // Isometric cube without hidden lines shows 9 visible edges
+    assert v_iso.lines.len() == 9
+
+    // Zero quality findings on properly laid out sheet
+    let findings = check_drawing(doc)
+    assert findings.is_empty()
+
+    // Verify First-Angle layout places Top BELOW Front
+    let doc_iso = DrawingDoc.new(2u64, "ISO First Angle Block")
+    let sid_iso = doc_iso.add_sheet("ISO Sheet", .A3, true)
+    doc_iso.sheets[0].title_block.part_number = "ISO-001"
+    doc_iso.sheets[0].title_block.projection = .FirstAngle
+    let ids_iso = doc_iso.auto_layout_standard_views(sid_iso, mesh)
+    assert ids_iso.len() == 4
+    assert doc_iso.sheets[0].views[1].origin_mm.y < doc_iso.sheets[0].views[0].origin_mm.y
+    assert check_drawing(doc_iso).is_empty()
+}
+
+test "bvh hidden line removal classifies visible and hidden edges" {
+    let cube = bc_geom.TriMesh.box_mesh(
+        bc_math.Vec3.new(0.0, 0.0, 0.0),
+        bc_math.Vec3.new(40.0, 40.0, 40.0),
+    )
+    let doc = DrawingDoc.new(3u64, "HLR Test")
+    let sid = doc.add_sheet("S1", .A3, true)
+
+    let iso_dir = bc_math.Vec3.new(1.0, -1.0, 1.0).normalize()
+    let vid = doc.add_view_from_mesh(
+        sid,
+        "ISO HIDDEN",
+        .Isometric,
+        cube,
+        iso_dir,
+        bc_math.Vec3.unit_z(),
+        bc_math.Vec2.new(150.0, 170.0),
+        1.0,
+        true,
+    )
+    assert vid != 0u32
+
+    let v = doc.sheets[0].views[0]
+    let vis_count: u64 = 0
+    let hid_count: u64 = 0
+    for i in 0..v.lines.len() {
+        if v.lines[i].style == .Visible { vis_count += 1 }
+        else if v.lines[i].style == .Hidden { hid_count += 1 }
+    }
+    // Cube viewed isometrically has 9 visible edges + 3 hidden back-corner edges = 12 total
+    assert vis_count == 9
+    assert hid_count == 3
+
+    // Also test projected view inheritance on a stepped bracket
+    let bracket = make_stepped_bracket_mesh()
+    let base_id = doc.add_view_from_mesh(
+        sid,
+        "FRONT",
+        .Base,
+        bracket,
+        bc_math.Vec3.new(0.0, -1.0, 0.0),
+        bc_math.Vec3.unit_z(),
+        bc_math.Vec2.new(90.0, 120.0),
+        0.5,
+        true,
+    )
+    let proj_id = doc.add_projected_view(
+        sid,
+        base_id,
+        "TOP",
+        bracket,
+        bc_math.Vec3.unit_z(),
+        bc_math.Vec3.unit_y(),
+        bc_math.Vec2.new(0.0, 70.0),
+    )
+    assert proj_id != 0u32
+    let pv = doc.sheets[0].views[2]
+    assert pv.kind == .Projected
+    assert bc_math.approx_f64(pv.scale, 0.5, 1.0e-9)
+    assert pv.origin_mm.approx_eq(bc_math.Vec2.new(90.0, 190.0), 1.0e-9)
+    assert !pv.lines.is_empty()
+}
+
+test "polygon hatch generator clips concave l-shape and section view slices mesh" {
+    // Concave L-shaped polygon: [0,20]x[0,20] minus [10,20]x[10,20]
+    let l_poly: Vec<bc_math.Vec2> = [
+        bc_math.Vec2.new(0.0, 0.0),
+        bc_math.Vec2.new(20.0, 0.0),
+        bc_math.Vec2.new(20.0, 10.0),
+        bc_math.Vec2.new(10.0, 10.0),
+        bc_math.Vec2.new(10.0, 20.0),
+        bc_math.Vec2.new(0.0, 20.0),
+    ]
+    let hatch = generate_hatch_lines(l_poly.view_of(), bc_math.deg_to_rad(45.0), 2.0)
+    assert hatch.len() >= 8
+    // Every hatch segment midpoint must remain inside the L-shape (never inside cutout x>10 && y>10)
+    for i in 0..hatch.len() {
+        let ln = hatch[i]
+        assert ln.style == .Hatch
+        let mid = ln.a.lerp(ln.b, 0.5)
+        assert mid.x >= -1.0e-6 && mid.x <= 20.0 + 1.0e-6
+        assert mid.y >= -1.0e-6 && mid.y <= 20.0 + 1.0e-6
+        assert !(mid.x > 10.0 + 1.0e-4 && mid.y > 10.0 + 1.0e-4)
+    }
+
+    // Slice a 60 x 40 x 30 box with horizontal plane at Z = 15
+    let box_m = bc_geom.TriMesh.box_mesh(
+        bc_math.Vec3.new(0.0, 0.0, 0.0),
+        bc_math.Vec3.new(60.0, 40.0, 30.0),
+    )
+    let cut_plane = bc_math.Plane.xy().offset(15.0)
+    let doc = DrawingDoc.new(4u64, "Section Study")
+    let sid = doc.add_sheet("Section Sheet", .A3, true)
+    let sec_id = doc.add_section_view(
+        sid,
+        "SECTION A-A",
+        box_m,
+        cut_plane,
+        bc_math.Vec2.new(160.0, 170.0),
+        1.0,
+        bc_math.deg_to_rad(45.0),
+        3.0,
+    )
+    assert sec_id != 0u32
+    let sv = doc.sheets[0].views[0]
+    assert sv.kind == .Section
+    assert sv.lines.len() >= 4
+    assert sv.hatch_lines.len() >= 10
+
+    // Section bounding box should be 60 x 40 centered at (160, 170)
+    let sz = sv.bounds_mm.size()
+    assert bc_math.approx_f64(sz.x, 60.0, 1.0e-4)
+    assert bc_math.approx_f64(sz.y, 40.0, 1.0e-4)
+    assert sv.bounds_mm.center().approx_eq(bc_math.Vec2.new(160.0, 170.0), 1.0e-4)
+}
+
+test "annotations gdt balloons datums and engineering tables" {
+    let mesh = bc_geom.TriMesh.box_mesh(
+        bc_math.Vec3.zero(),
+        bc_math.Vec3.new(80.0, 50.0, 30.0),
+    )
+    let doc = DrawingDoc.new(5u64, "Housing Plate")
+    let sid = doc.add_sheet("Sheet 1", .A3, true)
+    doc.sheets[0].title_block.part_number = "HP-200"
+    let vids = doc.auto_layout_standard_views(sid, mesh)
+    let front_id = vids[0]
+
+    // Add linear, diameter, and angular dimensions
+    let d1 = doc.add_dimension(
+        sid,
+        .Horizontal,
+        front_id,
+        bc_math.Vec2.new(60.0, 120.0),
+        bc_math.Vec2.new(140.0, 120.0),
+        bc_math.Vec2.new(100.0, 105.0),
+        80.0,
+    )
+    doc.sheets[0].dimensions[0].tol_plus = 0.05
+    doc.sheets[0].dimensions[0].tol_minus = 0.05
+    doc.sheets[0].dimensions[0].fit_code = "H7"
+    assert d1 != 0u32
+    assert !doc.sheets[0].dimensions[0].dangling
+    assert doc.sheets[0].dimensions[0].display_text() == "80 H7 ±0.05"
+
+    let d2 = doc.add_dimension(
+        sid,
+        .Diameter,
+        front_id,
+        bc_math.Vec2.new(100.0, 140.0),
+        bc_math.Vec2.new(112.0, 140.0),
+        bc_math.Vec2.new(130.0, 152.0),
+        24.0,
+    )
+    assert d2 != 0u32
+    assert doc.sheets[0].dimensions[1].display_text() == "Ø24"
+
+    let nid = doc.add_note(
+        sid,
+        "BREAK ALL SHARP EDGES 0.5x45 & DEBURR",
+        bc_math.Vec2.new(25.0, 40.0),
+        .Some(bc_math.Vec2.new(60.0, 120.0)),
+        3.5,
+    )
+    let bid1 = doc.add_balloon(sid, 1u32, "", bc_math.Vec2.new(180.0, 230.0), bc_math.Vec2.new(150.0, 200.0), 4.5)
+    let bid2 = doc.add_balloon(sid, 2u32, "", bc_math.Vec2.new(195.0, 230.0), bc_math.Vec2.new(165.0, 200.0), 4.5)
+    let gid = doc.add_gdt(
+        sid,
+        .Position,
+        0.05,
+        true,
+        "A",
+        "B",
+        "C",
+        bc_math.Vec2.new(240.0, 240.0),
+        .Some(bc_math.Vec2.new(210.0, 220.0)),
+    )
+    let dat_id = doc.add_datum(sid, "A", bc_math.Vec2.new(50.0, 120.0), bc_math.Vec2.new(60.0, 120.0))
+
+    let bom_id = doc.add_bom_table(
+        sid,
+        bc_math.Vec2.new(255.0, 280.0),
+        [
+            ["1", "HP-200", "Housing Plate", "6061-T6", "1"],
+            ["2", "M6-SHCS", "Socket Cap Screw", "A2-70", "4"],
+        ],
+    )
+    let rev_id = doc.add_revision_table(
+        sid,
+        bc_math.Vec2.new(255.0, 120.0),
+        [["A", "Initial Release", "2026-12-24", "ENG"]],
+    )
+    let hole_id = doc.add_hole_table(
+        sid,
+        bc_math.Vec2.new(20.0, 80.0),
+        [["A1", "15.0", "15.0", "Ø6.6 THRU", "THRU"]],
+    )
+    let bend_id = doc.add_bend_table(
+        sid,
+        bc_math.Vec2.new(20.0, 50.0),
+        [["B1", "UP", "90°", "2.0", "0.44"]],
+    )
+
+    assert nid != 0u32 && bid1 != 0u32 && bid2 != 0u32 && gid != 0u32 && dat_id != 0u32
+    assert bom_id != 0u32 && rev_id != 0u32 && hole_id != 0u32 && bend_id != 0u32
+    assert doc.sheets[0].tables.len() == 4
+    assert doc.sheets[0].tables[0].kind == "bom"
+    assert doc.sheets[0].tables[1].kind == "revision"
+    assert doc.sheets[0].tables[2].kind == "hole"
+    assert doc.sheets[0].tables[3].kind == "bend"
+
+    let findings = check_drawing(doc)
+    assert findings.is_empty()
+}
+
+test "check drawing detects empty sheets dangling dims out of bounds overlaps and duplicates" {
+    // 1. Empty document
+    let empty_doc = DrawingDoc.new(10u64, "Empty")
+    let f_empty = check_drawing(empty_doc)
+    assert has_finding_code(f_empty.view_of(), "empty_document")
+
+    // 2. Sheet with every defect class triggered
+    let doc = DrawingDoc.new(11u64, "")
+    let sid = doc.add_sheet("Bad Sheet", .A4, true)
+    doc.sheets[0].title_block.scale_text = ""
+
+    // Empty sheet + missing title, part_number, scale_text
+    let f_initial = check_drawing(doc)
+    assert has_finding_code(f_initial.view_of(), "empty_sheet")
+    assert has_finding_code(f_initial.view_of(), "missing_title_block_title")
+    assert has_finding_code(f_initial.view_of(), "missing_title_block_part_number")
+    assert has_finding_code(f_initial.view_of(), "missing_title_block_scale")
+
+    let cube = bc_geom.TriMesh.box_mesh(bc_math.Vec3.zero(), bc_math.Vec3.new(40.0, 40.0, 40.0))
+    // View 1 extends outside left border (x_min = 5 - 20 = -15 < 10)
+    let v1 = doc.add_view_from_mesh(
+        sid,
+        "OOB VIEW",
+        .Base,
+        cube,
+        bc_math.Vec3.new(0.0, -1.0, 0.0),
+        bc_math.Vec3.unit_z(),
+        bc_math.Vec2.new(5.0, 120.0),
+        1.0,
+        false,
+    )
+    // View 2 overlaps View 1
+    let v2 = doc.add_view_from_mesh(
+        sid,
+        "OVERLAP VIEW",
+        .Projected,
+        cube,
+        bc_math.Vec3.new(0.0, -1.0, 0.0),
+        bc_math.Vec3.unit_z(),
+        bc_math.Vec2.new(20.0, 120.0),
+        1.0,
+        false,
+    )
+    // View 3 sits on top of the title block (lower-right corner)
+    let _ = doc.add_view_from_mesh(
+        sid,
+        "TB OVERLAP",
+        .Projected,
+        cube,
+        bc_math.Vec3.new(0.0, -1.0, 0.0),
+        bc_math.Vec3.unit_z(),
+        bc_math.Vec2.new(200.0, 40.0),
+        1.0,
+        false,
+    )
+    assert v1 != 0u32 && v2 != 0u32
+
+    // Dangling dimension referencing nonexistent view_id = 9999
+    let _ = doc.add_dimension(
+        sid,
+        .Horizontal,
+        9999u32,
+        bc_math.Vec2.new(40.0, 100.0),
+        bc_math.Vec2.new(80.0, 100.0),
+        bc_math.Vec2.new(60.0, 90.0),
+        40.0,
+    )
+
+    // Two overlapping balloons with duplicate item number 7
+    let _ = doc.add_balloon(sid, 7u32, "", bc_math.Vec2.new(100.0, 150.0), bc_math.Vec2.new(80.0, 140.0), 5.0)
+    let _ = doc.add_balloon(sid, 7u32, "", bc_math.Vec2.new(104.0, 150.0), bc_math.Vec2.new(90.0, 140.0), 5.0)
+
+    let findings = check_drawing(doc)
+    assert has_finding_code(findings.view_of(), "view_out_of_bounds")
+    assert has_finding_code(findings.view_of(), "view_overlaps_title_block")
+    assert has_finding_code(findings.view_of(), "overlapping_views")
+    assert has_finding_code(findings.view_of(), "dangling_dimension")
+    assert has_finding_code(findings.view_of(), "overlapping_balloons")
+    assert has_finding_code(findings.view_of(), "duplicate_balloon_item")
+}
+
+test "export svg pdf and dxf produce valid standards compliant outputs" {
+    let bracket = make_stepped_bracket_mesh()
+    let doc = DrawingDoc.new(42u64, "Bracket <A&B>")
+    let sid1 = doc.add_sheet("Ortho Views", .A3, true)
+    doc.sheets[0].title_block.part_number = "BRK-42"
+    doc.sheets[0].title_block.material = "STEEL 1018"
+    doc.sheets[0].title_block.author = "J. Doe"
+    doc.sheets[0].title_block.date = "2026-12-24"
+    let vids = doc.auto_layout_standard_views(sid1, bracket)
+    let front_id = vids[0]
+
+    // Add an explicit arc + center line + full circle to front view so all primitive paths are tested
+    doc.sheets[0].views[0].arcs.push(DrawArc2D.new(
+        bc_math.Vec2.new(0.0, 0.0),
+        8.0,
+        0.0,
+        std.f64.HALF_PI,
+        .Visible,
+    ))
+    doc.sheets[0].views[0].arcs.push(DrawArc2D.new(
+        bc_math.Vec2.new(10.0, 0.0),
+        4.0,
+        0.0,
+        std.f64.TAU,
+        .Center,
+    ))
+    doc.sheets[0].views[0].lines.push(DrawLine2D.new(
+        bc_math.Vec2.new(-15.0, 0.0),
+        bc_math.Vec2.new(15.0, 0.0),
+        .Center,
+    ))
+
+    let _ = doc.add_dimension(
+        sid1,
+        .Horizontal,
+        front_id,
+        bc_math.Vec2.new(60.0, 110.0),
+        bc_math.Vec2.new(140.0, 110.0),
+        bc_math.Vec2.new(100.0, 95.0),
+        80.0,
+    )
+    doc.sheets[0].dimensions[0].tol_plus = 0.1
+    doc.sheets[0].dimensions[0].tol_minus = 0.1
+    let _ = doc.add_note(
+        sid1,
+        "CHAMFER 1x45",
+        bc_math.Vec2.new(30.0, 50.0),
+        .Some(bc_math.Vec2.new(60.0, 110.0)),
+        3.5,
+    )
+    let _ = doc.add_balloon(sid1, 1u32, "", bc_math.Vec2.new(170.0, 240.0), bc_math.Vec2.new(150.0, 210.0), 4.5)
+    let _ = doc.add_gdt(sid1, .Flatness, 0.02, false, "A", "", "", bc_math.Vec2.new(200.0, 240.0), .None)
+    let _ = doc.add_datum(sid1, "A", bc_math.Vec2.new(45.0, 110.0), bc_math.Vec2.new(60.0, 110.0))
+    let _ = doc.add_bom_table(
+        sid1,
+        bc_math.Vec2.new(255.0, 280.0),
+        [["1", "BRK-42", "Stepped Bracket", "1018", "1"]],
+    )
+
+    // Add second sheet with hatched section view (tests multi-page PDF!)
+    let sid2 = doc.add_sheet("Section Sheet", .A4, true)
+    doc.sheets[1].title_block.part_number = "BRK-42"
+    let _ = doc.add_section_view(
+        sid2,
+        "SECTION A-A",
+        bracket,
+        bc_math.Plane.xy().offset(10.0),
+        bc_math.Vec2.new(140.0, 130.0),
+        1.0,
+        bc_math.deg_to_rad(45.0),
+        3.0,
+    )
+
+    // --- 1. Validate SVG 1.1 ---
+    let svg1 = export_sheet_svg(doc.sheets[0])
+    assert str_contains(svg1, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>")
+    assert str_contains(svg1, "width=\"420.00mm\" height=\"297.00mm\" viewBox=\"0 0 420.00 297.00\"")
+    assert str_contains(svg1, "Bracket &lt;A&amp;B&gt;")
+    assert str_contains(svg1, "BRK-42")
+    assert str_contains(svg1, "stroke-dasharray=\"6,1.5,1.5,1.5\"")
+    assert str_contains(svg1, "<path d=\"M ")
+    assert str_contains(svg1, "<circle cx=")
+    assert str_contains(svg1, "80 ±0.1")
+    assert str_contains(svg1, "PARTS LIST")
+    assert str_contains(svg1, "</svg>")
+
+    let svg2 = export_sheet_svg(doc.sheets[1])
+    assert str_contains(svg2, "SECTION A-A")
+    assert str_contains(svg2, "width=\"297.00mm\" height=\"210.00mm\"")
+
+    // --- 2. Validate Multi-Page PDF 1.4 including exact byte-offset xref verification ---
+    let pdf_bytes = export_doc_pdf(doc)
+    assert bytes_match_at(pdf_bytes.view_of(), 0, "%PDF-1.4\n")
+
+    // Convert ASCII-safe subset for structural string checks (skip binary comment bytes 10..14)
+    let pdf_ascii = std.bytes.Bytes.new()
+    for i in 0..pdf_bytes.len() {
+        let b = pdf_bytes[i]
+        pdf_ascii.push_byte(if b < 128u8 { b } else { '?' })
+    }
+    let pdf_str = pdf_ascii.to_str() ?? ""
+    assert str_contains(pdf_str, "/Type /Catalog /Pages 2 0 R")
+    assert str_contains(pdf_str, "/Type /Pages /Kids [5 0 R 7 0 R] /Count 2")
+    assert str_contains(pdf_str, "/BaseFont /Helvetica")
+    assert str_contains(pdf_str, "/Type /Page /Parent 2 0 R")
+    assert str_contains(pdf_str, " l S\n")
+    assert str_contains(pdf_str, "BT /F")
+    assert str_contains(pdf_str, " Tf ")
+    assert str_contains(pdf_str, " Td (")
+    assert str_contains(pdf_str, ") Tj ET\n")
+    assert str_contains(pdf_str, "xref\n0 9\n")
+    assert str_contains(pdf_str, "trailer\n<< /Size 9 /Root 1 0 R >>")
+    assert str_contains(pdf_str, "%%EOF\n")
+
+    // Parse startxref offset and verify EVERY xref entry points to "<id> 0 obj\n" byte-for-byte!
+    let marker = "startxref\n"
+    let startxref_idx: u64 = 0
+    for i in 0..(pdf_str.len() - marker.len()) {
+        if bytes_match_at(pdf_bytes.view_of(), i, marker) {
+            startxref_idx = i + marker.len()
+        }
+    }
+    assert startxref_idx > 0
+    let end_num = startxref_idx
+    while end_num < pdf_str.len() && pdf_bytes[end_num] != '\n' {
+        end_num += 1
+    }
+    let xref_off_slice: view str = pdf_str[startxref_idx..end_num]
+    let xref_off = std.num.parse_u64(xref_off_slice.to_owned())?
+    assert bytes_match_at(pdf_bytes.view_of(), xref_off, "xref\n0 9\n0000000000 65535 f \n")
+
+    // Verify each of objects 1..8 has exact 20-byte xref entry pointing to "<obj_id> 0 obj\n"
+    let first_entry = xref_off + "xref\n0 9\n0000000000 65535 f \n".len()
+    for obj_id in 1..9u64 {
+        let entry_pos = first_entry + (obj_id - 1) * 20
+        let digits: view str = pdf_str[entry_pos..(entry_pos + 10)]
+        let obj_off = std.num.parse_u64(digits.to_owned())?
+        assert bytes_match_at(pdf_bytes.view_of(), obj_off, "$obj_id 0 obj\n")
+    }
+
+    // --- 3. Validate ASCII DXF R12 ---
+    let dxf = export_sheet_dxf(doc.sheets[0])
+    assert str_contains(dxf, "0\nSECTION\n2\nHEADER\n")
+    assert str_contains(dxf, "9\n$$ACADVER\n1\nAC1009\n")
+    assert str_contains(dxf, "0\nSECTION\n2\nTABLES\n")
+    assert str_contains(dxf, "2\nVISIBLE\n")
+    assert str_contains(dxf, "2\nHIDDEN\n")
+    assert str_contains(dxf, "2\nCENTER\n")
+    assert str_contains(dxf, "2\nDIMENSION\n")
+    assert str_contains(dxf, "2\nHATCH\n")
+    assert str_contains(dxf, "2\nBORDER\n")
+    assert str_contains(dxf, "2\nTEXT\n")
+    assert str_contains(dxf, "0\nSECTION\n2\nENTITIES\n")
+    assert str_contains(dxf, "0\nLINE\n")
+    assert str_contains(dxf, "0\nARC\n")
+    assert str_contains(dxf, "0\nCIRCLE\n")
+    assert str_contains(dxf, "0\nTEXT\n")
+    assert str_contains(dxf, "80 %%p0.1")
+    assert str_contains(dxf, "0\nEOF\n")
+}
+
+test "partial occlusion edge splitting sphere silhouette and multi loop hole hatching" {
+    // 1. Rear bar partially occluded by smaller front block -> splits edge into visible & hidden runs
+    let scene = bc_geom.TriMesh.box_mesh(
+        bc_math.Vec3.new(-50.0, 20.0, 0.0),
+        bc_math.Vec3.new(50.0, 30.0, 20.0),
+    )
+    let occluder = bc_geom.TriMesh.box_mesh(
+        bc_math.Vec3.new(-12.0, 0.0, -5.0),
+        bc_math.Vec3.new(12.0, 10.0, 25.0),
+    )
+    scene.append_mesh(occluder, 10u32)
+
+    let doc = DrawingDoc.new(50u64, "Partial Occlusion")
+    let sid = doc.add_sheet("S1", .A3, true)
+    let _ = doc.add_view_from_mesh(
+        sid,
+        "FRONT",
+        .Base,
+        scene,
+        bc_math.Vec3.new(0.0, -1.0, 0.0),
+        bc_math.Vec3.unit_z(),
+        bc_math.Vec2.new(180.0, 170.0),
+        1.0,
+        true,
+    )
+    let v = doc.sheets[0].views[0]
+    let vis_n: u64 = 0
+    let hid_n: u64 = 0
+    for i in 0..v.lines.len() {
+        if v.lines[i].style == .Visible { vis_n += 1 }
+        else if v.lines[i].style == .Hidden { hid_n += 1 }
+    }
+    // Must contain both visible protruding segments and hidden segments behind the occluder
+    assert vis_n >= 8
+    assert hid_n >= 2
+
+    // 2. Smooth UV sphere silhouette extraction (no crease edges, purely silhouette contour)
+    let sp = bc_geom.TriMesh.uv_sphere(bc_math.Vec3.zero(), 25.0, 12, 24)
+    let _ = doc.add_view_from_mesh(
+        sid,
+        "SPHERE",
+        .Base,
+        sp,
+        bc_math.Vec3.new(0.0, -1.0, 0.0),
+        bc_math.Vec3.unit_z(),
+        bc_math.Vec2.new(300.0, 170.0),
+        1.0,
+        false,
+    )
+    let sv = doc.sheets[0].views[1]
+    assert sv.lines.len() >= 12
+    let sp_sz = sv.bounds_mm.size()
+    assert sp_sz.x > 45.0 && sp_sz.y > 45.0
+
+    // 3. Multi-loop hatching: outer square [0,30]^2 with interior square hole [10,20]^2
+    let outer: Vec<bc_math.Vec2> = [
+        bc_math.Vec2.new(0.0, 0.0),
+        bc_math.Vec2.new(30.0, 0.0),
+        bc_math.Vec2.new(30.0, 30.0),
+        bc_math.Vec2.new(0.0, 30.0),
+    ]
+    let hole: Vec<bc_math.Vec2> = [
+        bc_math.Vec2.new(10.0, 10.0),
+        bc_math.Vec2.new(20.0, 10.0),
+        bc_math.Vec2.new(20.0, 20.0),
+        bc_math.Vec2.new(10.0, 20.0),
+    ]
+    let hatched = generate_hatch_lines_multi([outer, hole], bc_math.deg_to_rad(45.0), 2.5)
+    assert hatched.len() >= 12
+    for i in 0..hatched.len() {
+        let mid = hatched[i].a.lerp(hatched[i].b, 0.5)
+        // Midpoint must never lie inside the square hole [10, 20]^2
+        assert !(mid.x > 10.0 + 1.0e-4 && mid.x < 20.0 - 1.0e-4 && mid.y > 10.0 + 1.0e-4 && mid.y < 20.0 - 1.0e-4)
+    }
+}
+
+test "rotated view exact arc bounds asymmetric tolerances and empty doc pdf" {
+    // Rotated view with quarter-arc and line: bounds should reflect exact rotated geometry
+    let v = DrawingView {
+        id: 1u32,
+        name: "DETAIL A",
+        kind: .Detail,
+        origin_mm: bc_math.Vec2.new(100.0, 100.0),
+        scale: 2.0,
+        rotation_rad: std.f64.HALF_PI,
+        show_hidden: false,
+        show_tangent: false,
+        lines: [DrawLine2D.new(bc_math.Vec2.new(0.0, 0.0), bc_math.Vec2.new(10.0, 0.0), .Visible)],
+        arcs: [DrawArc2D.new(bc_math.Vec2.new(0.0, 0.0), 10.0, 0.0, std.f64.PI, .Visible)],
+        hatch_lines: [],
+        bounds_mm: bc_math.Aabb2.empty(),
+    }
+    v.recompute_bounds()
+    // Semicircle [0, PI] rotated +90 deg spans [PI/2, 3*PI/2], so X in [90, 100], Y in [90, 110]
+    assert bc_math.approx_f64(v.bounds_mm.min.x, 90.0, 1.0e-6)
+    assert bc_math.approx_f64(v.bounds_mm.max.x, 100.0, 1.0e-6)
+    assert bc_math.approx_f64(v.bounds_mm.min.y, 90.0, 1.0e-6)
+    assert bc_math.approx_f64(v.bounds_mm.max.y, 110.0, 1.0e-6)
+
+    // Asymmetric tolerance, radial, angular, and override text formatting
+    let dim_asym = Dimension2D {
+        id: 1u32,
+        kind: .Vertical,
+        view_id: 1u32,
+        p1: bc_math.Vec2.new(0.0, 0.0),
+        p2: bc_math.Vec2.new(0.0, 25.0),
+        text_pos: bc_math.Vec2.new(10.0, 12.5),
+        value: 25.0,
+        override_text: "",
+        tol_plus: 0.02,
+        tol_minus: 0.05,
+        fit_code: "",
+        prefix: "",
+        suffix: " TYP",
+        dangling: false,
+    }
+    assert dim_asym.display_text() == "25 +0.02/-0.05 TYP"
+
+    let dim_rad = Dimension2D {
+        id: 2u32,
+        kind: .Radial,
+        view_id: 1u32,
+        p1: bc_math.Vec2.zero(),
+        p2: bc_math.Vec2.new(5.0, 0.0),
+        text_pos: bc_math.Vec2.new(12.0, 4.0),
+        value: 5.5,
+        override_text: "",
+        tol_plus: 0.0,
+        tol_minus: 0.0,
+        fit_code: "",
+        prefix: "",
+        suffix: "",
+        dangling: false,
+    }
+    assert dim_rad.display_text() == "R5.5"
+
+    let dim_ang = Dimension2D {
+        id: 3u32,
+        kind: .Angular,
+        view_id: 1u32,
+        p1: bc_math.Vec2.zero(),
+        p2: bc_math.Vec2.new(10.0, 10.0),
+        text_pos: bc_math.Vec2.new(12.0, 6.0),
+        value: 45.0,
+        override_text: "",
+        tol_plus: 0.0,
+        tol_minus: 0.0,
+        fit_code: "",
+        prefix: "",
+        suffix: "",
+        dangling: false,
+    }
+    assert dim_ang.display_text() == "45°"
+
+    let dim_ov = Dimension2D {
+        id: 4u32,
+        kind: .Linear,
+        view_id: 1u32,
+        p1: bc_math.Vec2.zero(),
+        p2: bc_math.Vec2.new(10.0, 0.0),
+        text_pos: bc_math.Vec2.new(5.0, 5.0),
+        value: 10.0,
+        override_text: "REF (10)",
+        tol_plus: 0.0,
+        tol_minus: 0.0,
+        fit_code: "",
+        prefix: "",
+        suffix: "",
+        dangling: false,
+    }
+    assert dim_ov.display_text() == "REF (10)"
+
+    // Empty document PDF still produces a structurally valid PDF 1.4 with /Count 0
+    let empty_doc = DrawingDoc.new(99u64, "Empty PDF")
+    let empty_pdf = export_doc_pdf(empty_doc)
+    assert bytes_match_at(empty_pdf.view_of(), 0, "%PDF-1.4\n")
+    let ascii = std.bytes.Bytes.new()
+    for i in 0..empty_pdf.len() {
+        let b = empty_pdf[i]
+        ascii.push_byte(if b < 128u8 { b } else { '?' })
+    }
+    let s = ascii.to_str() ?? ""
+    assert str_contains(s, "/Type /Pages /Kids [] /Count 0")
+    assert str_contains(s, "%%EOF\n")
+}

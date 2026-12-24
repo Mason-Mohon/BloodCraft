@@ -1,0 +1,883 @@
+/// Unit and integration tests for `bc_assembly`.
+namespace bc_assembly
+
+/// Helper asserting two floats match within `tol`.
+priv fn assert_near(actual: f64, expected: f64, tol: f64) {
+    assert std.f64.abs(actual - expected) <= tol
+}
+
+/// Helper asserting two 3D vectors match within `tol`.
+priv fn assert_vec3_near(actual: bc_math.Vec3, expected: bc_math.Vec3, tol: f64) {
+    assert actual.approx_eq(expected, tol)
+}
+
+/// Builds a reusable cube component definition centered at the origin.
+priv fn add_cube_comp(
+    mut asm: Assembly,
+    name: str,
+    mass_g: f64,
+    pn: str,
+    half_mm: f64,
+    mat_id: str,
+) -> u64 {
+    let box3 = bc_math.Aabb3.from_min_max(
+        bc_math.Vec3.new(-half_mm, -half_mm, -half_mm),
+        bc_math.Vec3.new(half_mm, half_mm, half_mm),
+    )
+    let side = 2.0 * half_mm
+    asm.add_component(ComponentDef {
+        id: 0u64
+        name: name.clone()
+        part_number: pn.clone()
+        description: "Test cube component"
+        material_id: mat_id.clone()
+        mass_g
+        volume_mm3: side * side * side
+        aabb: box3
+        body_names: ["Body1"]
+    })
+}
+
+test "assembly component and occurrence hierarchy world transforms" {
+    let asm = Assembly.new()
+    let c_base = add_cube_comp(mut asm, "Base", 500.0, "PN-001", 10.0, "steel-1018")
+    let c_arm = add_cube_comp(mut asm, "Arm", 120.0, "PN-002", 5.0, "aluminum-6061-t6")
+
+    let occ_root = asm.add_occurrence(
+        "Base:1",
+        c_base,
+        .None,
+        bc_math.Mat4.translation(bc_math.Vec3.new(10.0, 0.0, 0.0))
+            .mul(bc_math.Mat4.rotation_z(std.f64.HALF_PI)),
+        true,
+    )?
+    let occ_child = asm.add_occurrence(
+        "Arm:1",
+        c_arm,
+        .Some(occ_root),
+        bc_math.Mat4.translation(bc_math.Vec3.new(20.0, 0.0, 5.0)),
+        false,
+    )?
+
+    let child = asm.find_occurrence(occ_child)
+    assert child is .Some(_)
+    if child is .Some(ch) {
+        // Parent rotates +X onto +Y, then shifts by +10 on X -> (10, 20, 5).
+        let world_p = ch.world_transform.transform_point(bc_math.Vec3.zero())
+        assert_vec3_near(world_p, bc_math.Vec3.new(10.0, 20.0, 5.0), 1.0e-9)
+    }
+
+    // Cycle reparenting must fail cleanly with AssemblyError.
+    let cyc = try asm.reparent_occurrence(occ_root, .Some(occ_child))
+    assert cyc is .Err(_)
+
+    // Removing a referenced component must fail cleanly.
+    let rm_ref = try asm.remove_component(c_arm)
+    assert rm_ref is .Err(_)
+
+    // Removing child occurrence succeeds, then removing c_arm succeeds.
+    asm.remove_occurrence(occ_child)?
+    asm.remove_component(c_arm)?
+    assert asm.occurrences.len() == 1
+    assert asm.components.len() == 1
+}
+
+test "assembly world aabb excludes hidden and suppressed occurrences" {
+    let asm = Assembly.new()
+    let c = add_cube_comp(mut asm, "Block", 100.0, "PN-010", 5.0, "steel-1018")
+    let o1 = asm.add_occurrence("B1", c, .None, bc_math.Mat4.identity(), true)?
+    let o2 = asm.add_occurrence(
+        "B2",
+        c,
+        .None,
+        bc_math.Mat4.translation(bc_math.Vec3.new(100.0, 0.0, 0.0)),
+        false,
+    )?
+    let b_both = assembly_world_aabb(asm)
+    assert_near(b_both.min.x, -5.0, 1.0e-9)
+    assert_near(b_both.max.x, 105.0, 1.0e-9)
+
+    asm.set_occurrence_visible(o2, false)?
+    let b_vis = assembly_world_aabb(asm)
+    assert_near(b_vis.max.x, 5.0, 1.0e-9)
+
+    asm.set_occurrence_visible(o2, true)?
+    asm.set_occurrence_suppressed(o2, true)?
+    let b_sup = assembly_world_aabb(asm)
+    assert_near(b_sup.max.x, 5.0, 1.0e-9)
+    let _ = o1
+}
+
+test "all seven joint kinds dof and exact kinematics with limits" {
+    assert joint_dof(.Rigid) == 0
+    assert joint_dof(.Revolute) == 1
+    assert joint_dof(.Slider) == 1
+    assert joint_dof(.Cylindrical) == 2
+    assert joint_dof(.PinSlot) == 2
+    assert joint_dof(.Planar) == 3
+    assert joint_dof(.Ball) == 3
+
+    // 1. Rigid joint aligns origin_b onto origin_a.
+    let j_rigid = Joint {
+        id: 1, name: "Rigid", kind: .Rigid, occ_a: 1, occ_b: 2
+        origin_a: bc_math.Vec3.new(10.0, 20.0, 30.0), axis_a: bc_math.Vec3.unit_z()
+        origin_b: bc_math.Vec3.new(1.0, 2.0, 3.0), axis_b: bc_math.Vec3.unit_z()
+        value: 99.0, secondary_value: 99.0, limits: JointLimits.unbounded(), suppressed: false
+    }
+    let tr_rigid = joint_transform(j_rigid)
+    assert_vec3_near(tr_rigid.transform_point(j_rigid.origin_b), j_rigid.origin_a, 1.0e-9)
+
+    // 2. Revolute joint rotates around axis_a and clamps to rotational limits.
+    let j_rev = Joint {
+        id: 2, name: "Rev", kind: .Revolute, occ_a: 1, occ_b: 2
+        origin_a: bc_math.Vec3.new(10.0, 0.0, 0.0), axis_a: bc_math.Vec3.unit_z()
+        origin_b: bc_math.Vec3.zero(), axis_b: bc_math.Vec3.unit_z()
+        value: std.f64.PI, secondary_value: 0.0
+        limits: JointLimits.rotational(-std.f64.HALF_PI, std.f64.HALF_PI, 0.0)
+        suppressed: false
+    }
+    let tr_rev = joint_transform(j_rev)
+    // Clamped to +PI/2: local (5, 0, 0) in B maps to (10, 5, 0) in A.
+    assert_vec3_near(
+        tr_rev.transform_point(bc_math.Vec3.new(5.0, 0.0, 0.0)),
+        bc_math.Vec3.new(10.0, 5.0, 0.0),
+        1.0e-9,
+    )
+
+    // 3. Slider joint translates along axis_a and clamps to linear limits.
+    let j_sld = Joint {
+        id: 3, name: "Slide", kind: .Slider, occ_a: 1, occ_b: 2
+        origin_a: bc_math.Vec3.zero(), axis_a: bc_math.Vec3.unit_x()
+        origin_b: bc_math.Vec3.zero(), axis_b: bc_math.Vec3.unit_x()
+        value: 80.0, secondary_value: 0.0
+        limits: JointLimits.linear(0.0, 50.0, 0.0)
+        suppressed: false
+    }
+    let tr_sld = joint_transform(j_sld)
+    assert_vec3_near(
+        tr_sld.transform_point(bc_math.Vec3.zero()),
+        bc_math.Vec3.new(50.0, 0.0, 0.0),
+        1.0e-9,
+    )
+
+    // 4. Cylindrical joint combines axial translation and rotation.
+    let j_cyl = Joint {
+        id: 4, name: "Cyl", kind: .Cylindrical, occ_a: 1, occ_b: 2
+        origin_a: bc_math.Vec3.zero(), axis_a: bc_math.Vec3.unit_z()
+        origin_b: bc_math.Vec3.zero(), axis_b: bc_math.Vec3.unit_z()
+        value: 15.0, secondary_value: std.f64.HALF_PI
+        limits: JointLimits.unbounded()
+        suppressed: false
+    }
+    let tr_cyl = joint_transform(j_cyl)
+    assert_vec3_near(
+        tr_cyl.transform_point(bc_math.Vec3.new(4.0, 0.0, 0.0)),
+        bc_math.Vec3.new(0.0, 4.0, 15.0),
+        1.0e-9,
+    )
+
+    // 5. PinSlot translates along slot axis Z and rotates around perpendicular pin axis.
+    let j_pin = Joint {
+        id: 5, name: "Pin", kind: .PinSlot, occ_a: 1, occ_b: 2
+        origin_a: bc_math.Vec3.zero(), axis_a: bc_math.Vec3.unit_z()
+        origin_b: bc_math.Vec3.zero(), axis_b: bc_math.Vec3.unit_z()
+        value: 12.0, secondary_value: std.f64.HALF_PI
+        limits: JointLimits.unbounded()
+        suppressed: false
+    }
+    let tr_pin = joint_transform(j_pin)
+    // Pivot origin_b slides to (0, 0, 12); a point along Z rotates perpendicular to Z.
+    assert_vec3_near(
+        tr_pin.transform_point(bc_math.Vec3.zero()),
+        bc_math.Vec3.new(0.0, 0.0, 12.0),
+        1.0e-9,
+    )
+    let rotated_z = tr_pin.transform_vector(bc_math.Vec3.unit_z())
+    assert_near(rotated_z.dot(bc_math.Vec3.unit_z()), 0.0, 1.0e-9)
+
+    // 6. Planar joint moves in XY plane perpendicular to Z normal without Z drift.
+    let j_pln = Joint {
+        id: 6, name: "Planar", kind: .Planar, occ_a: 1, occ_b: 2
+        origin_a: bc_math.Vec3.new(0.0, 0.0, 7.0), axis_a: bc_math.Vec3.unit_z()
+        origin_b: bc_math.Vec3.zero(), axis_b: bc_math.Vec3.unit_z()
+        value: 3.0, secondary_value: 4.0
+        limits: JointLimits.unbounded()
+        suppressed: false
+    }
+    let tr_pln = joint_transform(j_pln)
+    let p_pln = tr_pln.transform_point(bc_math.Vec3.zero())
+    assert_near(p_pln.z, 7.0, 1.0e-9)
+    assert_near(bc_math.Vec2.new(p_pln.x, p_pln.y).len(), 5.0, 1.0e-9)
+
+    // 7. Ball joint keeps pivot coincident while rotating in 3D.
+    let j_ball = Joint {
+        id: 7, name: "Ball", kind: .Ball, occ_a: 1, occ_b: 2
+        origin_a: bc_math.Vec3.new(2.0, 3.0, 4.0), axis_a: bc_math.Vec3.unit_z()
+        origin_b: bc_math.Vec3.new(1.0, 0.0, 0.0), axis_b: bc_math.Vec3.unit_z()
+        value: 0.5, secondary_value: -0.3
+        limits: JointLimits.unbounded()
+        suppressed: false
+    }
+    let tr_ball = joint_transform(j_ball)
+    assert_vec3_near(tr_ball.transform_point(j_ball.origin_b), j_ball.origin_a, 1.0e-9)
+    assert_near(tr_ball.upper_mat3().det(), 1.0, 1.0e-9)
+
+    // Non-parallel axis alignment maps axis_b exactly onto axis_a.
+    let j_align = Joint {
+        id: 8, name: "Align", kind: .Rigid, occ_a: 1, occ_b: 2
+        origin_a: bc_math.Vec3.zero(), axis_a: bc_math.Vec3.unit_z()
+        origin_b: bc_math.Vec3.zero(), axis_b: bc_math.Vec3.unit_x()
+        value: 0.0, secondary_value: 0.0
+        limits: JointLimits.unbounded(), suppressed: false
+    }
+    let tr_align = joint_transform(j_align)
+    assert_vec3_near(tr_align.transform_vector(bc_math.Vec3.unit_x()), bc_math.Vec3.unit_z(), 1.0e-9)
+}
+
+test "gear rack-and-pinion and cam-follower motion links with kinematic solver" {
+    let asm = Assembly.new()
+    let c_frame = add_cube_comp(mut asm, "Frame", 1000.0, "PN-100", 20.0, "steel-1018")
+    let c_gear = add_cube_comp(mut asm, "Gear", 200.0, "PN-101", 10.0, "steel-1018")
+    let c_rack = add_cube_comp(mut asm, "Rack", 150.0, "PN-102", 10.0, "steel-1018")
+    let c_fol = add_cube_comp(mut asm, "Follower", 50.0, "PN-103", 5.0, "aluminum-6061-t6")
+
+    let o_frame = asm.add_occurrence("Frame:1", c_frame, .None, bc_math.Mat4.identity(), true)?
+    let o_g1 = asm.add_occurrence("GearA:1", c_gear, .None, bc_math.Mat4.identity(), false)?
+    let o_g2 = asm.add_occurrence("GearB:1", c_gear, .None, bc_math.Mat4.identity(), false)?
+    let o_rack = asm.add_occurrence("Rack:1", c_rack, .None, bc_math.Mat4.identity(), false)?
+    let o_fol = asm.add_occurrence("Follower:1", c_fol, .None, bc_math.Mat4.identity(), false)?
+
+    let j_g1 = asm.add_joint(
+        "RevA", .Revolute, o_frame, o_g1,
+        bc_math.Vec3.zero(), bc_math.Vec3.unit_z(),
+        bc_math.Vec3.zero(), bc_math.Vec3.unit_z(),
+        JointLimits.unbounded(),
+    )?
+    let j_g2 = asm.add_joint(
+        "RevB", .Revolute, o_frame, o_g2,
+        bc_math.Vec3.new(30.0, 0.0, 0.0), bc_math.Vec3.unit_z(),
+        bc_math.Vec3.zero(), bc_math.Vec3.unit_z(),
+        JointLimits.unbounded(),
+    )?
+    let j_rack = asm.add_joint(
+        "SlideRack", .Slider, o_frame, o_rack,
+        bc_math.Vec3.new(0.0, 20.0, 0.0), bc_math.Vec3.unit_x(),
+        bc_math.Vec3.zero(), bc_math.Vec3.unit_x(),
+        JointLimits.linear(-100.0, 100.0, 0.0),
+    )?
+    let j_fol = asm.add_joint(
+        "SlideFollower", .Slider, o_frame, o_fol,
+        bc_math.Vec3.new(0.0, -20.0, 0.0), bc_math.Vec3.unit_y(),
+        bc_math.Vec3.zero(), bc_math.Vec3.unit_y(),
+        JointLimits.linear(0.0, 25.0, 0.0),
+    )?
+
+    // GearA -> GearB with 2:1 reverse gear ratio.
+    let _ = asm.add_motion_link("GearMesh", .Gear, j_g1, j_g2, 2.0, true, 0.0)?
+    // GearB -> Rack with pitch radius 10 mm.
+    let _ = asm.add_motion_link("RackPinion", .RackAndPinion, j_g2, j_rack, 10.0, false, 0.0)?
+    // GearA -> Follower with harmonic cam lift 12 mm.
+    let _ = asm.add_motion_link("Cam", .CamFollower, j_g1, j_fol, 1.0, false, 12.0)?
+
+    asm.set_joint_value(j_g1, std.f64.PI, 0.0)?
+    let rep = solve_kinematics(mut asm)
+    assert rep.converged
+    assert rep.driven_joints == 3
+    assert rep.limit_clamped_count == 0
+    // 4 free bodies (24 DOF) - 4*5 joint constraints (20) - 3 motion links = 1 DOF.
+    assert rep.total_dof == 1
+
+    // GearB = -2 * PI; Rack = 10 * (-2 * PI) = -20*PI mm; Follower = 0.5*12*(1 - cos(PI)) = 12 mm.
+    if asm.joint_index(j_g2) is .Some(i2) {
+        assert_near(asm.joints[i2].value, -2.0 * std.f64.PI, 1.0e-9)
+    }
+    if asm.joint_index(j_rack) is .Some(ir) {
+        assert_near(asm.joints[ir].value, -20.0 * std.f64.PI, 1.0e-9)
+    }
+    if asm.joint_index(j_fol) is .Some(ifol) {
+        assert_near(asm.joints[ifol].value, 12.0, 1.0e-9)
+    }
+
+    // Verify Rack world X matches -20 * PI.
+    if asm.find_occurrence(o_rack) is .Some(rk) {
+        let p = rk.world_transform.transform_point(bc_math.Vec3.zero())
+        assert_vec3_near(p, bc_math.Vec3.new(-20.0 * std.f64.PI, 20.0, 0.0), 1.0e-9)
+    }
+}
+
+test "rigid group kinematics and grubler kutzbach mobility" {
+    let asm = Assembly.new()
+    let c = add_cube_comp(mut asm, "Link", 250.0, "PN-200", 10.0, "steel-1018")
+    let o_gnd = asm.add_occurrence("Gnd", c, .None, bc_math.Mat4.identity(), true)?
+    let o_a = asm.add_occurrence("A", c, .None, bc_math.Mat4.identity(), false)?
+    let o_b = asm.add_occurrence(
+        "B",
+        c,
+        .None,
+        bc_math.Mat4.translation(bc_math.Vec3.new(25.0, 0.0, 0.0)),
+        false,
+    )?
+
+    let _ = asm.add_rigid_group("ArmPair", [o_a, o_b])?
+    let j_rev = asm.add_joint(
+        "Pivot", .Revolute, o_gnd, o_a,
+        bc_math.Vec3.zero(), bc_math.Vec3.unit_z(),
+        bc_math.Vec3.zero(), bc_math.Vec3.unit_z(),
+        JointLimits.unbounded(),
+    )?
+
+    // Rigid group merges A and B into 1 free body -> 6 - 5 = 1 DOF.
+    assert assembly_mobility_dof(asm) == 1
+
+    asm.set_joint_value(j_rev, std.f64.HALF_PI, 0.0)?
+    let rep = solve_kinematics(mut asm)
+    assert rep.converged
+    assert rep.solved_occurrences == 3
+
+    // B started at (25, 0, 0) relative to A; rotating A by +PI/2 moves B to (0, 25, 0).
+    if asm.find_occurrence(o_b) is .Some(ob) {
+        let pb = ob.world_transform.transform_point(bc_math.Vec3.zero())
+        assert_vec3_near(pb, bc_math.Vec3.new(0.0, 25.0, 0.0), 1.0e-9)
+    }
+}
+
+test "rk4 pendulum motion study conserves mechanical energy" {
+    let asm = Assembly.new()
+    let c_gnd = add_cube_comp(mut asm, "Mount", 1000.0, "PN-300", 10.0, "steel-1018")
+    let c_bob = add_cube_comp(mut asm, "Bob", 1000.0, "PN-301", 10.0, "steel-1018")
+
+    let o_gnd = asm.add_occurrence("Mount:1", c_gnd, .None, bc_math.Mat4.identity(), true)?
+    let o_bob = asm.add_occurrence("Bob:1", c_bob, .None, bc_math.Mat4.identity(), false)?
+
+    // Place bob COM 1000 mm (1.0 m) from pivot along +X at theta = 0; gravity along -Y.
+    let j_pend = asm.add_joint(
+        "PendulumPivot", .Revolute, o_gnd, o_bob,
+        bc_math.Vec3.zero(), bc_math.Vec3.unit_z(),
+        bc_math.Vec3.new(-1000.0, 0.0, 0.0), bc_math.Vec3.unit_z(),
+        JointLimits.unbounded(),
+    )?
+    // Release from 30 degrees above bottom (-PI/2 + 0.5 rad).
+    let theta_start = -std.f64.HALF_PI + 0.5
+    asm.set_joint_value(j_pend, theta_start, 0.0)?
+
+    let loads: Vec<ForceLoad> = []
+    let res = simulate_motion_study(
+        mut asm,
+        bc_math.Vec3.new(0.0, -9.81, 0.0),
+        loads.view_of(),
+        0.01,
+        200,
+    )
+
+    assert res.frames.len() == 201
+    assert res.energy_j.len() == 201
+    let e0 = res.energy_j[0]
+    let max_drift = 0.0
+    for i in 0..res.energy_j.len() {
+        let d = std.f64.abs(res.energy_j[i] - e0)
+        if d > max_drift { max_drift = d }
+    }
+    assert max_drift < 1.0e-4
+
+    // Confirm pendulum actually swung past the bottom equilibrium (-PI/2).
+    let swung_past_bottom = for i in 0..res.frames.len() {
+        let (_, ang) = res.frames[i].joint_values[0]
+        if ang < -std.f64.HALF_PI { break true }
+    } else {
+        false
+    }
+    assert swung_past_bottom
+}
+
+test "rk4 slider gravity motion study respects hard limits and records contact events" {
+    let asm = Assembly.new()
+    let c_rail = add_cube_comp(mut asm, "Rail", 2000.0, "PN-310", 20.0, "steel-1018")
+    let c_car = add_cube_comp(mut asm, "Carriage", 1000.0, "PN-311", 10.0, "aluminum-6061-t6")
+
+    let o_rail = asm.add_occurrence("Rail:1", c_rail, .None, bc_math.Mat4.identity(), true)?
+    let o_car = asm.add_occurrence("Carriage:1", c_car, .None, bc_math.Mat4.identity(), false)?
+
+    let j_slide = asm.add_joint(
+        "VerticalSlide", .Slider, o_rail, o_car,
+        bc_math.Vec3.zero(), bc_math.Vec3.unit_z(),
+        bc_math.Vec3.zero(), bc_math.Vec3.unit_z(),
+        JointLimits.linear(-100.0, 100.0, 0.0),
+    )?
+    asm.set_joint_value(j_slide, 0.0, 0.0)?
+
+    // Free fall of 100 mm takes sqrt(2 * 0.1 / 9.81) = 0.1428 s; run for 0.30 s.
+    let loads: Vec<ForceLoad> = []
+    let res = simulate_motion_study(
+        mut asm,
+        bc_math.Vec3.new(0.0, 0.0, -9.81),
+        loads.view_of(),
+        0.01,
+        30,
+    )
+
+    // At t = 0.10 s (frame 10, before stop): z = -0.5 * 9.81 * 0.01 * 1000 = -49.05 mm.
+    let (_, z_10) = res.frames[10].joint_values[0]
+    assert_near(z_10, -49.05, 0.05)
+
+    // At t = 0.30 s (frame 30): clamped cleanly at -100.0 mm with contact events logged.
+    let (_, z_end) = res.frames[30].joint_values[0]
+    assert_near(z_end, -100.0, 1.0e-6)
+    assert res.contact_events > 0
+}
+
+test "rk4 spring damper oscillator conserves undamped energy and decays when damped" {
+    let asm_u = Assembly.new()
+    let c = add_cube_comp(mut asm_u, "Mass", 1000.0, "PN-320", 10.0, "steel-1018")
+    let o_g = asm_u.add_occurrence("G", c, .None, bc_math.Mat4.identity(), true)?
+    let o_m = asm_u.add_occurrence("M", c, .None, bc_math.Mat4.identity(), false)?
+    let j_s = asm_u.add_joint(
+        "SpringSlide", .Slider, o_g, o_m,
+        bc_math.Vec3.zero(), bc_math.Vec3.unit_x(),
+        bc_math.Vec3.zero(), bc_math.Vec3.unit_x(),
+        JointLimits.unbounded(),
+    )?
+    // Displace by 100 mm (0.1 m) with k = 100 N/m -> E = 0.5 * 100 * 0.01 = 0.5 J.
+    asm_u.set_joint_value(j_s, 100.0, 0.0)?
+
+    let loads: Vec<ForceLoad> = []
+    let sp_undamped: Vec<JointSpring> = [JointSpring { joint_id: j_s, stiffness: 100.0, damping: 0.0 }]
+    let res_u = simulate_motion_study_springs(
+        mut asm_u,
+        bc_math.Vec3.zero(),
+        loads.view_of(),
+        sp_undamped.view_of(),
+        0.005,
+        120,
+    )
+    assert_near(res_u.energy_j[0], 0.5, 1.0e-9)
+    assert_near(res_u.energy_j[120], 0.5, 1.0e-4)
+
+    // Damped oscillator loses energy steadily.
+    let asm_d = Assembly.new()
+    let cd = add_cube_comp(mut asm_d, "Mass", 1000.0, "PN-320", 10.0, "steel-1018")
+    let ogd = asm_d.add_occurrence("G", cd, .None, bc_math.Mat4.identity(), true)?
+    let omd = asm_d.add_occurrence("M", cd, .None, bc_math.Mat4.identity(), false)?
+    let jsd = asm_d.add_joint(
+        "SpringSlide", .Slider, ogd, omd,
+        bc_math.Vec3.zero(), bc_math.Vec3.unit_x(),
+        bc_math.Vec3.zero(), bc_math.Vec3.unit_x(),
+        JointLimits.unbounded(),
+    )?
+    asm_d.set_joint_value(jsd, 100.0, 0.0)?
+    let sp_damped: Vec<JointSpring> = [JointSpring { joint_id: jsd, stiffness: 100.0, damping: 4.0 }]
+    let res_d = simulate_motion_study_springs(
+        mut asm_d,
+        bc_math.Vec3.zero(),
+        loads.view_of(),
+        sp_damped.view_of(),
+        0.005,
+        120,
+    )
+    assert res_d.energy_j[120] < res_d.energy_j[0] * 0.25
+}
+
+test "2d planar contact detection handles convex sat and concave polygons" {
+    let rect_a: Vec<bc_math.Vec2> = [
+        bc_math.Vec2.new(0.0, 0.0),
+        bc_math.Vec2.new(10.0, 0.0),
+        bc_math.Vec2.new(10.0, 10.0),
+        bc_math.Vec2.new(0.0, 10.0),
+    ]
+    let rect_b_overlap: Vec<bc_math.Vec2> = [
+        bc_math.Vec2.new(7.5, 2.0),
+        bc_math.Vec2.new(17.5, 2.0),
+        bc_math.Vec2.new(17.5, 8.0),
+        bc_math.Vec2.new(7.5, 8.0),
+    ]
+    let rect_b_clear: Vec<bc_math.Vec2> = [
+        bc_math.Vec2.new(12.0, 0.0),
+        bc_math.Vec2.new(20.0, 0.0),
+        bc_math.Vec2.new(20.0, 10.0),
+        bc_math.Vec2.new(12.0, 10.0),
+    ]
+
+    let hit = check_planar_contact_2d(1, rect_a.view_of(), 2, rect_b_overlap.view_of())
+    assert hit is .Some(_)
+    if hit is .Some(h) {
+        assert h.occ_a == 1 && h.occ_b == 2
+        assert_near(h.penetration_mm, 2.5, 1.0e-9)
+        assert_vec3_near(h.normal, bc_math.Vec3.new(1.0, 0.0, 0.0), 1.0e-9)
+    }
+
+    assert check_planar_contact_2d(1, rect_a.view_of(), 2, rect_b_clear.view_of()) is .None
+
+    // Concave L-shape: notch sits in [4..10] x [4..10].
+    let l_shape: Vec<bc_math.Vec2> = [
+        bc_math.Vec2.new(0.0, 0.0),
+        bc_math.Vec2.new(10.0, 0.0),
+        bc_math.Vec2.new(10.0, 4.0),
+        bc_math.Vec2.new(4.0, 4.0),
+        bc_math.Vec2.new(4.0, 10.0),
+        bc_math.Vec2.new(0.0, 10.0),
+    ]
+    let in_notch: Vec<bc_math.Vec2> = [
+        bc_math.Vec2.new(5.0, 5.0),
+        bc_math.Vec2.new(9.0, 5.0),
+        bc_math.Vec2.new(9.0, 9.0),
+        bc_math.Vec2.new(5.0, 9.0),
+    ]
+    let hits_arm: Vec<bc_math.Vec2> = [
+        bc_math.Vec2.new(3.0, 5.0),
+        bc_math.Vec2.new(9.0, 5.0),
+        bc_math.Vec2.new(9.0, 9.0),
+        bc_math.Vec2.new(3.0, 9.0),
+    ]
+    assert check_planar_contact_2d(10, l_shape.view_of(), 11, in_notch.view_of()) is .None
+    let arm_hit = check_planar_contact_2d(10, l_shape.view_of(), 12, hits_arm.view_of())
+    assert arm_hit is .Some(_)
+    if arm_hit is .Some(h) {
+        assert h.penetration_mm > 0.5
+    }
+}
+
+test "3d bvh mesh contact detection measures overlap and clearance" {
+    let box_mesh = bc_geom.TriMesh.box_mesh(
+        bc_math.Vec3.new(0.0, 0.0, 0.0),
+        bc_math.Vec3.new(10.0, 10.0, 10.0),
+    )
+    let tf_a = bc_math.Mat4.identity()
+    let tf_b_overlap = bc_math.Mat4.translation(bc_math.Vec3.new(8.0, 0.0, 0.0))
+    let tf_b_clear = bc_math.Mat4.translation(bc_math.Vec3.new(12.0, 0.0, 0.0))
+
+    let hit = check_mesh_contact_3d(1, box_mesh, tf_a, 2, box_mesh, tf_b_overlap)
+    assert hit is .Some(_)
+    if hit is .Some(h) {
+        assert_near(h.penetration_mm, 2.0, 1.0e-6)
+        assert h.normal.x > 0.9
+    }
+
+    assert check_mesh_contact_3d(1, box_mesh, tf_a, 2, box_mesh, tf_b_clear) is .None
+
+    // Complete containment (small box inside large box) must also report contact.
+    let inner_box = bc_geom.TriMesh.box_mesh(
+        bc_math.Vec3.new(3.0, 3.0, 3.0),
+        bc_math.Vec3.new(7.0, 7.0, 7.0),
+    )
+    let contained = check_mesh_contact_3d(1, box_mesh, tf_a, 3, inner_box, tf_a)
+    assert contained is .Some(_)
+    if contained is .Some(ch) {
+        assert_near(ch.penetration_mm, 3.0, 1.0e-6)
+    }
+}
+
+test "exploded view staged interpolation and hierarchical propagation" {
+    let asm = Assembly.new()
+    let c = add_cube_comp(mut asm, "Part", 50.0, "PN-400", 5.0, "aluminum-6061-t6")
+    let o_base = asm.add_occurrence("Base", c, .None, bc_math.Mat4.identity(), true)?
+    let o_sub = asm.add_occurrence(
+        "Sub",
+        c,
+        .None,
+        bc_math.Mat4.translation(bc_math.Vec3.new(10.0, 0.0, 0.0)),
+        false,
+    )?
+    let o_bolt = asm.add_occurrence(
+        "Bolt",
+        c,
+        .Some(o_sub),
+        bc_math.Mat4.translation(bc_math.Vec3.new(0.0, 5.0, 0.0)),
+        false,
+    )?
+
+    asm.add_exploded_view(ExplodedView {
+        name: "Service"
+        steps: [
+            ExplodeStep { occurrence_id: o_bolt, translation: bc_math.Vec3.new(0.0, 20.0, 0.0), order: 0u32 }
+            ExplodeStep { occurrence_id: o_sub, translation: bc_math.Vec3.new(40.0, 0.0, 0.0), order: 1u32 }
+        ]
+        active_factor: 0.0
+    })?
+
+    // At factor 0.0: unexploded positions.
+    let f0 = eval_exploded_transforms(asm, "Service", 0.0)?
+    assert f0.len() == 3
+    assert_vec3_near(f0[2].1.transform_point(bc_math.Vec3.zero()), bc_math.Vec3.new(10.0, 5.0, 0.0), 1.0e-9)
+
+    // At factor 0.5: stage 0 (bolt) complete (+20 Y), stage 1 (sub) not yet moved.
+    let f5 = eval_exploded_transforms(asm, "Service", 0.5)?
+    assert_vec3_near(f5[1].1.transform_point(bc_math.Vec3.zero()), bc_math.Vec3.new(10.0, 0.0, 0.0), 1.0e-9)
+    assert_vec3_near(f5[2].1.transform_point(bc_math.Vec3.zero()), bc_math.Vec3.new(10.0, 25.0, 0.0), 1.0e-9)
+
+    // At factor 1.0: sub shifts +40 X, and child bolt inherits +40 X plus its own +20 Y.
+    let f1 = eval_exploded_transforms(asm, "Service", 1.0)?
+    assert_vec3_near(f1[1].1.transform_point(bc_math.Vec3.zero()), bc_math.Vec3.new(50.0, 0.0, 0.0), 1.0e-9)
+    assert_vec3_near(f1[2].1.transform_point(bc_math.Vec3.zero()), bc_math.Vec3.new(50.0, 25.0, 0.0), 1.0e-9)
+
+    // Unknown view returns AssemblyError.
+    let missing = try eval_exploded_transforms(asm, "Missing", 1.0)
+    assert missing is .Err(_)
+    let _ = o_base
+}
+
+test "bom aggregation excludes suppressed parts and exports csv and json" {
+    let asm = Assembly.new()
+    let box3 = bc_math.Aabb3.from_min_max(bc_math.Vec3.zero(), bc_math.Vec3.new(10.0, 10.0, 10.0))
+
+    // Explicit mass component.
+    let c_bolt = asm.add_component(ComponentDef {
+        id: 0u64
+        name: "M6 Bolt"
+        part_number: "HW-006"
+        description: "Hex head, \"grade 8.8\""
+        material_id: "stainless-steel-304"
+        mass_g: 12.5
+        volume_mm3: 1500.0
+        aabb: box3
+        body_names: ["BoltBody"]
+    })
+    // Material-derived mass component (mass_g = 0, volume = 10000 mm^3 of Aluminum 6061-T6 = 27.0 g).
+    let c_plate = asm.add_component(ComponentDef {
+        id: 0u64
+        name: "Plate"
+        part_number: "PL-001"
+        description: "Mounting plate"
+        material_id: "aluminum-6061-t6"
+        mass_g: 0.0
+        volume_mm3: 10000.0
+        aabb: box3
+        body_names: ["PlateBody"]
+    })
+
+    let o_p1 = asm.add_occurrence("Plate:1", c_plate, .None, bc_math.Mat4.identity(), true)?
+    let _ = asm.add_occurrence("Bolt:1", c_bolt, .Some(o_p1), bc_math.Mat4.identity(), false)?
+    let _ = asm.add_occurrence("Bolt:2", c_bolt, .Some(o_p1), bc_math.Mat4.identity(), false)?
+    let o_b3 = asm.add_occurrence("Bolt:3", c_bolt, .Some(o_p1), bc_math.Mat4.identity(), false)?
+    let _ = asm.add_occurrence("Bolt:4", c_bolt, .Some(o_p1), bc_math.Mat4.identity(), false)?
+    asm.set_occurrence_suppressed(o_b3, true)?
+
+    let rows = generate_bom(asm)
+    assert rows.len() == 2
+
+    // Sorted by part_number: HW-006 first, PL-001 second.
+    assert rows[0].item == 1u32
+    assert rows[0].part_number == "HW-006"
+    assert rows[0].material == "Stainless Steel 304"
+    assert rows[0].quantity == 3
+    assert_near(rows[0].unit_mass_g, 12.5, 1.0e-9)
+    assert_near(rows[0].total_mass_g, 37.5, 1.0e-9)
+
+    assert rows[1].item == 2u32
+    assert rows[1].part_number == "PL-001"
+    assert rows[1].material == "Aluminum 6061-T6"
+    assert rows[1].quantity == 1
+    assert_near(rows[1].unit_mass_g, 27.0, 1.0e-9)
+    assert_near(rows[1].total_mass_g, 27.0, 1.0e-9)
+
+    let csv = export_bom_csv(rows.view_of())
+    assert csv.contains("item,part_number,name,material,quantity,unit_mass_g,total_mass_g,description\n")
+    assert csv.contains("1,HW-006,M6 Bolt,Stainless Steel 304,3,12.500,37.500,\"Hex head, \"\"grade 8.8\"\"\"\n")
+    assert csv.contains("2,PL-001,Plate,Aluminum 6061-T6,1,27.000,27.000,Mounting plate\n")
+
+    let json = export_bom_json(rows.view_of())
+    assert json.contains("\"part_number\":\"HW-006\"")
+    assert json.contains("\"quantity\":3")
+    assert json.contains("\"total_mass_g\":37.500")
+    assert json.contains("\\\"grade 8.8\\\"")
+    assert json.contains("\"part_number\":\"PL-001\"")
+}
+
+test "free 6-dof rigid body rk4 conserves energy under gravity and responds to torque" {
+    let body = RigidBodyState {
+        occ_id: 1u64
+        mass_kg: 2.0
+        inertia_diag: bc_math.Vec3.new(0.2, 0.3, 0.4)
+        pos: bc_math.Vec3.new(0.0, 0.0, 10.0)
+        vel: bc_math.Vec3.new(1.0, 0.0, 0.0)
+        orient: bc_math.Quat.identity()
+        omega: bc_math.Vec3.new(0.5, 0.2, 0.1)
+        grounded: false
+    }
+    let grav = bc_math.Vec3.new(0.0, 0.0, -9.81)
+    let zero_load = ForceLoad {
+        occ_id: 1u64
+        force_n: bc_math.Vec3.zero()
+        torque_nm: bc_math.Vec3.zero()
+        damping: 0.0
+    }
+    let e0 = rigid_body_energy(body, grav)
+    let cur = body
+    for _ in 0..100u64 {
+        cur = rk4_step_rigid_body(cur, grav, zero_load, 0.01)
+    }
+    let e1 = rigid_body_energy(cur, grav)
+    assert_near(e1, e0, 1.0e-5)
+    // After 1.0 s: x = 1.0 m, z = 10.0 - 0.5 * 9.81 = 5.095 m.
+    assert_near(cur.pos.x, 1.0, 1.0e-6)
+    assert_near(cur.pos.z, 5.095, 1.0e-5)
+
+    // Unconstrained assembly motion study moves body under external force and torque.
+    let asm = Assembly.new()
+    let c = add_cube_comp(mut asm, "FreeBox", 1000.0, "PN-500", 50.0, "steel-1018")
+    let o_free = asm.add_occurrence("FreeBox:1", c, .None, bc_math.Mat4.identity(), false)?
+    let loads: Vec<ForceLoad> = [
+        ForceLoad {
+            occ_id: o_free
+            force_n: bc_math.Vec3.new(10.0, 0.0, 0.0)
+            torque_nm: bc_math.Vec3.new(0.0, 0.0, 0.5)
+            damping: 0.0
+        }
+    ]
+    let res = simulate_motion_study(mut asm, bc_math.Vec3.zero(), loads.view_of(), 0.01, 50)
+    // F = 10 N, m = 1 kg -> a = 10 m/s^2 -> x(0.5 s) = 1.25 m = 1250 mm.
+    let (_, p_end) = res.frames[50].positions[0]
+    assert_near(p_end.x, 1250.0, 0.5)
+}
+
+test "screw and coupler motion links clamp limits cleanly" {
+    let asm = Assembly.new()
+    let c = add_cube_comp(mut asm, "Nut", 100.0, "PN-510", 10.0, "steel-1018")
+    let o_g = asm.add_occurrence("G", c, .None, bc_math.Mat4.identity(), true)?
+    let o_n = asm.add_occurrence("Nut", c, .None, bc_math.Mat4.identity(), false)?
+    let o_s = asm.add_occurrence("Slave", c, .None, bc_math.Mat4.identity(), false)?
+
+    // Self-coupled Cylindrical screw with lead 2 mm per radian, linear travel clamped to [0, 5] mm.
+    let j_screw = asm.add_joint(
+        "LeadScrew", .Cylindrical, o_g, o_n,
+        bc_math.Vec3.zero(), bc_math.Vec3.unit_z(),
+        bc_math.Vec3.zero(), bc_math.Vec3.unit_z(),
+        JointLimits.linear(0.0, 5.0, 0.0),
+    )?
+    let j_slave = asm.add_joint(
+        "SlaveSlide", .Slider, o_g, o_s,
+        bc_math.Vec3.zero(), bc_math.Vec3.unit_x(),
+        bc_math.Vec3.zero(), bc_math.Vec3.unit_x(),
+        JointLimits.unbounded(),
+    )?
+
+    let _ = asm.add_motion_link("SelfScrew", .Screw, j_screw, j_screw, 2.0, false, 0.0)?
+    let _ = asm.add_motion_link("Coupler1", .Coupler, j_screw, j_slave, 3.0, false, 0.0)?
+
+    // Rotate screw by 4.0 rad -> unclamped travel = 8.0 mm -> clamped to 5.0 mm.
+    asm.set_joint_value(j_screw, 0.0, 4.0)?
+    let rep = solve_kinematics(mut asm)
+    assert rep.converged
+    assert rep.limit_clamped_count >= 1
+    if asm.joint_index(j_screw) is .Some(is_idx) {
+        assert_near(asm.joints[is_idx].value, 5.0, 1.0e-9)
+    }
+}
+
+test "assembly contact sets check 3d meshes and skip suppressed occurrences" {
+    let asm = Assembly.new()
+    let c = add_cube_comp(mut asm, "Block", 200.0, "PN-520", 5.0, "steel-1018")
+    let o1 = asm.add_occurrence("B1", c, .None, bc_math.Mat4.identity(), true)?
+    let o2 = asm.add_occurrence(
+        "B2",
+        c,
+        .None,
+        bc_math.Mat4.translation(bc_math.Vec3.new(8.0, 0.0, 0.0)),
+        false,
+    )?
+    asm.add_contact_pair(o1, o2)?
+
+    let meshes: Map<u64, bc_geom.TriMesh> = Map.new()
+    let box_m = bc_geom.TriMesh.box_mesh(
+        bc_math.Vec3.new(-5.0, -5.0, -5.0),
+        bc_math.Vec3.new(5.0, 5.0, 5.0),
+    )
+    let _ = meshes.insert(c, move box_m)
+
+    let hits = check_assembly_contacts_3d(asm, meshes)
+    assert hits.len() == 1
+    assert_near(hits[0].penetration_mm, 2.0, 1.0e-6)
+
+    // Suppressing o2 removes it from active contact checks.
+    asm.set_occurrence_suppressed(o2, true)?
+    let hits_sup = check_assembly_contacts_3d(asm, meshes)
+    assert hits_sup.is_empty()
+    assert asm.remove_contact_pair(o1, o2)
+    assert asm.contact_sets.is_empty()
+}
+
+test "assembly mobility dof handles empty floating over-constrained and suppressed subassemblies" {
+    let asm = Assembly.new()
+    assert assembly_mobility_dof(asm) == 0
+
+    let c = add_cube_comp(mut asm, "Part", 100.0, "PN-530", 5.0, "steel-1018")
+    let o1 = asm.add_occurrence("Root", c, .None, bc_math.Mat4.identity(), false)?
+    assert assembly_mobility_dof(asm) == 6
+
+    asm.set_occurrence_grounded(o1, true)?
+    assert assembly_mobility_dof(asm) == 0
+
+    let o2 = asm.add_occurrence("Free", c, .None, bc_math.Mat4.identity(), false)?
+    let _ = asm.add_joint(
+        "Rev1", .Revolute, o1, o2,
+        bc_math.Vec3.zero(), bc_math.Vec3.unit_z(),
+        bc_math.Vec3.zero(), bc_math.Vec3.unit_z(),
+        JointLimits.unbounded(),
+    )?
+    let _ = asm.add_joint(
+        "Rev2", .Revolute, o1, o2,
+        bc_math.Vec3.zero(), bc_math.Vec3.unit_x(),
+        bc_math.Vec3.zero(), bc_math.Vec3.unit_x(),
+        JointLimits.unbounded(),
+    )?
+    // Two revolute joints on 1 free body: 6 - 5 - 5 = -4 (over-constrained).
+    assert assembly_mobility_dof(asm) == -4
+
+    // Child of a suppressed parent is excluded from BOM and mobility.
+    let o_child = asm.add_occurrence("Child", c, .Some(o2), bc_math.Mat4.identity(), false)?
+    let _ = o_child
+    asm.set_occurrence_suppressed(o2, true)?
+    assert assembly_mobility_dof(asm) == 0
+    let bom = generate_bom(asm)
+    assert bom.len() == 1
+    assert bom[0].quantity == 1
+}
+
+test "remove occurrence cascades cleanly and update component updates metadata" {
+    let asm = Assembly.new()
+    let box3 = bc_math.Aabb3.from_min_max(bc_math.Vec3.zero(), bc_math.Vec3.new(10.0, 10.0, 10.0))
+    let comp_def = ComponentDef.from_material_volume(ComponentDef {
+        id: 0u64
+        name: "Bracket"
+        part_number: "BR-01"
+        description: "Steel bracket"
+        material_id: "steel-1018"
+        mass_g: 0.0
+        volume_mm3: 1000.0
+        aabb: box3
+        body_names: ["Main"]
+    })
+    assert_near(comp_def.mass_g, 7.85, 1.0e-6)
+    let cid = asm.add_component(comp_def)
+    if asm.find_component(cid) is .Some(found) {
+        let updated = ComponentDef { description: "Updated bracket", ..found }
+        asm.update_component(updated)?
+    }
+    if asm.find_component(cid) is .Some(after) {
+        assert after.description == "Updated bracket"
+    }
+
+    let o1 = asm.add_occurrence("O1", cid, .None, bc_math.Mat4.identity(), true)?
+    let o2 = asm.add_occurrence("O2", cid, .None, bc_math.Mat4.identity(), false)?
+    let o3 = asm.add_occurrence("O3", cid, .Some(o2), bc_math.Mat4.identity(), false)?
+    let j1 = asm.add_joint(
+        "J1", .Revolute, o1, o2,
+        bc_math.Vec3.zero(), bc_math.Vec3.unit_z(),
+        bc_math.Vec3.zero(), bc_math.Vec3.unit_z(),
+        JointLimits.unbounded(),
+    )?
+    let _ = asm.add_rigid_group("RG", [o2, o3])?
+    asm.add_contact_pair(o1, o2)?
+    asm.add_exploded_view(ExplodedView {
+        name: "V1"
+        steps: [ExplodeStep { occurrence_id: o2, translation: bc_math.Vec3.unit_x(), order: 0u32 }]
+        active_factor: 0.0
+    })?
+    let _ = j1
+
+    asm.remove_occurrence(o2)?
+    assert asm.occurrences.len() == 1
+    assert asm.joints.is_empty()
+    assert asm.rigid_groups.is_empty()
+    assert asm.contact_sets.is_empty()
+    assert asm.exploded_views[0].steps.is_empty()
+}
+

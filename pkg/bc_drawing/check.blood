@@ -1,0 +1,217 @@
+/// Engineering drawing quality checker (`drawing.check` / `solidcraft-cli check` parity).
+/// Validates sheets, views, borders, overlaps, dimensions, balloons, and title blocks.
+namespace bc_drawing
+
+/// Diagnostic severity for a drawing quality check finding.
+@derive(Copy, Eq, Show)
+pub enum FindingSeverity {
+    Error,
+    Warning,
+    Info,
+}
+
+/// Single diagnostic finding produced by `check_drawing`.
+pub struct DrawingFinding {
+    pub sheet_id: u32
+    pub code: str
+    pub severity: FindingSeverity
+    pub message: str
+}
+
+/// Returns effective sheet-space bounds for `v` (using `v.bounds_mm` if non-empty,
+/// otherwise computing them directly from `v`'s geometry).
+priv fn effective_view_bounds(v: DrawingView) -> bc_math.Aabb2 {
+    if !v.bounds_mm.is_empty() {
+        v.bounds_mm
+    } else {
+        v.compute_sheet_bounds()
+    }
+}
+
+/// Tests whether two 2D AABBs have strict interior overlap beyond `tol`.
+priv fn aabb2_strict_overlap(a: bc_math.Aabb2, b: bc_math.Aabb2, tol: f64) -> bool {
+    !a.is_empty() && !b.is_empty()
+        && a.min.x < b.max.x - tol && a.max.x > b.min.x + tol
+        && a.min.y < b.max.y - tol && a.max.y > b.min.y + tol
+}
+
+/// Audits `doc` for drawing quality defects:
+/// - empty documents and empty sheets
+/// - invalid sheet sizes or view scales
+/// - dangling dimensions (flagged `dangling` or referencing a missing view)
+/// - views extending outside the printable sheet border or overlapping the title block
+/// - overlapping views
+/// - overlapping balloons and duplicate balloon item numbers
+/// - missing title block fields (`title`, `part_number`, `scale_text`)
+pub fn check_drawing(doc: DrawingDoc) -> Vec<DrawingFinding> {
+    let findings: Vec<DrawingFinding> = []
+
+    if doc.sheets.is_empty() {
+        findings.push(DrawingFinding {
+            sheet_id: 0u32,
+            code: "empty_document",
+            severity: .Warning,
+            message: "Drawing document '${doc.name}' contains no sheets",
+        })
+        return findings
+    }
+
+    let tol = 1.0e-3
+    for si in 0..doc.sheets.len() {
+        let sheet = doc.sheets[si]
+        let sid = sheet.id
+
+        if !std.f64.is_finite(sheet.width_mm) || !std.f64.is_finite(sheet.height_mm)
+            || sheet.width_mm <= 0.0 || sheet.height_mm <= 0.0
+        {
+            findings.push(DrawingFinding {
+                sheet_id: sid,
+                code: "invalid_sheet_size",
+                severity: .Error,
+                message: "Sheet '${sheet.name}' has non-positive dimensions",
+            })
+        }
+
+        // Empty sheet check
+        if sheet.views.is_empty() {
+            findings.push(DrawingFinding {
+                sheet_id: sid,
+                code: "empty_sheet",
+                severity: .Warning,
+                message: "Sheet '${sheet.name}' has no drawing views",
+            })
+        }
+
+        // Title block completeness checks
+        if sheet.title_block.title.trim_view().is_empty() {
+            findings.push(DrawingFinding {
+                sheet_id: sid,
+                code: "missing_title_block_title",
+                severity: .Warning,
+                message: "Sheet '${sheet.name}' is missing title block field 'title'",
+            })
+        }
+        if sheet.title_block.part_number.trim_view().is_empty() {
+            findings.push(DrawingFinding {
+                sheet_id: sid,
+                code: "missing_title_block_part_number",
+                severity: .Warning,
+                message: "Sheet '${sheet.name}' is missing title block field 'part_number'",
+            })
+        }
+        if sheet.title_block.scale_text.trim_view().is_empty() {
+            findings.push(DrawingFinding {
+                sheet_id: sid,
+                code: "missing_title_block_scale",
+                severity: .Warning,
+                message: "Sheet '${sheet.name}' is missing title block field 'scale_text'",
+            })
+        }
+
+        // View bounds, scale, border, title-block overlap, and pairwise view overlaps
+        let border = sheet.printable_bounds()
+        let tb_bounds = sheet.title_block_bounds()
+        let n_views = sheet.views.len()
+        let view_boxes = Vec.with_capacity<bc_math.Aabb2>(n_views)
+
+        for vi in 0..n_views {
+            let v = sheet.views[vi]
+            if !std.f64.is_finite(v.scale) || v.scale <= 0.0 {
+                findings.push(DrawingFinding {
+                    sheet_id: sid,
+                    code: "invalid_view_scale",
+                    severity: .Error,
+                    message: "View '${v.name}' (#${v.id}) has invalid scale ${v.scale}",
+                })
+            }
+            let b = effective_view_bounds(v)
+            view_boxes.push(b)
+            if !b.is_empty() {
+                if b.min.x < border.min.x - tol
+                    || b.max.x > border.max.x + tol
+                    || b.min.y < border.min.y - tol
+                    || b.max.y > border.max.y + tol
+                {
+                    findings.push(DrawingFinding {
+                        sheet_id: sid,
+                        code: "view_out_of_bounds",
+                        severity: .Error,
+                        message: "View '${v.name}' (#${v.id}) extends outside printable sheet border",
+                    })
+                }
+                if aabb2_strict_overlap(b, tb_bounds, tol) {
+                    findings.push(DrawingFinding {
+                        sheet_id: sid,
+                        code: "view_overlaps_title_block",
+                        severity: .Warning,
+                        message: "View '${v.name}' (#${v.id}) overlaps the sheet title block",
+                    })
+                }
+            }
+        }
+
+        for i in 0..n_views {
+            for j in (i + 1)..n_views {
+                if aabb2_strict_overlap(view_boxes[i], view_boxes[j], tol) {
+                    let va = sheet.views[i]
+                    let vb = sheet.views[j]
+                    findings.push(DrawingFinding {
+                        sheet_id: sid,
+                        code: "overlapping_views",
+                        severity: .Warning,
+                        message: "Views '${va.name}' (#${va.id}) and '${vb.name}' (#${vb.id}) overlap",
+                    })
+                }
+            }
+        }
+
+        // Dangling dimensions
+        for di in 0..sheet.dimensions.len() {
+            let dim = sheet.dimensions[di]
+            let missing_view = dim.view_id != 0u32 && (sheet.find_view_index(dim.view_id) is .None)
+            if dim.dangling || missing_view {
+                findings.push(DrawingFinding {
+                    sheet_id: sid,
+                    code: "dangling_dimension",
+                    severity: .Error,
+                    message: "Dimension #${dim.id} is dangling (not attached to valid view geometry)",
+                })
+            }
+        }
+
+        // Overlapping balloons & duplicate balloon item numbers
+        let n_balloons = sheet.balloons.len()
+        let seen_items: Map<u32, u32> = Map.new()
+        for i in 0..n_balloons {
+            let bi = sheet.balloons[i]
+            match seen_items.get_cloned(bi.item_number) {
+                .Some(first_id) => {
+                    findings.push(DrawingFinding {
+                        sheet_id: sid,
+                        code: "duplicate_balloon_item",
+                        severity: .Warning,
+                        message: "Duplicate balloon item number ${bi.item_number} on balloons #${first_id} and #${bi.id}",
+                    })
+                }
+                .None => {
+                    let _ = seen_items.insert(bi.item_number, bi.id)
+                }
+            }
+
+            for j in (i + 1)..n_balloons {
+                let bj = sheet.balloons[j]
+                let min_sep = bi.radius_mm + bj.radius_mm
+                if bi.pos.dist(bj.pos) < min_sep - tol {
+                    findings.push(DrawingFinding {
+                        sheet_id: sid,
+                        code: "overlapping_balloons",
+                        severity: .Warning,
+                        message: "Balloons #${bi.id} (item ${bi.item_number}) and #${bj.id} (item ${bj.item_number}) overlap",
+                    })
+                }
+            }
+        }
+    }
+
+    findings
+}

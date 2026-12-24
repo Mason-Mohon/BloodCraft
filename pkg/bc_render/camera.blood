@@ -1,0 +1,269 @@
+/// Viewport camera with Z-up CAD conventions, orbit/pan/zoom controls,
+/// bounding-box framing, ray generation, and screen projection.
+namespace bc_render
+
+/// Camera projection type.
+@derive(Copy, Eq, Show)
+pub enum ProjectionKind {
+    Perspective
+    Orthographic
+}
+
+/// Standard CAD viewport orientations for Z-up space.
+@derive(Copy, Eq, Show)
+pub enum StandardView {
+    Iso
+    Front
+    Back
+    Top
+    Bottom
+    Left
+    Right
+    Trimetric
+}
+
+/// Orbit camera in Z-up CAD coordinates.
+@derive(Copy)
+pub struct Camera {
+    pub target: bc_math.Vec3
+    pub yaw: f64
+    pub pitch: f64
+    pub distance: f64
+    pub fov_y_rad: f64
+    pub projection: ProjectionKind
+    pub near: f64
+    pub far: f64
+    pub up: bc_math.Vec3
+}
+
+/// Returns the default front-right-top isometric camera.
+pub fn Camera.iso() -> Camera {
+    Camera {
+        target: bc_math.Vec3.zero()
+        yaw: -std.f64.PI * 0.25
+        pitch: std.f64.atan(1.0 / std.f64.sqrt(2.0))
+        distance: 10.0
+        fov_y_rad: bc_math.deg_to_rad(38.0)
+        projection: .Perspective
+        near: 0.05
+        far: 10000.0
+        up: bc_math.Vec3.unit_z()
+    }
+}
+
+/// Returns a camera for a standard CAD view framed to `aabb`.
+pub fn Camera.standard(v: StandardView, aabb: bc_math.Aabb3) -> Camera {
+    let cam = Camera.iso()
+    match v {
+        .Iso => {
+            cam.yaw = -std.f64.PI * 0.25
+            cam.pitch = std.f64.atan(1.0 / std.f64.sqrt(2.0))
+        }
+        .Front => {
+            cam.yaw = -std.f64.HALF_PI
+            cam.pitch = 0.0
+        }
+        .Back => {
+            cam.yaw = std.f64.HALF_PI
+            cam.pitch = 0.0
+        }
+        .Top => {
+            cam.yaw = -std.f64.HALF_PI
+            cam.pitch = std.f64.HALF_PI
+        }
+        .Bottom => {
+            cam.yaw = -std.f64.HALF_PI
+            cam.pitch = -std.f64.HALF_PI
+        }
+        .Left => {
+            cam.yaw = std.f64.PI
+            cam.pitch = 0.0
+        }
+        .Right => {
+            cam.yaw = 0.0
+            cam.pitch = 0.0
+        }
+        .Trimetric => {
+            cam.yaw = bc_math.deg_to_rad(-35.0)
+            cam.pitch = bc_math.deg_to_rad(25.0)
+        }
+    }
+    if !aabb.is_empty() {
+        cam.fit_aabb(aabb, 1.0)
+    }
+    cam
+}
+
+/// Computes the camera eye position in world space.
+pub fn Camera.eye(c: Camera) -> bc_math.Vec3 {
+    let (sp, cp) = std.f64.sin_cos(c.pitch)
+    let (sy, cy) = std.f64.sin_cos(c.yaw)
+    let offset = bc_math.Vec3.new(cp * cy, cp * sy, sp).scale(c.distance)
+    c.target.add(offset)
+}
+
+/// Computes the orthonormal right, up, and forward basis vectors for `c`.
+priv fn camera_basis(c: Camera) -> (bc_math.Vec3, bc_math.Vec3, bc_math.Vec3) {
+    let (sp, cp) = std.f64.sin_cos(c.pitch)
+    let (sy, cy) = std.f64.sin_cos(c.yaw)
+    let forward = bc_math.Vec3.new(-cp * cy, -cp * sy, -sp).normalize()
+    let world_up = c.up.try_normalize() ?? bc_math.Vec3.unit_z()
+    let right = if std.f64.abs(forward.dot(world_up)) < 0.9999 {
+        forward.cross(world_up).normalize()
+    } else {
+        // Use yaw to keep a continuous horizontal axis at the north and south poles.
+        let fallback = bc_math.Vec3.new(-sy, cy, 0.0)
+        let proj = fallback.reject_from(forward)
+        proj.try_normalize() ?? bc_math.Vec3.unit_x()
+    }
+    let cam_up = right.cross(forward).normalize()
+    (right, cam_up, forward)
+}
+
+/// Computes the right-handed world-to-view matrix.
+pub fn Camera.view_matrix(c: Camera) -> bc_math.Mat4 {
+    let eye = c.eye()
+    let (s, u, f) = camera_basis(c)
+    bc_math.Mat4 {
+        m: [
+            s.x,  s.y,  s.z, -s.dot(eye),
+            u.x,  u.y,  u.z, -u.dot(eye),
+            -f.x, -f.y, -f.z, f.dot(eye),
+            0.0,  0.0,  0.0, 1.0,
+        ]
+    }
+}
+
+/// Computes the view-to-clip projection matrix for viewport `aspect` (width / height).
+pub fn Camera.proj_matrix(c: Camera, aspect: f64) -> bc_math.Mat4 {
+    let safe_aspect = if std.f64.is_finite(aspect) && aspect > 1.0e-6 { aspect } else { 1.0 }
+    let safe_fov = std.f64.clamp(c.fov_y_rad, 0.05, std.f64.PI - 0.05)
+    let safe_near = std.f64.max(c.near, 1.0e-4)
+    let safe_far = std.f64.max(c.far, safe_near + 1.0e-3)
+    match c.projection {
+        .Perspective => bc_math.Mat4.perspective(safe_fov, safe_aspect, safe_near, safe_far)
+        .Orthographic => {
+            let half_h = std.f64.max(c.distance * std.f64.tan(safe_fov * 0.5), 1.0e-4)
+            let half_w = half_h * safe_aspect
+            bc_math.Mat4.orthographic(-half_w, half_w, -half_h, half_h, safe_near, safe_far)
+        }
+    }
+}
+
+/// Computes the combined world-to-clip matrix (`proj * view`).
+pub fn Camera.view_proj(c: Camera, aspect: f64) -> bc_math.Mat4 {
+    c.proj_matrix(aspect).mul(c.view_matrix())
+}
+
+/// Orbits the camera around its target by `d_yaw` and `d_pitch` radians.
+pub fn Camera.orbit(mut c: Camera, d_yaw: f64, d_pitch: f64) {
+    c.yaw = c.yaw + d_yaw
+    c.pitch = std.f64.clamp(c.pitch + d_pitch, -std.f64.HALF_PI, std.f64.HALF_PI)
+}
+
+/// Pans the camera target across the view plane by normalized screen deltas.
+pub fn Camera.pan(mut c: Camera, dx_ndc: f64, dy_ndc: f64, aspect: f64) {
+    let safe_aspect = if std.f64.is_finite(aspect) && aspect > 1.0e-6 { aspect } else { 1.0 }
+    let safe_fov = std.f64.clamp(c.fov_y_rad, 0.05, std.f64.PI - 0.05)
+    let half_h = c.distance * std.f64.tan(safe_fov * 0.5)
+    let half_w = half_h * safe_aspect
+    let (right, cam_up, _) = camera_basis(c)
+    let shift = right.scale(-dx_ndc * half_w).add(cam_up.scale(-dy_ndc * half_h))
+    c.target = c.target.add(shift)
+}
+
+/// Scales the camera zoom by `factor` (`> 1.0` moves closer, `< 1.0` moves farther).
+pub fn Camera.zoom(mut c: Camera, factor: f64) {
+    if !std.f64.is_finite(factor) || factor <= 1.0e-6 { return }
+    c.distance = std.f64.clamp(c.distance / factor, 1.0e-3, 1.0e8)
+}
+
+/// Frames `aabb` inside the viewport with margin for both wide and tall aspects.
+pub fn Camera.fit_aabb(mut c: Camera, aabb: bc_math.Aabb3, aspect: f64) {
+    if aabb.is_empty() { return }
+    let safe_aspect = if std.f64.is_finite(aspect) && aspect > 1.0e-6 { aspect } else { 1.0 }
+    let safe_fov = std.f64.clamp(c.fov_y_rad, 0.05, std.f64.PI - 0.05)
+    c.target = aabb.center()
+
+    let half = aabb.size().scale(0.5)
+    let (right, cam_up, forward) = camera_basis(c)
+    let rx = std.f64.abs(right.x) * half.x + std.f64.abs(right.y) * half.y + std.f64.abs(right.z) * half.z
+    let ry = std.f64.abs(cam_up.x) * half.x + std.f64.abs(cam_up.y) * half.y + std.f64.abs(cam_up.z) * half.z
+    let rz = std.f64.abs(forward.x) * half.x + std.f64.abs(forward.y) * half.y + std.f64.abs(forward.z) * half.z
+
+    let tan_y = std.f64.tan(safe_fov * 0.5)
+    let tan_x = tan_y * safe_aspect
+    let margin = 1.15
+    let d_y = (ry * margin) / tan_y
+    let d_x = (rx * margin) / tan_x
+    let req = std.f64.max(d_x, d_y)
+
+    let dist = match c.projection {
+        .Perspective => std.f64.max(req + rz, 1.0e-2)
+        .Orthographic => std.f64.max(req, rz * 1.5 + 1.0e-2)
+    }
+    c.distance = std.f64.clamp(dist, 1.0e-2, 1.0e8)
+    let front_clearance = std.f64.max(c.distance - rz * 1.25, c.distance * 0.005)
+    c.near = std.f64.max(1.0e-3, front_clearance * 0.1)
+    c.far = std.f64.max(c.near + 10.0, (c.distance + rz) * 10.0)
+}
+
+/// Builds a world-space ray through pixel coordinate `(px, py)` (top-left origin).
+pub fn Camera.pixel_ray(c: Camera, px: f64, py: f64, width: u32, height: u32) -> bc_math.Ray3 {
+    let wf = if width > 0u32 { width.to_f64() } else { 1.0 }
+    let hf = if height > 0u32 { height.to_f64() } else { 1.0 }
+    let aspect = wf / hf
+    let ndc_x = (px / wf) * 2.0 - 1.0
+    let ndc_y = 1.0 - (py / hf) * 2.0
+    let safe_fov = std.f64.clamp(c.fov_y_rad, 0.05, std.f64.PI - 0.05)
+    let tan_y = std.f64.tan(safe_fov * 0.5)
+    let tan_x = tan_y * aspect
+    let (right, cam_up, forward) = camera_basis(c)
+    let eye = c.eye()
+
+    match c.projection {
+        .Perspective => {
+            let dir = forward
+                .add(right.scale(ndc_x * tan_x))
+                .add(cam_up.scale(ndc_y * tan_y))
+                .normalize()
+            bc_math.Ray3 { origin: eye, dir }
+        }
+        .Orthographic => {
+            let half_h = c.distance * tan_y
+            let half_w = half_h * aspect
+            let origin = eye
+                .add(right.scale(ndc_x * half_w))
+                .add(cam_up.scale(ndc_y * half_h))
+            bc_math.Ray3 { origin, dir: forward }
+        }
+    }
+}
+
+/// Projects a world-space point to `(screen_x, screen_y, depth)` with `depth` in `[0, 1]`.
+pub fn Camera.project_point(
+    c: Camera,
+    world: bc_math.Vec3,
+    width: u32,
+    height: u32,
+) -> Option<(f64, f64, f64)> {
+    if width == 0u32 || height == 0u32 { return .None }
+    let wf = width.to_f64()
+    let hf = height.to_f64()
+    let vp = c.view_proj(wf / hf)
+    let clip = vp.transform_vec4(bc_math.Vec4.from_vec3(world, 1.0))
+    if !std.f64.is_finite(clip.w) || clip.w <= 1.0e-12 {
+        return .None
+    }
+    let inv_w = 1.0 / clip.w
+    let ndc_x = clip.x * inv_w
+    let ndc_y = clip.y * inv_w
+    let ndc_z = clip.z * inv_w
+    if ndc_z < -1.0 - 1.0e-9 || ndc_z > 1.0 + 1.0e-9 {
+        return .None
+    }
+    let sx = (ndc_x * 0.5 + 0.5) * wf
+    let sy = (0.5 - ndc_y * 0.5) * hf
+    let depth = ndc_z * 0.5 + 0.5
+    .Some((sx, sy, depth))
+}

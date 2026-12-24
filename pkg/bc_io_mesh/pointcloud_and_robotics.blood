@@ -1,0 +1,950 @@
+/// Point cloud I/O, voxel downsampling, primitive fitting (RANSAC plane & cylinder), and robotics/CAM XML export (URDF, MJCF, SprutCAM OSD).
+namespace bc_io_mesh
+
+/// 3D point cloud with optional per-point normals and RGBA8 colors.
+pub struct PointCloud {
+    pub name: str
+    pub points: Vec<bc_math.Vec3>
+    pub normals: Vec<bc_math.Vec3>
+    pub colors: Vec<bc_color.Rgba8>
+}
+
+/// Rigid robot link definition for URDF and MuJoCo MJCF export.
+pub struct RobotLink {
+    pub name: str
+    pub mass_kg: f64
+    pub com_m: bc_math.Vec3
+    pub inertia_diag: bc_math.Vec3
+    pub mesh_file: str
+    pub color: bc_color.Rgba
+}
+
+/// Kinematic robot joint definition for URDF and MuJoCo MJCF export.
+pub struct RobotJoint {
+    pub name: str
+    pub kind: str
+    pub parent: str
+    pub child: str
+    pub origin_m: bc_math.Vec3
+    pub axis: bc_math.Vec3
+    pub lower: f64
+    pub upper: f64
+}
+
+// ---------------------------------------------------------------------------
+// 1. XYZ Point Cloud Import & Export
+// ---------------------------------------------------------------------------
+
+/// Clamps an RGB channel value (either `0..255` or normalized `0..1`) to `u8`.
+priv fn parse_color_channel(v: f64, normalized: bool) -> u8 {
+    let scaled = if normalized { v * 255.0 } else { v }
+    std.f64.round(bc_math.clamp_f64(scaled, 0.0, 255.0)).to_u8()
+}
+
+/// Imports an ASCII XYZ point cloud (`x y z`, `x y z nx ny nz`, `x y z r g b`, or `x y z nx ny nz r g b`).
+pub fn import_xyz(text: str) -> PointCloud fails { IoError } {
+    let spans = split_line_spans(text)
+    let rows: Vec<Vec<f64>> = []
+    for si in 0..spans.len() {
+        let (a, b) = spans[si]
+        let lv: view str = text[a..b]
+        let tr: view str = lv.trim_view()
+        if tr.is_empty() || tr.byte(0) == '#' || tr.byte(0) == '/' { continue }
+        let toks = split_ws_or_comma(tr.to_owned())
+        if toks.len() < 3 {
+            fail io_err("XYZ", "XYZ line needs at least 3 coordinates")
+        }
+        let vals = Vec.with_capacity<f64>(toks.len())
+        for k in 0..toks.len() {
+            vals.push(parse_f64_io(toks[k], "XYZ")?)
+        }
+        rows.push(move vals)
+    }
+
+    if rows.is_empty() {
+        fail io_err("XYZ", "XYZ input contains no points")
+    }
+
+    // Determine whether 6-column rows store colors (0..255) or unit normals
+    let has_six_cols = rows[0].len() >= 6 && rows[0].len() < 9
+    let six_is_color = false
+    if has_six_cols {
+        let any_gt_one = false
+        let any_neg = false
+        for i in 0..rows.len() {
+            let r = rows[i]
+            if r.len() < 6 { continue }
+            if r[3] > 1.001 || r[4] > 1.001 || r[5] > 1.001 { any_gt_one = true }
+            if r[3] < 0.0 || r[4] < 0.0 || r[5] < 0.0 { any_neg = true }
+        }
+        six_is_color = any_gt_one && !any_neg
+    }
+
+    let points = Vec.with_capacity<bc_math.Vec3>(rows.len())
+    let normals: Vec<bc_math.Vec3> = []
+    let colors: Vec<bc_color.Rgba8> = []
+
+    for i in 0..rows.len() {
+        let r = rows[i]
+        points.push(bc_math.Vec3.new(r[0], r[1], r[2]))
+        if r.len() >= 9 {
+            normals.push(bc_math.Vec3.new(r[3], r[4], r[5]))
+            let norm_c = r[6] <= 1.0 && r[7] <= 1.0 && r[8] <= 1.0
+            colors.push(bc_color.Rgba8 {
+                r: parse_color_channel(r[6], norm_c)
+                g: parse_color_channel(r[7], norm_c)
+                b: parse_color_channel(r[8], norm_c)
+                a: 255u8
+            })
+        } else if r.len() >= 6 {
+            if six_is_color {
+                colors.push(bc_color.Rgba8 {
+                    r: parse_color_channel(r[3], false)
+                    g: parse_color_channel(r[4], false)
+                    b: parse_color_channel(r[5], false)
+                    a: 255u8
+                })
+            } else {
+                normals.push(bc_math.Vec3.new(r[3], r[4], r[5]))
+            }
+        }
+    }
+
+    PointCloud { name: "xyz_cloud", points, normals, colors }
+}
+
+/// Exports `pc` to ASCII XYZ text.
+pub fn export_xyz(pc: PointCloud) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = pc.points.len()
+    let has_n = pc.normals.len() == n && n > 0
+    let has_c = pc.colors.len() == n && n > 0
+
+    for i in 0..n {
+        let p = pc.points[i]
+        bytes_push_f64(mut out, p.x)
+        out.push_byte(' ')
+        bytes_push_f64(mut out, p.y)
+        out.push_byte(' ')
+        bytes_push_f64(mut out, p.z)
+        if has_n {
+            let nm = pc.normals[i]
+            out.push_byte(' ')
+            bytes_push_f64(mut out, nm.x)
+            out.push_byte(' ')
+            bytes_push_f64(mut out, nm.y)
+            out.push_byte(' ')
+            bytes_push_f64(mut out, nm.z)
+        }
+        if has_c {
+            let c = pc.colors[i]
+            out.push_byte(' ')
+            bytes_push_u64(mut out, c.r.to_u64())
+            out.push_byte(' ')
+            bytes_push_u64(mut out, c.g.to_u64())
+            out.push_byte(' ')
+            bytes_push_u64(mut out, c.b.to_u64())
+        }
+        out.push_byte('\n')
+    }
+    bytes_into_string(move out)
+}
+
+// ---------------------------------------------------------------------------
+// 2. PCD v0.7 ASCII Import & Export
+// ---------------------------------------------------------------------------
+
+/// Exports `pc` to an ASCII PCD v0.7 string.
+pub fn export_pcd_ascii(pc: PointCloud) -> str {
+    let n = pc.points.len()
+    let has_n = pc.normals.len() == n && n > 0
+    let has_c = pc.colors.len() == n && n > 0
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("# .PCD v0.7 - Point Cloud Data file format\nVERSION 0.7\nFIELDS x y z")
+    if has_n { out.push_str(" normal_x normal_y normal_z") }
+    if has_c { out.push_str(" rgb") }
+    out.push_str("\nSIZE 4 4 4")
+    if has_n { out.push_str(" 4 4 4") }
+    if has_c { out.push_str(" 4") }
+    out.push_str("\nTYPE F F F")
+    if has_n { out.push_str(" F F F") }
+    if has_c { out.push_str(" U") }
+    out.push_str("\nCOUNT 1 1 1")
+    if has_n { out.push_str(" 1 1 1") }
+    if has_c { out.push_str(" 1") }
+    out.push_str("\nWIDTH ")
+    bytes_push_u64(mut out, n)
+    out.push_str("\nHEIGHT 1\nVIEWPOINT 0 0 0 1 0 0 0\nPOINTS ")
+    bytes_push_u64(mut out, n)
+    out.push_str("\nDATA ascii\n")
+
+    for i in 0..n {
+        let p = pc.points[i]
+        bytes_push_f64(mut out, p.x)
+        out.push_byte(' ')
+        bytes_push_f64(mut out, p.y)
+        out.push_byte(' ')
+        bytes_push_f64(mut out, p.z)
+        if has_n {
+            let nm = pc.normals[i]
+            out.push_byte(' ')
+            bytes_push_f64(mut out, nm.x)
+            out.push_byte(' ')
+            bytes_push_f64(mut out, nm.y)
+            out.push_byte(' ')
+            bytes_push_f64(mut out, nm.z)
+        }
+        if has_c {
+            let c = pc.colors[i]
+            let packed = (c.r.to_u64() << 16) | (c.g.to_u64() << 8) | c.b.to_u64()
+            out.push_byte(' ')
+            bytes_push_u64(mut out, packed)
+        }
+        out.push_byte('\n')
+    }
+    bytes_into_string(move out)
+}
+
+/// Imports an ASCII PCD point cloud file.
+pub fn import_pcd(text: str) -> PointCloud fails { IoError } {
+    let spans = split_line_spans(text)
+    let fields: Vec<str> = []
+    let data_line: Option<u64> = .None
+    let is_ascii = false
+
+    for si in 0..spans.len() {
+        let (a, b) = spans[si]
+        let lv: view str = text[a..b]
+        let tr: view str = lv.trim_view()
+        if tr.is_empty() || tr.byte(0) == '#' { continue }
+        let toks = split_ws(tr.to_owned())
+        if toks.is_empty() { continue }
+        let kw = std.text.ascii_upper_str(toks[0])
+        if kw == "FIELDS" {
+            for k in 1..toks.len() {
+                fields.push(std.text.ascii_lower_str(toks[k]))
+            }
+        } else if kw == "DATA" && toks.len() >= 2 {
+            let mode = std.text.ascii_lower_str(toks[1])
+            if mode != "ascii" {
+                fail io_err("PCD", "Unsupported PCD DATA mode: $mode")
+            }
+            is_ascii = true
+            data_line = .Some(si + 1)
+            break
+        }
+    }
+
+    let .Some(start_line) = data_line else {
+        fail io_err("PCD", "Missing PCD DATA header")
+    }
+    if !is_ascii || fields.is_empty() {
+        fail io_err("PCD", "Missing PCD FIELDS header")
+    }
+
+    let ix: Option<u64> = .None
+    let iy: Option<u64> = .None
+    let iz: Option<u64> = .None
+    let inx: Option<u64> = .None
+    let iny: Option<u64> = .None
+    let inz: Option<u64> = .None
+    let irgb: Option<u64> = .None
+    let ir: Option<u64> = .None
+    let ig: Option<u64> = .None
+    let ib: Option<u64> = .None
+
+    for i in 0..fields.len() {
+        let f = fields[i]
+        if f == "x" { ix = .Some(i) }
+        else if f == "y" { iy = .Some(i) }
+        else if f == "z" { iz = .Some(i) }
+        else if f == "normal_x" || f == "nx" { inx = .Some(i) }
+        else if f == "normal_y" || f == "ny" { iny = .Some(i) }
+        else if f == "normal_z" || f == "nz" { inz = .Some(i) }
+        else if f == "rgb" || f == "rgba" { irgb = .Some(i) }
+        else if f == "r" { ir = .Some(i) }
+        else if f == "g" { ig = .Some(i) }
+        else if f == "b" { ib = .Some(i) }
+    }
+
+    let .Some(fx) = ix else { fail io_err("PCD", "PCD header missing x field") }
+    let .Some(fy) = iy else { fail io_err("PCD", "PCD header missing y field") }
+    let .Some(fz) = iz else { fail io_err("PCD", "PCD header missing z field") }
+
+    let points: Vec<bc_math.Vec3> = []
+    let normals: Vec<bc_math.Vec3> = []
+    let colors: Vec<bc_color.Rgba8> = []
+
+    for si in start_line..spans.len() {
+        let (a, b) = spans[si]
+        let lv: view str = text[a..b]
+        let tr: view str = lv.trim_view()
+        if tr.is_empty() || tr.byte(0) == '#' { continue }
+        let toks = split_ws(tr.to_owned())
+        if toks.len() < fields.len() { continue }
+
+        let x = parse_f64_io(toks[fx], "PCD")?
+        let y = parse_f64_io(toks[fy], "PCD")?
+        let z = parse_f64_io(toks[fz], "PCD")?
+        points.push(bc_math.Vec3.new(x, y, z))
+
+        if inx is .Some(ax) {
+            if iny is .Some(ay) {
+                if inz is .Some(az) {
+                    normals.push(bc_math.Vec3.new(
+                        parse_f64_io(toks[ax], "PCD")?,
+                        parse_f64_io(toks[ay], "PCD")?,
+                        parse_f64_io(toks[az], "PCD")?,
+                    ))
+                }
+            }
+        }
+        if irgb is .Some(ac) {
+            let packed: u32 = if (try parse_u64_io(toks[ac], "PCD")) is .Ok(u) {
+                u.to_u32()
+            } else {
+                parse_f64_io(toks[ac], "PCD")?.to_f32().to_bits()
+            }
+            colors.push(bc_color.Rgba8 {
+                r: ((packed >> 16) & 0xffu32).to_u8()
+                g: ((packed >> 8) & 0xffu32).to_u8()
+                b: (packed & 0xffu32).to_u8()
+                a: 255u8
+            })
+        } else if ir is .Some(ar) {
+            if ig is .Some(ag) {
+                if ib is .Some(ab) {
+                    let rv = parse_f64_io(toks[ar], "PCD")?
+                    let gv = parse_f64_io(toks[ag], "PCD")?
+                    let bv = parse_f64_io(toks[ab], "PCD")?
+                    let norm_c = rv <= 1.0 && gv <= 1.0 && bv <= 1.0
+                    colors.push(bc_color.Rgba8 {
+                        r: parse_color_channel(rv, norm_c)
+                        g: parse_color_channel(gv, norm_c)
+                        b: parse_color_channel(bv, norm_c)
+                        a: 255u8
+                    })
+                }
+            }
+        }
+    }
+
+    PointCloud { name: "pcd_cloud", points, normals, colors }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Voxel Downsampling, RANSAC Plane Fitting, and Cylinder Fitting
+// ---------------------------------------------------------------------------
+
+/// Integer voxel coordinate key for spatial hashing.
+@derive(Copy, Eq, Hash)
+priv struct VoxelKey {
+    priv x: i64
+    priv y: i64
+    priv z: i64
+}
+
+/// Accumulated sums inside one voxel cell.
+@derive(Copy)
+priv struct VoxelAccum {
+    priv sum_p: bc_math.Vec3
+    priv sum_n: bc_math.Vec3
+    priv sum_r: u64
+    priv sum_g: u64
+    priv sum_b: u64
+    priv sum_a: u64
+    priv count: u64
+}
+
+/// Downsamples `pc` by averaging all points inside each cubic voxel of side `voxel_mm`.
+pub fn downsample_voxel(pc: PointCloud, voxel_mm: f64) -> PointCloud {
+    let n = pc.points.len()
+    if n == 0 || !std.f64.is_finite(voxel_mm) || voxel_mm <= bc_math.EPS {
+        return pc.clone()
+    }
+    let inv = 1.0 / voxel_mm
+    let has_n = pc.normals.len() == n
+    let has_c = pc.colors.len() == n
+    let buckets: Map<VoxelKey, u64> = Map.new()
+    let accs: Vec<VoxelAccum> = []
+
+    for i in 0..n {
+        let p = pc.points[i]
+        let key = VoxelKey {
+            x: std.f64.floor(p.x * inv).to_i64()
+            y: std.f64.floor(p.y * inv).to_i64()
+            z: std.f64.floor(p.z * inv).to_i64()
+        }
+        let nm = if has_n { pc.normals[i] } else { bc_math.Vec3.zero() }
+        let cr: u64 = if has_c { pc.colors[i].r.to_u64() } else { 0 }
+        let cg: u64 = if has_c { pc.colors[i].g.to_u64() } else { 0 }
+        let cb: u64 = if has_c { pc.colors[i].b.to_u64() } else { 0 }
+        let ca: u64 = if has_c { pc.colors[i].a.to_u64() } else { 0 }
+
+        match buckets.get_cloned(key) {
+            .Some(idx) => {
+                accs[idx].sum_p = accs[idx].sum_p.add(p)
+                accs[idx].sum_n = accs[idx].sum_n.add(nm)
+                accs[idx].sum_r += cr
+                accs[idx].sum_g += cg
+                accs[idx].sum_b += cb
+                accs[idx].sum_a += ca
+                accs[idx].count += 1
+            }
+            .None => {
+                let idx = accs.len()
+                let _ = buckets.insert(key, idx)
+                accs.push(VoxelAccum {
+                    sum_p: p
+                    sum_n: nm
+                    sum_r: cr
+                    sum_g: cg
+                    sum_b: cb
+                    sum_a: ca
+                    count: 1
+                })
+            }
+        }
+    }
+
+    let out_p = Vec.with_capacity<bc_math.Vec3>(accs.len())
+    let out_n: Vec<bc_math.Vec3> = []
+    let out_c: Vec<bc_color.Rgba8> = []
+    for i in 0..accs.len() {
+        let a = accs[i]
+        let inv_c = 1.0 / a.count.to_f64()
+        out_p.push(a.sum_p.scale(inv_c))
+        if has_n {
+            out_n.push(a.sum_n.try_normalize() ?? bc_math.Vec3.unit_z())
+        }
+        if has_c {
+            out_c.push(bc_color.Rgba8 {
+                r: (a.sum_r / a.count).to_u8()
+                g: (a.sum_g / a.count).to_u8()
+                b: (a.sum_b / a.count).to_u8()
+                a: (a.sum_a / a.count).to_u8()
+            })
+        }
+    }
+
+    PointCloud { name: pc.name.clone(), points: out_p, normals: out_n, colors: out_c }
+}
+
+/// Computes the 3x3 covariance matrix and centroid of `pts`.
+priv fn points_centroid_cov(pts: [bc_math.Vec3]) -> (bc_math.Vec3, bc_math.Mat3) {
+    let n = pts.len()
+    if n == 0 { return (bc_math.Vec3.zero(), bc_math.Mat3.zero()) }
+    let sum = bc_math.Vec3.zero()
+    for i in 0..n { sum = sum.add(pts[i]) }
+    let mean = sum.scale(1.0 / n.to_f64())
+
+    let cxx = 0.0; let cxy = 0.0; let cxz = 0.0
+    let cyy = 0.0; let cyz = 0.0; let czz = 0.0
+    for i in 0..n {
+        let d = pts[i].sub(mean)
+        cxx += d.x * d.x
+        cxy += d.x * d.y
+        cxz += d.x * d.z
+        cyy += d.y * d.y
+        cyz += d.y * d.z
+        czz += d.z * d.z
+    }
+    let inv = 1.0 / n.to_f64()
+    let cov = bc_math.Mat3 {
+        m00: cxx * inv, m01: cxy * inv, m02: cxz * inv
+        m10: cxy * inv, m11: cyy * inv, m12: cyz * inv
+        m20: cxz * inv, m21: cyz * inv, m22: czz * inv
+    }
+    (mean, cov)
+}
+
+/// Fits a dominant 3D plane to `pc` using deterministic RANSAC followed by PCA inlier refinement.
+pub fn fit_plane_ransac(pc: PointCloud, tol_mm: f64, iters: u64) -> Option<(bc_math.Plane, u64)> {
+    let n = pc.points.len()
+    if n < 3 || !std.f64.is_finite(tol_mm) || tol_mm < 0.0 {
+        return .None
+    }
+    let steps = if iters == 0 { 100 } else { iters }
+    let rng = bc_math.Rng.new(0x5eed_cafe_1234_5678u64)
+
+    let best_plane = bc_math.Plane.xy()
+    let best_count: u64 = 0
+    let found = false
+
+    for _ in 0..steps {
+        let i0 = rng.next_u64() % n
+        let i1 = rng.next_u64() % n
+        let i2 = rng.next_u64() % n
+        if i0 == i1 || i1 == i2 || i2 == i0 { continue }
+        let .Some(pl) = bc_math.Plane.from_three_points(pc.points[i0], pc.points[i1], pc.points[i2]) else {
+            continue
+        }
+        let count: u64 = 0
+        for k in 0..n {
+            if std.f64.abs(pl.signed_distance(pc.points[k])) <= tol_mm {
+                count += 1
+            }
+        }
+        if count > best_count {
+            best_count = count
+            best_plane = pl
+            found = true
+        }
+    }
+
+    if !found || best_count < 3 {
+        return .None
+    }
+
+    // Refine the winning plane via PCA over all inliers
+    let inliers = Vec.with_capacity<bc_math.Vec3>(best_count)
+    for k in 0..n {
+        if std.f64.abs(best_plane.signed_distance(pc.points[k])) <= tol_mm {
+            inliers.push(pc.points[k])
+        }
+    }
+    let (mean, cov) = points_centroid_cov(inliers.view_of())
+    let (evals, evecs) = bc_math.eigen_sym_3x3(cov)
+    let ev: [f64; 3] = [evals.x, evals.y, evals.z]
+    let cols: [bc_math.Vec3; 3] = [
+        bc_math.Vec3.new(evecs.m00, evecs.m10, evecs.m20),
+        bc_math.Vec3.new(evecs.m01, evecs.m11, evecs.m21),
+        bc_math.Vec3.new(evecs.m02, evecs.m12, evecs.m22),
+    ]
+    let min_i: u64 = 0
+    if ev[1] < ev[min_i] { min_i = 1 }
+    if ev[2] < ev[min_i] { min_i = 2 }
+    let refined_n = cols[min_i].try_normalize() ?? best_plane.normal
+    let refined = bc_math.Plane.from_origin_normal(mean, refined_n)
+
+    let ref_count: u64 = 0
+    for k in 0..n {
+        if std.f64.abs(refined.signed_distance(pc.points[k])) <= tol_mm {
+            ref_count += 1
+        }
+    }
+    if ref_count >= best_count {
+        .Some((refined, ref_count))
+    } else {
+        .Some((best_plane, best_count))
+    }
+}
+
+/// Fits a 2D circle `(cx, cy, radius)` and RMS radial residual to points projected along `axis`.
+priv fn fit_circle_projected(
+    pts: [bc_math.Vec3],
+    origin_ref: bc_math.Vec3,
+    axis: bc_math.Vec3,
+) -> Option<(bc_math.Vec3, f64, f64)> {
+    let n = pts.len()
+    if n < 3 { return .None }
+    let (u, v) = axis.orthogonal_basis()
+
+    // Kasa algebraic circle least-squares: 2*x*cx + 2*y*cy + c0 = x^2 + y^2
+    let s_xx = 0.0; let s_xy = 0.0; let s_x = 0.0
+    let s_yy = 0.0; let s_y = 0.0
+    let b0 = 0.0; let b1 = 0.0; let b2 = 0.0
+    let nf = n.to_f64()
+
+    for i in 0..n {
+        let rel = pts[i].sub(origin_ref)
+        let x = rel.dot(u)
+        let y = rel.dot(v)
+        let r2 = x * x + y * y
+        s_xx += 4.0 * x * x
+        s_xy += 4.0 * x * y
+        s_x += 2.0 * x
+        s_yy += 4.0 * y * y
+        s_y += 2.0 * y
+        b0 += 2.0 * x * r2
+        b1 += 2.0 * y * r2
+        b2 += r2
+    }
+
+    let mat = bc_math.Mat3 {
+        m00: s_xx, m01: s_xy, m02: s_x
+        m10: s_xy, m11: s_yy, m12: s_y
+        m20: s_x,  m21: s_y,  m22: nf
+    }
+    let sol = mat.solve_3x3(bc_math.Vec3.new(b0, b1, b2))?
+    let cx = sol.x
+    let cy = sol.y
+    let r2 = sol.z + cx * cx + cy * cy
+    if !std.f64.is_finite(r2) || r2 <= bc_math.EPS { return .None }
+    let radius = std.f64.sqrt(r2)
+
+    let err_sq = 0.0
+    for i in 0..n {
+        let rel = pts[i].sub(origin_ref)
+        let dx = rel.dot(u) - cx
+        let dy = rel.dot(v) - cy
+        let dr = std.f64.hypot(dx, dy) - radius
+        err_sq += dr * dr
+    }
+    let rms = std.f64.sqrt(err_sq / nf)
+    let center_3d = origin_ref.add(u.scale(cx)).add(v.scale(cy))
+    .Some((center_3d, radius, rms))
+}
+
+/// Fits a 3D circular cylinder `(origin_on_axis, unit_axis, radius)` to `pts`.
+pub fn fit_cylinder_from_points(pts: [bc_math.Vec3]) -> Option<(bc_math.Vec3, bc_math.Vec3, f64)> {
+    if pts.len() < 5 { return .None }
+    let (mean, cov) = points_centroid_cov(pts)
+    let (_, evecs) = bc_math.eigen_sym_3x3(cov)
+
+    // Evaluate PCA eigenvectors and standard cardinal axes as initial axis candidates
+    let cands: [bc_math.Vec3; 6] = [
+        bc_math.Vec3.new(evecs.m00, evecs.m10, evecs.m20),
+        bc_math.Vec3.new(evecs.m01, evecs.m11, evecs.m21),
+        bc_math.Vec3.new(evecs.m02, evecs.m12, evecs.m22),
+        bc_math.Vec3.unit_x(),
+        bc_math.Vec3.unit_y(),
+        bc_math.Vec3.unit_z(),
+    ]
+
+    let best_axis = bc_math.Vec3.unit_z()
+    let best_origin = mean
+    let best_radius = 0.0
+    let best_rms = std.f64.INFINITY
+    let found = false
+
+    for i in 0..6u64 {
+        let .Some(ax) = cands[i].try_normalize() else { continue }
+        if fit_circle_projected(pts, mean, ax) is .Some((orig, rad, rms)) {
+            if rms < best_rms {
+                best_rms = rms
+                best_axis = ax
+                best_origin = orig
+                best_radius = rad
+                found = true
+            }
+        }
+    }
+    if !found { return .None }
+
+    // Coordinate pattern-search refinement on the unit sphere around `best_axis`
+    let step: f64 = 0.25
+    for _ in 0..24u64 {
+        let improved = false
+        let (tu, tv) = best_axis.orthogonal_basis()
+        let offsets: [(f64, f64); 8] = [
+            (step, 0.0), (-step, 0.0), (0.0, step), (0.0, -step),
+            (step, step), (step, -step), (-step, step), (-step, -step),
+        ]
+        for k in 0..8u64 {
+            let (du, dv) = offsets[k]
+            let trial = best_axis.add(tu.scale(du)).add(tv.scale(dv)).normalize()
+            if fit_circle_projected(pts, mean, trial) is .Some((orig, rad, rms)) {
+                if rms < best_rms - 1.0e-12 {
+                    best_rms = rms
+                    best_axis = trial
+                    best_origin = orig
+                    best_radius = rad
+                    improved = true
+                }
+            }
+        }
+        if !improved {
+            step *= 0.5
+            if step < 1.0e-7 { break }
+        }
+    }
+
+    .Some((best_origin, best_axis.normalize(), best_radius))
+}
+
+// ---------------------------------------------------------------------------
+// 4. Robotics & CAM XML Export (URDF, MJCF, SprutCAM OSD)
+// ---------------------------------------------------------------------------
+
+/// Appends a space-separated 3D vector to `b`.
+priv fn push_vec3_space(mut b: std.bytes.Bytes, v: bc_math.Vec3) {
+    bytes_push_f64(mut b, v.x)
+    b.push_byte(' ')
+    bytes_push_f64(mut b, v.y)
+    b.push_byte(' ')
+    bytes_push_f64(mut b, v.z)
+}
+
+/// Exports robot links and joints as a ROS URDF XML document.
+pub fn export_urdf(robot_name: str, links: [RobotLink], joints: [RobotJoint]) -> str {
+    let rname = if robot_name.is_empty() { "robot" } else { robot_name }
+    let out = std.bytes.Bytes.new()
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<robot name=\"")
+    push_xml_escaped(mut out, rname)
+    out.push_str("\">\n")
+
+    for i in 0..links.len() {
+        let l = links[i]
+        out.push_str("  <link name=\"")
+        push_xml_escaped(mut out, l.name)
+        out.push_str("\">\n    <inertial>\n      <origin xyz=\"")
+        push_vec3_space(mut out, l.com_m)
+        out.push_str("\" rpy=\"0 0 0\"/>\n      <mass value=\"")
+        bytes_push_f64(mut out, l.mass_kg)
+        out.push_str("\"/>\n      <inertia ixx=\"")
+        bytes_push_f64(mut out, l.inertia_diag.x)
+        out.push_str("\" ixy=\"0\" ixz=\"0\" iyy=\"")
+        bytes_push_f64(mut out, l.inertia_diag.y)
+        out.push_str("\" iyz=\"0\" izz=\"")
+        bytes_push_f64(mut out, l.inertia_diag.z)
+        out.push_str("\"/>\n    </inertial>\n    <visual>\n      <origin xyz=\"0 0 0\" rpy=\"0 0 0\"/>\n      <geometry>\n        <mesh filename=\"")
+        push_xml_escaped(mut out, l.mesh_file)
+        out.push_str("\"/>\n      </geometry>\n      <material name=\"")
+        push_xml_escaped(mut out, "${l.name}_mat")
+        out.push_str("\">\n        <color rgba=\"")
+        bytes_push_f64(mut out, l.color.r.to_f64())
+        out.push_byte(' ')
+        bytes_push_f64(mut out, l.color.g.to_f64())
+        out.push_byte(' ')
+        bytes_push_f64(mut out, l.color.b.to_f64())
+        out.push_byte(' ')
+        bytes_push_f64(mut out, l.color.a.to_f64())
+        out.push_str("\"/>\n      </material>\n    </visual>\n    <collision>\n      <origin xyz=\"0 0 0\" rpy=\"0 0 0\"/>\n      <geometry>\n        <mesh filename=\"")
+        push_xml_escaped(mut out, l.mesh_file)
+        out.push_str("\"/>\n      </geometry>\n    </collision>\n  </link>\n")
+    }
+
+    for i in 0..joints.len() {
+        let j = joints[i]
+        let jtype = if j.kind.is_empty() { "fixed" } else { j.kind }
+        out.push_str("  <joint name=\"")
+        push_xml_escaped(mut out, j.name)
+        out.push_str("\" type=\"")
+        push_xml_escaped(mut out, jtype)
+        out.push_str("\">\n    <parent link=\"")
+        push_xml_escaped(mut out, j.parent)
+        out.push_str("\"/>\n    <child link=\"")
+        push_xml_escaped(mut out, j.child)
+        out.push_str("\"/>\n    <origin xyz=\"")
+        push_vec3_space(mut out, j.origin_m)
+        out.push_str("\" rpy=\"0 0 0\"/>\n")
+        if jtype != "fixed" {
+            out.push_str("    <axis xyz=\"")
+            push_vec3_space(mut out, j.axis)
+            out.push_str("\"/>\n    <limit lower=\"")
+            bytes_push_f64(mut out, j.lower)
+            out.push_str("\" upper=\"")
+            bytes_push_f64(mut out, j.upper)
+            out.push_str("\" effort=\"100\" velocity=\"10\"/>\n")
+        }
+        out.push_str("  </joint>\n")
+    }
+
+    out.push_str("</robot>\n")
+    bytes_into_string(move out)
+}
+
+/// Appends indentation of `level * 2` ASCII spaces to `out`.
+priv fn push_indent(mut out: std.bytes.Bytes, level: u64) {
+    for _ in 0..(level * 2) { out.push_byte(' ') }
+}
+
+/// Maps a URDF/generic joint kind to a MuJoCo MJCF joint type.
+priv fn mjcf_joint_type(kind: str) -> str {
+    let low = std.text.ascii_lower_str(kind)
+    match low {
+        "revolute" | "continuous" | "hinge" => "hinge"
+        "prismatic" | "slide" => "slide"
+        "ball" => "ball"
+        "free" => "free"
+        _ => "fixed"
+    }
+}
+
+/// Recursively emits a MuJoCo `<body>` element and its child bodies with cycle protection.
+priv fn emit_mjcf_body(
+    mut out: std.bytes.Bytes,
+    link_idx: u64,
+    pos: bc_math.Vec3,
+    attach_joint: Option<u64>,
+    links: [RobotLink],
+    joints: [RobotJoint],
+    mut visited: Vec<bool>,
+    indent: u64,
+) {
+    if link_idx >= links.len() || visited[link_idx] || indent > 32 { return }
+    visited[link_idx] = true
+    let l = links[link_idx]
+    let mesh_id = sanitize_ident("${l.name}_mesh", "mesh_$link_idx")
+    let mat_id = sanitize_ident("${l.name}_mat", "mat_$link_idx")
+
+    push_indent(mut out, indent)
+    out.push_str("<body name=\"")
+    push_xml_escaped(mut out, l.name)
+    out.push_str("\" pos=\"")
+    push_vec3_space(mut out, pos)
+    out.push_str("\">\n")
+
+    push_indent(mut out, indent + 1)
+    out.push_str("<inertial pos=\"")
+    push_vec3_space(mut out, l.com_m)
+    out.push_str("\" mass=\"")
+    bytes_push_f64(mut out, l.mass_kg)
+    out.push_str("\" diaginertia=\"")
+    push_vec3_space(mut out, l.inertia_diag)
+    out.push_str("\"/>\n")
+
+    if attach_joint is .Some(ji) {
+        let j = joints[ji]
+        let mtype = mjcf_joint_type(j.kind)
+        if mtype != "fixed" {
+            push_indent(mut out, indent + 1)
+            out.push_str("<joint name=\"")
+            push_xml_escaped(mut out, j.name)
+            out.push_str("\" type=\"")
+            out.push_str(mtype)
+            out.push_str("\" axis=\"")
+            push_vec3_space(mut out, j.axis)
+            out.push_str("\" limited=\"true\" range=\"")
+            bytes_push_f64(mut out, j.lower)
+            out.push_byte(' ')
+            bytes_push_f64(mut out, j.upper)
+            out.push_str("\"/>\n")
+        }
+    }
+
+    push_indent(mut out, indent + 1)
+    out.push_str("<geom type=\"mesh\" mesh=\"")
+    out.push_str(mesh_id)
+    out.push_str("\" material=\"")
+    out.push_str(mat_id)
+    out.push_str("\"/>\n")
+
+    // Emit child bodies connected by joints whose `parent == l.name`
+    for ji in 0..joints.len() {
+        if joints[ji].parent == l.name {
+            for ci in 0..links.len() {
+                if links[ci].name == joints[ji].child {
+                    emit_mjcf_body(
+                        mut out,
+                        ci,
+                        joints[ji].origin_m,
+                        .Some(ji),
+                        links,
+                        joints,
+                        mut visited,
+                        indent + 1,
+                    )
+                    break
+                }
+            }
+        }
+    }
+
+    push_indent(mut out, indent)
+    out.push_str("</body>\n")
+}
+
+/// Exports robot links and joints as a MuJoCo MJCF XML model.
+pub fn export_mjcf(model_name: str, links: [RobotLink], joints: [RobotJoint]) -> str {
+    let mname = if model_name.is_empty() { "model" } else { model_name }
+    let out = std.bytes.Bytes.new()
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<mujoco model=\"")
+    push_xml_escaped(mut out, mname)
+    out.push_str("\">\n  <compiler angle=\"radian\" autolimits=\"true\"/>\n  <asset>\n")
+
+    for i in 0..links.len() {
+        let l = links[i]
+        let mesh_id = sanitize_ident("${l.name}_mesh", "mesh_$i")
+        let mat_id = sanitize_ident("${l.name}_mat", "mat_$i")
+        out.push_str("    <mesh name=\"")
+        out.push_str(mesh_id)
+        out.push_str("\" file=\"")
+        push_xml_escaped(mut out, l.mesh_file)
+        out.push_str("\"/>\n    <material name=\"")
+        out.push_str(mat_id)
+        out.push_str("\" rgba=\"")
+        bytes_push_f64(mut out, l.color.r.to_f64())
+        out.push_byte(' ')
+        bytes_push_f64(mut out, l.color.g.to_f64())
+        out.push_byte(' ')
+        bytes_push_f64(mut out, l.color.b.to_f64())
+        out.push_byte(' ')
+        bytes_push_f64(mut out, l.color.a.to_f64())
+        out.push_str("\"/>\n")
+    }
+    out.push_str("  </asset>\n  <worldbody>\n")
+
+    let is_child = Vec.filled<bool>(links.len(), false)
+    for ji in 0..joints.len() {
+        for li in 0..links.len() {
+            if links[li].name == joints[ji].child {
+                is_child[li] = true
+            }
+        }
+    }
+
+    let visited = Vec.filled<bool>(links.len(), false)
+    for li in 0..links.len() {
+        if !is_child[li] {
+            emit_mjcf_body(mut out, li, bc_math.Vec3.zero(), .None, links, joints, mut visited, 2)
+        }
+    }
+    // Emit any remaining unvisited links (e.g. disconnected cycles)
+    for li in 0..links.len() {
+        if !visited[li] {
+            emit_mjcf_body(mut out, li, bc_math.Vec3.zero(), .None, links, joints, mut visited, 2)
+        }
+    }
+
+    out.push_str("  </worldbody>\n</mujoco>\n")
+    bytes_into_string(move out)
+}
+
+/// Exports named meshes to a SprutCAM OSD XML geometry document in millimeters.
+pub fn export_sprutcam_osd(meshes: [NamedMesh]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<OSD version=\"1.0\" units=\"mm\" generator=\"BloodCraft\">\n  <Parts>\n")
+
+    for mi in 0..meshes.len() {
+        let nm = meshes[mi]
+        let m = nm.mesh
+        let pname = if nm.name.is_empty() { "Part_$mi" } else { nm.name }
+        let box3 = m.aabb()
+        let color_hex = bc_color.to_hex(nm.appearance.color)
+
+        out.push_str("    <Part id=\"")
+        bytes_push_u64(mut out, mi + 1)
+        out.push_str("\" name=\"")
+        push_xml_escaped(mut out, pname)
+        out.push_str("\" color=\"")
+        out.push_str(color_hex)
+        out.push_str("\">\n      <Bounds min=\"")
+        push_vec3_space(mut out, box3.min)
+        out.push_str("\" max=\"")
+        push_vec3_space(mut out, box3.max)
+        out.push_str("\"/>\n      <Mesh vertices=\"")
+        bytes_push_u64(mut out, m.positions.len())
+        out.push_str("\" triangles=\"")
+        bytes_push_u64(mut out, m.tri_count())
+        out.push_str("\">\n        <Vertices>\n")
+
+        for i in 0..m.positions.len() {
+            let p = m.positions[i]
+            out.push_str("          <V x=\"")
+            bytes_push_f64(mut out, p.x)
+            out.push_str("\" y=\"")
+            bytes_push_f64(mut out, p.y)
+            out.push_str("\" z=\"")
+            bytes_push_f64(mut out, p.z)
+            out.push_str("\"/>\n")
+        }
+        out.push_str("        </Vertices>\n        <Triangles>\n")
+        let nt = m.tri_count()
+        for t in 0..nt {
+            out.push_str("          <T i0=\"")
+            bytes_push_u64(mut out, m.indices[t * 3].to_u64())
+            out.push_str("\" i1=\"")
+            bytes_push_u64(mut out, m.indices[t * 3 + 1].to_u64())
+            out.push_str("\" i2=\"")
+            bytes_push_u64(mut out, m.indices[t * 3 + 2].to_u64())
+            out.push_str("\"/>\n")
+        }
+        out.push_str("        </Triangles>\n      </Mesh>\n    </Part>\n")
+    }
+
+    out.push_str("  </Parts>\n</OSD>\n")
+    bytes_into_string(move out)
+}

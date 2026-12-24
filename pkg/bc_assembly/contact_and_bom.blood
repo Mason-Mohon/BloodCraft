@@ -1,0 +1,632 @@
+/// 2D/3D contact set checking, Bill of Materials (BOM) generation, and Grübler-Kutzbach mobility.
+namespace bc_assembly
+
+/// Pair of occurrence identifiers registered for contact detection.
+@derive(Copy, Eq, Show)
+pub struct ContactPair {
+    pub occ_a: u64
+    pub occ_b: u64
+}
+
+/// Result of an overlapping contact check between two occurrences.
+@derive(Copy, Eq, Show)
+pub struct ContactHit {
+    pub occ_a: u64
+    pub occ_b: u64
+    pub penetration_mm: f64
+    pub normal: bc_math.Vec3
+    pub point: bc_math.Vec3
+}
+
+/// Single aggregated row in a Bill of Materials table.
+@derive(Eq, Show)
+pub struct BomRow {
+    pub item: u32
+    pub part_number: str
+    pub name: str
+    pub material: str
+    pub quantity: u64
+    pub unit_mass_g: f64
+    pub total_mass_g: f64
+    pub description: str
+}
+
+// ---------------------------------------------------------------------------
+// 2D Planar Contact Detection (Exact SAT + Concave Triangulation Decomposition)
+// ---------------------------------------------------------------------------
+
+/// Computes the 2D AABB of a polygon.
+priv fn poly_aabb_2d(pts: [bc_math.Vec2]) -> bc_math.Aabb2 {
+    let b = bc_math.Aabb2.empty()
+    for i in 0..pts.len() {
+        b = b.include_point(pts[i])
+    }
+    b
+}
+
+/// Returns true when simple polygon `pts` is convex with non-zero area.
+priv fn is_convex_polygon_2d(pts: [bc_math.Vec2]) -> bool {
+    let n = pts.len()
+    if n < 3 { return false }
+    let has_pos = false
+    let has_neg = false
+    for i in 0..n {
+        let a = pts[i]
+        let b = pts[(i + 1) % n]
+        let c = pts[(i + 2) % n]
+        let o = bc_math.orient2d(a, b, c)
+        if o > 1.0e-11 { has_pos = true }
+        else if o < -1.0e-11 { has_neg = true }
+        if has_pos && has_neg { return false }
+    }
+    has_pos || has_neg
+}
+
+/// Projects all points onto unit axis `axis` and returns `(min_proj, max_proj)`.
+priv fn project_poly_2d(pts: [bc_math.Vec2], axis: bc_math.Vec2) -> (f64, f64) {
+    let lo = std.f64.INFINITY
+    let hi = std.f64.NEG_INFINITY
+    for i in 0..pts.len() {
+        let p = pts[i].dot(axis)
+        if p < lo { lo = p }
+        if p > hi { hi = p }
+    }
+    (lo, hi)
+}
+
+/// Exact 2D Separating Axis Theorem overlap test between two convex polygons.
+priv fn sat_convex_2d(
+    occ_a: u64,
+    poly_a: [bc_math.Vec2],
+    occ_b: u64,
+    poly_b: [bc_math.Vec2],
+) -> Option<ContactHit> {
+    let na = poly_a.len()
+    let nb = poly_b.len()
+    if na < 3 || nb < 3 { return .None }
+
+    let min_overlap = std.f64.INFINITY
+    let best_axis = bc_math.Vec2.unit_x()
+    let tol = 1.0e-12
+
+    // Test edge normals of polygon A.
+    for i in 0..na {
+        let edge = poly_a[(i + 1) % na].sub(poly_a[i])
+        let axis_opt = edge.perp().try_normalize()
+        let .Some(axis) = axis_opt else { continue }
+        let (a_lo, a_hi) = project_poly_2d(poly_a, axis)
+        let (b_lo, b_hi) = project_poly_2d(poly_b, axis)
+        let overlap = std.f64.min(a_hi, b_hi) - std.f64.max(a_lo, b_lo)
+        if overlap < -tol {
+            return .None
+        }
+        if overlap < min_overlap {
+            min_overlap = overlap
+            best_axis = axis
+        }
+    }
+
+    // Test edge normals of polygon B.
+    for i in 0..nb {
+        let edge = poly_b[(i + 1) % nb].sub(poly_b[i])
+        let axis_opt = edge.perp().try_normalize()
+        let .Some(axis) = axis_opt else { continue }
+        let (a_lo, a_hi) = project_poly_2d(poly_a, axis)
+        let (b_lo, b_hi) = project_poly_2d(poly_b, axis)
+        let overlap = std.f64.min(a_hi, b_hi) - std.f64.max(a_lo, b_lo)
+        if overlap < -tol {
+            return .None
+        }
+        if overlap < min_overlap {
+            min_overlap = overlap
+            best_axis = axis
+        }
+    }
+
+    let ca = bc_geom.polygon_centroid(poly_a)
+    let cb = bc_geom.polygon_centroid(poly_b)
+    if cb.sub(ca).dot(best_axis) < 0.0 {
+        best_axis = best_axis.neg()
+    }
+
+    // Compute a representative contact point inside the overlap region.
+    let contact_sum = bc_math.Vec2.zero()
+    let contact_cnt: u64 = 0
+    for i in 0..nb {
+        if bc_geom.point_in_polygon(poly_b[i], poly_a) {
+            contact_sum = contact_sum.add(poly_b[i])
+            contact_cnt += 1
+        }
+    }
+    for i in 0..na {
+        if bc_geom.point_in_polygon(poly_a[i], poly_b) {
+            contact_sum = contact_sum.add(poly_a[i])
+            contact_cnt += 1
+        }
+    }
+    for i in 0..na {
+        let a0 = poly_a[i]
+        let a1 = poly_a[(i + 1) % na]
+        for j in 0..nb {
+            let b0 = poly_b[j]
+            let b1 = poly_b[(j + 1) % nb]
+            if bc_math.segments_intersect_2d(a0, a1, b0, b1) is .Some(ip) {
+                contact_sum = contact_sum.add(ip)
+                contact_cnt += 1
+            }
+        }
+    }
+
+    let pt2 = if contact_cnt > 0 {
+        contact_sum.scale(1.0 / contact_cnt.to_f64())
+    } else {
+        ca.lerp(cb, 0.5)
+    }
+
+    let pen = std.f64.max(min_overlap, 0.0)
+    .Some(ContactHit {
+        occ_a
+        occ_b
+        penetration_mm: pen
+        normal: bc_math.Vec3.new(best_axis.x, best_axis.y, 0.0)
+        point: bc_math.Vec3.new(pt2.x, pt2.y, 0.0)
+    })
+}
+
+/// Checks exact 2D planar overlap between two simple polygons (convex or concave).
+pub fn check_planar_contact_2d(
+    occ_a: u64,
+    poly_a: [bc_math.Vec2],
+    occ_b: u64,
+    poly_b: [bc_math.Vec2],
+) -> Option<ContactHit> {
+    if poly_a.len() < 3 || poly_b.len() < 3 {
+        return .None
+    }
+    let ba = poly_aabb_2d(poly_a)
+    let bb = poly_aabb_2d(poly_b)
+    if !ba.intersects(bb) {
+        return .None
+    }
+
+    if is_convex_polygon_2d(poly_a) && is_convex_polygon_2d(poly_b) {
+        return sat_convex_2d(occ_a, poly_a, occ_b, poly_b)
+    }
+
+    // Decompose concave polygons into convex triangles and take deepest SAT hit.
+    let tris_a = bc_geom.triangulate_polygon_2d(poly_a, [])
+    let tris_b = bc_geom.triangulate_polygon_2d(poly_b, [])
+    let best: Option<ContactHit> = .None
+    for i in 0..tris_a.len() {
+        let (a0, a1, a2) = tris_a[i]
+        let ta: [bc_math.Vec2; 3] = [poly_a[a0.to_u64()], poly_a[a1.to_u64()], poly_a[a2.to_u64()]]
+        let box_a = poly_aabb_2d(ta)
+        for j in 0..tris_b.len() {
+            let (b0, b1, b2) = tris_b[j]
+            let tb: [bc_math.Vec2; 3] = [poly_b[b0.to_u64()], poly_b[b1.to_u64()], poly_b[b2.to_u64()]]
+            if !box_a.intersects(poly_aabb_2d(tb)) { continue }
+            if sat_convex_2d(occ_a, ta, occ_b, tb) is .Some(hit) {
+                match best {
+                    .None => best = .Some(hit)
+                    .Some(prev) => {
+                        if hit.penetration_mm > prev.penetration_mm {
+                            best = .Some(hit)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+// ---------------------------------------------------------------------------
+// 3D Mesh Contact Detection (Dual SAH-BVH + Penetration Estimation)
+// ---------------------------------------------------------------------------
+
+/// Checks exact 3D contact between two transformed triangle meshes using `bc_geom.Bvh3`.
+pub fn check_mesh_contact_3d(
+    occ_a: u64,
+    mesh_a: bc_geom.TriMesh,
+    tf_a: bc_math.Mat4,
+    occ_b: u64,
+    mesh_b: bc_geom.TriMesh,
+    tf_b: bc_math.Mat4,
+) -> Option<ContactHit> {
+    if mesh_a.tri_count() == 0 || mesh_b.tri_count() == 0 {
+        return .None
+    }
+
+    let wa = mesh_a.clone()
+    wa.transform(tf_a)
+    let wb = mesh_b.clone()
+    wb.transform(tf_b)
+
+    let box_a = wa.aabb()
+    let box_b = wb.aabb()
+    if !box_a.intersects(box_b) {
+        return .None
+    }
+
+    let bvh_a = bc_geom.Bvh3.build(wa)
+    let bvh_b = bc_geom.Bvh3.build(wb)
+
+    let surface_hits = bvh_a.intersects_mesh(wa, bvh_b, wb)
+    let b_in_a = if !surface_hits { bvh_a.point_inside_mesh(wa, wb.positions[0]) } else { false }
+    let a_in_b = if !surface_hits && !b_in_a { bvh_b.point_inside_mesh(wb, wa.positions[0]) } else { false }
+
+    if !surface_hits && !b_in_a && !a_in_b {
+        return .None
+    }
+
+    // Measure deepest vertex penetration across both meshes via BVH closest-point queries.
+    let best_pen: f64 = -1.0
+    let best_pt = bc_math.Vec3.zero()
+    let best_n = bc_math.Vec3.unit_z()
+
+    for i in 0..wb.positions.len() {
+        let p = wb.positions[i]
+        if !box_a.contains_point(p) { continue }
+        if bvh_a.point_inside_mesh(wa, p) {
+            if bvh_a.closest_point(wa, p) is .Some((d, _, cp)) {
+                if d > best_pen {
+                    best_pen = d
+                    best_pt = p.lerp(cp, 0.5)
+                    let dir = cp.sub(p).try_normalize()
+                    best_n = dir ?? box_b.center().sub(box_a.center()).try_normalize() ?? bc_math.Vec3.unit_z()
+                }
+            }
+        }
+    }
+
+    for i in 0..wa.positions.len() {
+        let p = wa.positions[i]
+        if !box_b.contains_point(p) { continue }
+        if bvh_b.point_inside_mesh(wb, p) {
+            if bvh_b.closest_point(wb, p) is .Some((d, _, cp)) {
+                if d > best_pen {
+                    best_pen = d
+                    best_pt = p.lerp(cp, 0.5)
+                    let dir = p.sub(cp).try_normalize()
+                    best_n = dir ?? box_b.center().sub(box_a.center()).try_normalize() ?? bc_math.Vec3.unit_z()
+                }
+            }
+        }
+    }
+
+    // Fallback for edge-only or grazing intersections without interior vertices.
+    if best_pen < 0.0 {
+        let ov_min = box_a.min.max_elem(box_b.min)
+        let ov_max = box_a.max.min_elem(box_b.max)
+        let ov_sz = ov_max.sub(ov_min)
+        best_pt = ov_min.add(ov_max).scale(0.5)
+        let dx = std.f64.max(ov_sz.x, 0.0)
+        let dy = std.f64.max(ov_sz.y, 0.0)
+        let dz = std.f64.max(ov_sz.z, 0.0)
+        let c_dir = box_b.center().sub(box_a.center())
+        if dx <= dy && dx <= dz {
+            best_pen = dx
+            best_n = bc_math.Vec3.new(if c_dir.x >= 0.0 { 1.0 } else { -1.0 }, 0.0, 0.0)
+        } else if dy <= dz {
+            best_pen = dy
+            best_n = bc_math.Vec3.new(0.0, if c_dir.y >= 0.0 { 1.0 } else { -1.0 }, 0.0)
+        } else {
+            best_pen = dz
+            best_n = bc_math.Vec3.new(0.0, 0.0, if c_dir.z >= 0.0 { 1.0 } else { -1.0 })
+        }
+    } else {
+        // Ensure contact normal points consistently from A toward B.
+        let c_dir = box_b.center().sub(box_a.center())
+        if c_dir.len_sq() > bc_math.EPS && best_n.dot(c_dir) < 0.0 {
+            best_n = best_n.neg()
+        }
+    }
+
+    .Some(ContactHit {
+        occ_a
+        occ_b
+        penetration_mm: best_pen
+        normal: best_n
+        point: best_pt
+    })
+}
+
+/// Checks all active `contact_sets` in `asm` against a map of `component_id -> TriMesh`.
+pub fn check_assembly_contacts_3d(
+    asm: Assembly,
+    meshes: Map<u64, bc_geom.TriMesh>,
+) -> Vec<ContactHit> {
+    let hits: Vec<ContactHit> = []
+    for i in 0..asm.contact_sets.len() {
+        let cp = asm.contact_sets[i]
+        let .Some(ia) = asm.occurrence_index(cp.occ_a) else { continue }
+        let .Some(ib) = asm.occurrence_index(cp.occ_b) else { continue }
+        if is_occ_effectively_suppressed(asm, ia) || is_occ_effectively_suppressed(asm, ib) {
+            continue
+        }
+        let occ_a = asm.occurrences[ia]
+        let occ_b = asm.occurrences[ib]
+        let .Some(ma) = meshes.get_view(occ_a.component_id) else { continue }
+        let .Some(mb) = meshes.get_view(occ_b.component_id) else { continue }
+        if check_mesh_contact_3d(
+            occ_a.id,
+            ma,
+            occ_a.world_transform,
+            occ_b.id,
+            mb,
+            occ_b.world_transform,
+        ) is .Some(hit) {
+            hits.push(hit)
+        }
+    }
+    hits
+}
+
+// ---------------------------------------------------------------------------
+// Bill of Materials (BOM) Generation & CSV / JSON Export
+// ---------------------------------------------------------------------------
+
+/// Lexicographically compares two ASCII/UTF-8 strings.
+priv fn compare_str_lex(a: str, b: str) -> i64 {
+    let ba: [u8] = a
+    let bb: [u8] = b
+    let min_len = if ba.len() < bb.len() { ba.len() } else { bb.len() }
+    for i in 0..min_len {
+        if ba[i] < bb[i] { return -1i64 }
+        if ba[i] > bb[i] { return 1i64 }
+    }
+    if ba.len() < bb.len() { -1i64 }
+    else if ba.len() > bb.len() { 1i64 }
+    else { 0i64 }
+}
+
+/// Returns true when BOM row `a` should come before row `b`.
+priv fn bom_row_less(a: BomRow, b: BomRow) -> bool {
+    let c_pn = compare_str_lex(a.part_number, b.part_number)
+    if c_pn != 0 { return c_pn < 0 }
+    compare_str_lex(a.name, b.name) < 0
+}
+
+/// Aggregates active occurrences by `component_id` into a deterministic Bill of Materials.
+pub fn generate_bom(asm: Assembly) -> Vec<BomRow> {
+    let counts: Map<u64, u64> = Map.new()
+    for i in 0..asm.occurrences.len() {
+        if is_occ_effectively_suppressed(asm, i) { continue }
+        let cid = asm.occurrences[i].component_id
+        let prev = counts.get_cloned(cid) ?? 0u64
+        let _ = counts.insert(cid, prev + 1)
+    }
+
+    let rows: Vec<BomRow> = []
+    for i in 0..asm.components.len() {
+        let comp = asm.components[i]
+        let qty = counts.get_cloned(comp.id) ?? 0u64
+        if qty == 0 { continue }
+        let mat_name = match bc_color.find_material(comp.material_id) {
+            .Some(mat) => mat.name.clone()
+            .None => comp.material_id.clone()
+        }
+        let unit_mass_g = resolve_component_mass_g(comp)
+        rows.push(BomRow {
+            item: 0u32
+            part_number: comp.part_number.clone()
+            name: comp.name.clone()
+            material: mat_name
+            quantity: qty
+            unit_mass_g
+            total_mass_g: unit_mass_g * qty.to_f64()
+            description: comp.description.clone()
+        })
+    }
+
+    // Insertion sort rows deterministically by part number, then name.
+    for i in 1..rows.len() {
+        let key = rows[i].clone()
+        let j = i
+        while j > 0 && bom_row_less(key, rows[j - 1]) {
+            rows[j] = rows[j - 1].clone()
+            j -= 1
+        }
+        rows[j] = key
+    }
+
+    for i in 0..rows.len() {
+        rows[i].item = (i + 1).to_u32()
+    }
+    rows
+}
+
+/// Appends one RFC-4180 CSV field into `out`, quoting when required.
+priv fn push_csv_field(mut out: std.bytes.Bytes, s: str) {
+    let bytes: [u8] = s
+    let needs_quote = for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == ',' || b == '"' || b == '\n' || b == '\r' {
+            break true
+        }
+    } else {
+        false
+    }
+    if !needs_quote {
+        out.push_str(s)
+        return
+    }
+    out.push_byte('"')
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == '"' {
+            out.push_str("\"\"")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+}
+
+/// Exports BOM rows as RFC-4180 CSV text with a header row.
+pub fn export_bom_csv(rows: [BomRow]) -> str {
+    let out = std.bytes.Bytes.with_capacity(96 + rows.len() * 96)
+    out.push_str("item,part_number,name,material,quantity,unit_mass_g,total_mass_g,description\n")
+    for i in 0..rows.len() {
+        let r = rows[i]
+        out.push_u64(r.item.to_u64())
+        out.push_byte(',')
+        push_csv_field(mut out, r.part_number)
+        out.push_byte(',')
+        push_csv_field(mut out, r.name)
+        out.push_byte(',')
+        push_csv_field(mut out, r.material)
+        out.push_byte(',')
+        out.push_u64(r.quantity)
+        out.push_byte(',')
+        out.push_str(std.text.fmt_f64_fixed(r.unit_mass_g, 3))
+        out.push_byte(',')
+        out.push_str(std.text.fmt_f64_fixed(r.total_mass_g, 3))
+        out.push_byte(',')
+        push_csv_field(mut out, r.description)
+        out.push_byte('\n')
+    }
+    out.to_str() ?? ""
+}
+
+/// Appends one escaped JSON string literal into `out`.
+priv fn push_bom_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let bytes: [u8] = s
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == '"' { out.push_str("\\\"") }
+        else if b == '\\' { out.push_str("\\\\") }
+        else if b == '\n' { out.push_str("\\n") }
+        else if b == '\r' { out.push_str("\\r") }
+        else if b == '\t' { out.push_str("\\t") }
+        else if b < 32 { out.push_byte(' ') }
+        else { out.push_byte(b) }
+    }
+    out.push_byte('"')
+}
+
+/// Exports BOM rows as a deterministic JSON array of objects.
+pub fn export_bom_json(rows: [BomRow]) -> str {
+    let out = std.bytes.Bytes.with_capacity(16 + rows.len() * 160)
+    out.push_byte('[')
+    for i in 0..rows.len() {
+        if i > 0 { out.push_byte(',') }
+        let r = rows[i]
+        out.push_str("{\"item\":")
+        out.push_u64(r.item.to_u64())
+        out.push_str(",\"part_number\":")
+        push_bom_json_str(mut out, r.part_number)
+        out.push_str(",\"name\":")
+        push_bom_json_str(mut out, r.name)
+        out.push_str(",\"material\":")
+        push_bom_json_str(mut out, r.material)
+        out.push_str(",\"quantity\":")
+        out.push_u64(r.quantity)
+        out.push_str(",\"unit_mass_g\":")
+        out.push_str(std.text.fmt_f64_fixed(r.unit_mass_g, 3))
+        out.push_str(",\"total_mass_g\":")
+        out.push_str(std.text.fmt_f64_fixed(r.total_mass_g, 3))
+        out.push_str(",\"description\":")
+        push_bom_json_str(mut out, r.description)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    out.to_str() ?? "[]"
+}
+
+// ---------------------------------------------------------------------------
+// Grübler-Kutzbach Assembly Mobility (DOF) Calculator
+// ---------------------------------------------------------------------------
+
+/// Union-Find root lookup with path compression.
+priv fn uf_find(mut parent: Vec<u64>, x: u64) -> u64 {
+    let r = x
+    while parent[r] != r {
+        r = parent[r]
+    }
+    let cur = x
+    while parent[cur] != r {
+        let nxt = parent[cur]
+        parent[cur] = r
+        cur = nxt
+    }
+    r
+}
+
+/// Computes spatial Grübler-Kutzbach assembly mobility DOF across active bodies, joints,
+/// rigid groups, and motion links.
+pub fn assembly_mobility_dof(asm: Assembly) -> i64 {
+    let n = asm.occurrences.len()
+    if n == 0 { return 0i64 }
+
+    let id_to_idx: Map<u64, u64> = Map.new()
+    let active = Vec.filled<bool>(n, false)
+    let uf_parent = Vec.with_capacity<u64>(n)
+    let cluster_grounded = Vec.filled<bool>(n, false)
+
+    for i in 0..n {
+        let _ = id_to_idx.insert(asm.occurrences[i].id, i)
+        let is_act = !is_occ_effectively_suppressed(asm, i)
+        active[i] = is_act
+        uf_parent.push(i)
+        cluster_grounded[i] = is_act && asm.occurrences[i].grounded
+    }
+
+    // Merge rigid group members into shared rigid body clusters.
+    for gi in 0..asm.rigid_groups.len() {
+        let grp = asm.rigid_groups[gi]
+        let anchor: Option<u64> = .None
+        for k in 0..grp.occurrence_ids.len() {
+            let .Some(idx) = id_to_idx.get_cloned(grp.occurrence_ids[k]) else { continue }
+            if !active[idx] { continue }
+            match anchor {
+                .None => anchor = .Some(idx)
+                .Some(a) => {
+                    let ra = uf_find(mut uf_parent, a)
+                    let rb = uf_find(mut uf_parent, idx)
+                    if ra != rb {
+                        uf_parent[rb] = ra
+                        if cluster_grounded[rb] {
+                            cluster_grounded[ra] = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Count ungrounded active rigid body clusters.
+    let free_bodies: u64 = 0
+    for i in 0..n {
+        if !active[i] { continue }
+        let r = uf_find(mut uf_parent, i)
+        if r == i && !cluster_grounded[r] {
+            free_bodies += 1
+        }
+    }
+
+    // Sum constraints removed by active joints.
+    let active_joints: Set<u64> = Set.new()
+    let joint_constraints: u64 = 0
+    for i in 0..asm.joints.len() {
+        let j = asm.joints[i]
+        if j.suppressed { continue }
+        let .Some(ia) = id_to_idx.get_cloned(j.occ_a) else { continue }
+        let .Some(ib) = id_to_idx.get_cloned(j.occ_b) else { continue }
+        if !active[ia] || !active[ib] { continue }
+        let _ = active_joints.insert(j.id)
+        joint_constraints += 6u64 - joint_dof(j.kind)
+    }
+
+    // Count active motion links (each removes 1 DOF).
+    let link_constraints: u64 = 0
+    for i in 0..asm.motion_links.len() {
+        let ml = asm.motion_links[i]
+        if active_joints.contains(ml.joint_a) && active_joints.contains(ml.joint_b) {
+            link_constraints += 1
+        }
+    }
+
+    (6u64 * free_bodies).to_i64() - joint_constraints.to_i64() - link_constraints.to_i64()
+}

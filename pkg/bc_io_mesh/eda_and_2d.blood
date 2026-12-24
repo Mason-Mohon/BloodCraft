@@ -1,0 +1,1158 @@
+/// 2D CAD, graphics, airfoil, and EDA/PCB file formats: DXF, SVG, Airfoil `.dat`, Excellon, Gerber RS-274X, and KiCad PCB.
+namespace bc_io_mesh
+
+/// Parsed 2D airfoil profile from a Selig or Lednicer `.dat` file.
+pub struct AirfoilData {
+    pub name: str
+    pub points: Vec<bc_math.Vec2>
+}
+
+/// Parsed printed circuit board outline, drill hits, copper traces, and thickness.
+pub struct PcbBoard {
+    pub outline: Vec<bc_math.Vec2>
+    pub drills: Vec<(f64, f64, f64)>
+    pub traces: Vec<(bc_math.Vec2, bc_math.Vec2, f64)>
+    pub thickness_mm: f64
+}
+
+// ---------------------------------------------------------------------------
+// 1. DXF 2D Curves & 3D Mesh
+// ---------------------------------------------------------------------------
+
+/// Appends one DXF `(group_code, value)` pair to `out`.
+priv fn dxf_push_str(mut out: std.bytes.Bytes, code: u64, val: str) {
+    bytes_push_u64(mut out, code)
+    out.push_byte('\n')
+    out.push_str(val)
+    out.push_byte('\n')
+}
+
+/// Appends one DXF `(group_code, f64)` pair to `out`.
+priv fn dxf_push_f64(mut out: std.bytes.Bytes, code: u64, val: f64) {
+    bytes_push_u64(mut out, code)
+    out.push_byte('\n')
+    bytes_push_f64(mut out, val)
+    out.push_byte('\n')
+}
+
+/// Appends one DXF `(group_code, u64)` pair to `out`.
+priv fn dxf_push_u64(mut out: std.bytes.Bytes, code: u64, val: u64) {
+    bytes_push_u64(mut out, code)
+    out.push_byte('\n')
+    bytes_push_u64(mut out, val)
+    out.push_byte('\n')
+}
+
+/// Exports 2D curves to an AutoCAD DXF `ENTITIES` document on `layer`.
+pub fn export_dxf_curves_2d(curves: [bc_geom.Curve2D], layer: str) -> str {
+    let lyr = if layer.is_empty() { "0" } else { layer }
+    let out = std.bytes.Bytes.new()
+    dxf_push_str(mut out, 0, "SECTION")
+    dxf_push_str(mut out, 2, "HEADER")
+    dxf_push_str(mut out, 9, "$$ACADVER")
+    dxf_push_str(mut out, 1, "AC1015")
+    dxf_push_str(mut out, 9, "$$INSUNITS")
+    dxf_push_u64(mut out, 70, 4)
+    dxf_push_str(mut out, 0, "ENDSEC")
+    dxf_push_str(mut out, 0, "SECTION")
+    dxf_push_str(mut out, 2, "ENTITIES")
+
+    for i in 0..curves.len() {
+        match curves[i] {
+            .Line(l) => {
+                dxf_push_str(mut out, 0, "LINE")
+                dxf_push_str(mut out, 8, lyr)
+                dxf_push_f64(mut out, 10, l.start.x)
+                dxf_push_f64(mut out, 20, l.start.y)
+                dxf_push_f64(mut out, 11, l.end.x)
+                dxf_push_f64(mut out, 21, l.end.y)
+            }
+            .Circle(c) => {
+                dxf_push_str(mut out, 0, "CIRCLE")
+                dxf_push_str(mut out, 8, lyr)
+                dxf_push_f64(mut out, 10, c.center.x)
+                dxf_push_f64(mut out, 20, c.center.y)
+                dxf_push_f64(mut out, 40, std.f64.abs(c.radius))
+            }
+            .Arc(a) => {
+                // DXF ARC entities sweep counter-clockwise from code 50 to code 51 in degrees
+                let sa_rad = if a.sweep_angle >= 0.0 { a.start_angle } else { a.start_angle + a.sweep_angle }
+                let ea_rad = if a.sweep_angle >= 0.0 { a.start_angle + a.sweep_angle } else { a.start_angle }
+                let sa_deg = std.f64.rem_euclid(bc_math.rad_to_deg(sa_rad), 360.0)
+                let ea_deg = std.f64.rem_euclid(bc_math.rad_to_deg(ea_rad), 360.0)
+                dxf_push_str(mut out, 0, "ARC")
+                dxf_push_str(mut out, 8, lyr)
+                dxf_push_f64(mut out, 10, a.center.x)
+                dxf_push_f64(mut out, 20, a.center.y)
+                dxf_push_f64(mut out, 40, std.f64.abs(a.radius))
+                dxf_push_f64(mut out, 50, sa_deg)
+                dxf_push_f64(mut out, 51, ea_deg)
+            }
+            .Ellipse(e) => {
+                let pts = e.tessellate(0.05)
+                if pts.len() >= 2 {
+                    dxf_push_str(mut out, 0, "LWPOLYLINE")
+                    dxf_push_str(mut out, 8, lyr)
+                    dxf_push_u64(mut out, 90, pts.len())
+                    dxf_push_u64(mut out, 70, 0)
+                    for k in 0..pts.len() {
+                        dxf_push_f64(mut out, 10, pts[k].x)
+                        dxf_push_f64(mut out, 20, pts[k].y)
+                    }
+                }
+            }
+            .Nurbs(nu) => {
+                let pts = nu.tessellate(0.05)
+                if pts.len() >= 2 {
+                    dxf_push_str(mut out, 0, "LWPOLYLINE")
+                    dxf_push_str(mut out, 8, lyr)
+                    dxf_push_u64(mut out, 90, pts.len())
+                    dxf_push_u64(mut out, 70, 0)
+                    for k in 0..pts.len() {
+                        dxf_push_f64(mut out, 10, pts[k].x)
+                        dxf_push_f64(mut out, 20, pts[k].y)
+                    }
+                }
+            }
+        }
+    }
+
+    dxf_push_str(mut out, 0, "ENDSEC")
+    dxf_push_str(mut out, 0, "EOF")
+    bytes_into_string(move out)
+}
+
+/// Exports a 3D triangle mesh as DXF `3DFACE` entities.
+pub fn export_dxf_mesh_3d(mesh: bc_geom.TriMesh) -> str {
+    let out = std.bytes.Bytes.new()
+    dxf_push_str(mut out, 0, "SECTION")
+    dxf_push_str(mut out, 2, "ENTITIES")
+
+    let nt = mesh.tri_count()
+    let nv = mesh.positions.len()
+    for t in 0..nt {
+        let i0 = mesh.indices[t * 3].to_u64()
+        let i1 = mesh.indices[t * 3 + 1].to_u64()
+        let i2 = mesh.indices[t * 3 + 2].to_u64()
+        if i0 >= nv || i1 >= nv || i2 >= nv { continue }
+        let p0 = mesh.positions[i0]
+        let p1 = mesh.positions[i1]
+        let p2 = mesh.positions[i2]
+        dxf_push_str(mut out, 0, "3DFACE")
+        dxf_push_str(mut out, 8, "0")
+        dxf_push_f64(mut out, 10, p0.x)
+        dxf_push_f64(mut out, 20, p0.y)
+        dxf_push_f64(mut out, 30, p0.z)
+        dxf_push_f64(mut out, 11, p1.x)
+        dxf_push_f64(mut out, 21, p1.y)
+        dxf_push_f64(mut out, 31, p1.z)
+        dxf_push_f64(mut out, 12, p2.x)
+        dxf_push_f64(mut out, 22, p2.y)
+        dxf_push_f64(mut out, 32, p2.z)
+        dxf_push_f64(mut out, 13, p2.x)
+        dxf_push_f64(mut out, 23, p2.y)
+        dxf_push_f64(mut out, 33, p2.z)
+    }
+
+    dxf_push_str(mut out, 0, "ENDSEC")
+    dxf_push_str(mut out, 0, "EOF")
+    bytes_into_string(move out)
+}
+
+/// Converts a DXF LWPOLYLINE segment with optional `bulge` into a `Curve2D`.
+priv fn dxf_segment_curve(p0: bc_math.Vec2, p1: bc_math.Vec2, bulge: f64) -> bc_geom.Curve2D {
+    if std.f64.abs(bulge) <= 1.0e-9 {
+        return .Line(bc_geom.Line2.new(p0, p1))
+    }
+    let d = p1.sub(p0)
+    let chord = d.len()
+    if chord <= bc_math.EPS {
+        return .Line(bc_geom.Line2.new(p0, p1))
+    }
+    let sweep = 4.0 * std.f64.atan(bulge)
+    let half_s = 0.5 * std.f64.abs(sweep)
+    let sin_h = std.f64.sin(half_s)
+    if sin_h <= bc_math.EPS {
+        return .Line(bc_geom.Line2.new(p0, p1))
+    }
+    let radius = chord / (2.0 * sin_h)
+    let h = (0.5 * chord) * (1.0 - bulge * bulge) / (2.0 * bulge)
+    let mid = p0.lerp(p1, 0.5)
+    let left_n = bc_math.Vec2.new(-d.y / chord, d.x / chord)
+    let center = mid.add(left_n.scale(h))
+    let start_angle = std.f64.atan2(p0.y - center.y, p0.x - center.x)
+    .Arc(bc_geom.Arc2.new(center, radius, start_angle, sweep))
+}
+
+/// Imports 2D DXF `LINE`, `CIRCLE`, `ARC`, and `LWPOLYLINE` entities.
+pub fn import_dxf_2d(text: str) -> Vec<bc_geom.Curve2D> fails { IoError } {
+    let spans = split_line_spans(text)
+    let pairs: Vec<(i64, str)> = []
+    let idx: u64 = 0
+    while idx + 1 < spans.len() {
+        let (c0, c1) = spans[idx]
+        let (v0, v1) = spans[idx + 1]
+        let cv: view str = text[c0..c1]
+        let vv: view str = text[v0..v1]
+        let ct: view str = cv.trim_view()
+        if ct.is_empty() {
+            idx += 1
+            continue
+        }
+        let code = parse_i64_io(ct.to_owned(), "DXF")?
+        let val: view str = vv.trim_view()
+        pairs.push((code, val.to_owned()))
+        idx += 2
+    }
+    if pairs.is_empty() {
+        fail io_err("DXF", "DXF input contains no group-code pairs")
+    }
+
+    let curves: Vec<bc_geom.Curve2D> = []
+    let has_sections = for i in 0..pairs.len() {
+        let (c, v) = pairs[i]
+        if c == 0 && v == "SECTION" { break true }
+    } else {
+        false
+    }
+
+    let in_entities = !has_sections
+    let i: u64 = 0
+    while i < pairs.len() {
+        let (code, val) = pairs[i]
+        if code == 0 && val == "SECTION" {
+            if i + 1 < pairs.len() && pairs[i + 1].0 == 2 {
+                in_entities = pairs[i + 1].1 == "ENTITIES"
+                i += 2
+                continue
+            }
+        } else if code == 0 && val == "ENDSEC" {
+            in_entities = false
+            i += 1
+            continue
+        } else if code == 0 && val == "EOF" {
+            break
+        }
+
+        if !in_entities || code != 0 {
+            i += 1
+            continue
+        }
+
+        let etype = val
+        i += 1
+        // Collect all group-code pairs belonging to this entity
+        let start_p = i
+        while i < pairs.len() && pairs[i].0 != 0 {
+            i += 1
+        }
+        let end_p = i
+
+        if etype == "LINE" {
+            let x0 = 0.0; let y0 = 0.0
+            let x1 = 0.0; let y1 = 0.0
+            for k in start_p..end_p {
+                let (gc, gv) = pairs[k]
+                if gc == 10 { x0 = parse_f64_io(gv, "DXF")? }
+                else if gc == 20 { y0 = parse_f64_io(gv, "DXF")? }
+                else if gc == 11 { x1 = parse_f64_io(gv, "DXF")? }
+                else if gc == 21 { y1 = parse_f64_io(gv, "DXF")? }
+            }
+            curves.push(.Line(bc_geom.Line2.new(bc_math.Vec2.new(x0, y0), bc_math.Vec2.new(x1, y1))))
+        } else if etype == "CIRCLE" {
+            let cx = 0.0; let cy = 0.0; let r = 0.0
+            for k in start_p..end_p {
+                let (gc, gv) = pairs[k]
+                if gc == 10 { cx = parse_f64_io(gv, "DXF")? }
+                else if gc == 20 { cy = parse_f64_io(gv, "DXF")? }
+                else if gc == 40 { r = parse_f64_io(gv, "DXF")? }
+            }
+            if r > 0.0 {
+                curves.push(.Circle(bc_geom.Circle2.new(bc_math.Vec2.new(cx, cy), r)))
+            }
+        } else if etype == "ARC" {
+            let cx = 0.0; let cy = 0.0; let r = 0.0
+            let sa_deg = 0.0; let ea_deg = 0.0
+            for k in start_p..end_p {
+                let (gc, gv) = pairs[k]
+                if gc == 10 { cx = parse_f64_io(gv, "DXF")? }
+                else if gc == 20 { cy = parse_f64_io(gv, "DXF")? }
+                else if gc == 40 { r = parse_f64_io(gv, "DXF")? }
+                else if gc == 50 { sa_deg = parse_f64_io(gv, "DXF")? }
+                else if gc == 51 { ea_deg = parse_f64_io(gv, "DXF")? }
+            }
+            if r > 0.0 {
+                let sweep_deg = std.f64.rem_euclid(ea_deg - sa_deg, 360.0)
+                let eff_sweep = if sweep_deg <= 1.0e-9 { 360.0 } else { sweep_deg }
+                curves.push(.Arc(bc_geom.Arc2.new(
+                    bc_math.Vec2.new(cx, cy),
+                    r,
+                    bc_math.deg_to_rad(sa_deg),
+                    bc_math.deg_to_rad(eff_sweep),
+                )))
+            }
+        } else if etype == "LWPOLYLINE" {
+            let closed = false
+            let pts: Vec<bc_math.Vec2> = []
+            let bulges: Vec<f64> = []
+            let cur_x = 0.0
+            let have_x = false
+            for k in start_p..end_p {
+                let (gc, gv) = pairs[k]
+                if gc == 70 {
+                    let flg = parse_i64_io(gv, "DXF")?
+                    closed = (flg & 1) != 0
+                } else if gc == 10 {
+                    if have_x {
+                        pts.push(bc_math.Vec2.new(cur_x, 0.0))
+                        bulges.push(0.0)
+                    }
+                    cur_x = parse_f64_io(gv, "DXF")?
+                    have_x = true
+                } else if gc == 20 {
+                    let cy = parse_f64_io(gv, "DXF")?
+                    pts.push(bc_math.Vec2.new(cur_x, cy))
+                    bulges.push(0.0)
+                    have_x = false
+                } else if gc == 42 && !bulges.is_empty() {
+                    bulges[bulges.len() - 1] = parse_f64_io(gv, "DXF")?
+                }
+            }
+            if pts.len() >= 2 {
+                for k in 0..(pts.len() - 1) {
+                    curves.push(dxf_segment_curve(pts[k], pts[k + 1], bulges[k]))
+                }
+                if closed {
+                    let last = pts.len() - 1
+                    if !pts[last].approx_eq(pts[0], 1.0e-9) {
+                        curves.push(dxf_segment_curve(pts[last], pts[0], bulges[last]))
+                    }
+                }
+            }
+        }
+    }
+    curves
+}
+
+// ---------------------------------------------------------------------------
+// 2. SVG 2D Sketch Import
+// ---------------------------------------------------------------------------
+
+/// Parses an optional numeric XML attribute, returning `default_val` if absent.
+priv fn svg_attr_f64(tag: str, name: str, default_val: f64) -> f64 fails { IoError } {
+    match xml_attr_value(tag, name) {
+        .Some(raw) => {
+            // Strip optional unit suffix like "mm" or "px"
+            let s: view str = raw.trim_view()
+            let end = s.len()
+            while end > 0 && is_ascii_alpha(s.byte(end - 1)) {
+                end -= 1
+            }
+            let num_v: view str = s[0..end]
+            parse_f64_io(num_v.to_owned(), "SVG")?
+        }
+        .None => default_val
+    }
+}
+
+/// Parses an SVG `points="x1,y1 x2,y2 ..."` coordinate list.
+priv fn svg_parse_points(attr: str) -> Vec<bc_math.Vec2> fails { IoError } {
+    let toks = split_ws_or_comma(attr)
+    let out: Vec<bc_math.Vec2> = []
+    let i: u64 = 0
+    while i + 1 < toks.len() {
+        let x = parse_f64_io(toks[i], "SVG")?
+        let y = parse_f64_io(toks[i + 1], "SVG")?
+        out.push(bc_math.Vec2.new(x, y))
+        i += 2
+    }
+    out
+}
+
+/// Reads the next floating-point number from an SVG `d` path string starting at `pos`.
+priv fn svg_read_number(d: str, mut pos: u64) -> Option<f64> fails { IoError } {
+    let n = d.len()
+    while pos < n && (is_ascii_ws(d.byte(pos)) || d.byte(pos) == ',') { pos += 1 }
+    if pos >= n { return .None }
+    let c0 = d.byte(pos)
+    if !is_ascii_digit(c0) && c0 != '+' && c0 != '-' && c0 != '.' {
+        return .None
+    }
+    let start = pos
+    if d.byte(pos) == '+' || d.byte(pos) == '-' { pos += 1 }
+    let saw_dot = false
+    while pos < n {
+        let c = d.byte(pos)
+        if is_ascii_digit(c) {
+            pos += 1
+        } else if c == '.' && !saw_dot {
+            saw_dot = true
+            pos += 1
+        } else {
+            break
+        }
+    }
+    if pos < n && (d.byte(pos) == 'e' || d.byte(pos) == 'E') {
+        let j = pos + 1
+        if j < n && (d.byte(j) == '+' || d.byte(j) == '-') { j += 1 }
+        if j < n && is_ascii_digit(d.byte(j)) {
+            pos = j
+            while pos < n && is_ascii_digit(d.byte(pos)) { pos += 1 }
+        }
+    }
+    let slice_v: view str = d[start..pos]
+    .Some(parse_f64_io(slice_v.to_owned(), "SVG")?)
+}
+
+/// Parses an SVG `<path d="...">` attribute into 2D curves.
+priv fn svg_parse_path(d: str, mut curves: Vec<bc_geom.Curve2D>) fails { IoError } {
+    let n = d.len()
+    let pos: u64 = 0
+    let cmd: u8 = 0u8
+    let cur = bc_math.Vec2.zero()
+    let start = bc_math.Vec2.zero()
+
+    while pos < n {
+        while pos < n && (is_ascii_ws(d.byte(pos)) || d.byte(pos) == ',') { pos += 1 }
+        if pos >= n { break }
+
+        let c = d.byte(pos)
+        if is_ascii_alpha(c) {
+            cmd = c
+            pos += 1
+        } else if cmd == 0u8 {
+            fail io_err("SVG", "SVG path must start with a command letter")
+        }
+
+        if cmd == 'Z' || cmd == 'z' {
+            if !cur.approx_eq(start, 1.0e-9) {
+                curves.push(.Line(bc_geom.Line2.new(cur, start)))
+            }
+            cur = start
+            cmd = 0u8
+        } else if cmd == 'M' || cmd == 'm' {
+            let .Some(x) = svg_read_number(d, mut pos)? else { break }
+            let .Some(y) = svg_read_number(d, mut pos)? else { fail io_err("SVG", "Missing Y in path M") }
+            cur = if cmd == 'M' { bc_math.Vec2.new(x, y) } else { cur.add(bc_math.Vec2.new(x, y)) }
+            start = cur
+            // Subsequent coordinate pairs after M/m are implicit L/l
+            cmd = if cmd == 'M' { 'L' } else { 'l' }
+        } else if cmd == 'L' || cmd == 'l' {
+            let .Some(x) = svg_read_number(d, mut pos)? else { break }
+            let .Some(y) = svg_read_number(d, mut pos)? else { fail io_err("SVG", "Missing Y in path L") }
+            let next = if cmd == 'L' { bc_math.Vec2.new(x, y) } else { cur.add(bc_math.Vec2.new(x, y)) }
+            curves.push(.Line(bc_geom.Line2.new(cur, next)))
+            cur = next
+        } else if cmd == 'H' || cmd == 'h' {
+            let .Some(x) = svg_read_number(d, mut pos)? else { break }
+            let nx = if cmd == 'H' { x } else { cur.x + x }
+            let next = bc_math.Vec2.new(nx, cur.y)
+            curves.push(.Line(bc_geom.Line2.new(cur, next)))
+            cur = next
+        } else if cmd == 'V' || cmd == 'v' {
+            let .Some(y) = svg_read_number(d, mut pos)? else { break }
+            let ny = if cmd == 'V' { y } else { cur.y + y }
+            let next = bc_math.Vec2.new(cur.x, ny)
+            curves.push(.Line(bc_geom.Line2.new(cur, next)))
+            cur = next
+        } else if cmd == 'C' || cmd == 'c' {
+            let .Some(x1) = svg_read_number(d, mut pos)? else { break }
+            let .Some(y1) = svg_read_number(d, mut pos)? else { fail io_err("SVG", "Truncated C command") }
+            let .Some(x2) = svg_read_number(d, mut pos)? else { fail io_err("SVG", "Truncated C command") }
+            let .Some(y2) = svg_read_number(d, mut pos)? else { fail io_err("SVG", "Truncated C command") }
+            let .Some(x3) = svg_read_number(d, mut pos)? else { fail io_err("SVG", "Truncated C command") }
+            let .Some(y3) = svg_read_number(d, mut pos)? else { fail io_err("SVG", "Truncated C command") }
+            let p1 = if cmd == 'C' { bc_math.Vec2.new(x1, y1) } else { cur.add(bc_math.Vec2.new(x1, y1)) }
+            let p2 = if cmd == 'C' { bc_math.Vec2.new(x2, y2) } else { cur.add(bc_math.Vec2.new(x2, y2)) }
+            let p3 = if cmd == 'C' { bc_math.Vec2.new(x3, y3) } else { cur.add(bc_math.Vec2.new(x3, y3)) }
+            curves.push(.Nurbs(bc_geom.NurbsCurve2 {
+                degree: 3
+                knots: [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]
+                ctrl: [cur, p1, p2, p3]
+                weights: [1.0, 1.0, 1.0, 1.0]
+            }))
+            cur = p3
+        } else if cmd == 'Q' || cmd == 'q' {
+            let .Some(x1) = svg_read_number(d, mut pos)? else { break }
+            let .Some(y1) = svg_read_number(d, mut pos)? else { fail io_err("SVG", "Truncated Q command") }
+            let .Some(x2) = svg_read_number(d, mut pos)? else { fail io_err("SVG", "Truncated Q command") }
+            let .Some(y2) = svg_read_number(d, mut pos)? else { fail io_err("SVG", "Truncated Q command") }
+            let p1 = if cmd == 'Q' { bc_math.Vec2.new(x1, y1) } else { cur.add(bc_math.Vec2.new(x1, y1)) }
+            let p2 = if cmd == 'Q' { bc_math.Vec2.new(x2, y2) } else { cur.add(bc_math.Vec2.new(x2, y2)) }
+            curves.push(.Nurbs(bc_geom.NurbsCurve2 {
+                degree: 2
+                knots: [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]
+                ctrl: [cur, p1, p2]
+                weights: [1.0, 1.0, 1.0]
+            }))
+            cur = p2
+        } else {
+            // Skip unknown or unsupported path command numbers safely
+            if svg_read_number(d, mut pos)? is .None {
+                pos += 1
+            }
+        }
+    }
+}
+
+/// Imports 2D SVG geometric primitives (`line`, `rect`, `circle`, `ellipse`, `polyline`, `polygon`, `path`).
+pub fn import_svg_2d(text: str) -> Vec<bc_geom.Curve2D> fails { IoError } {
+    if find_substr_from(text, "<", 0) is .None {
+        fail io_err("SVG", "Input is not valid SVG XML")
+    }
+    let curves: Vec<bc_geom.Curve2D> = []
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        if text.byte(i) != '<' {
+            i += 1
+            continue
+        }
+        let ts = i + 1
+        while i < n && text.byte(i) != '>' { i += 1 }
+        if i >= n { break }
+        let tv: view str = text[ts..i]
+        i += 1
+        let trimmed: view str = tv.trim_view()
+        if trimmed.is_empty() || trimmed.byte(0) == '/' || trimmed.byte(0) == '?' || trimmed.byte(0) == '!' {
+            continue
+        }
+        let tag_str = trimmed.to_owned()
+        let tn_end: u64 = 0
+        while tn_end < tag_str.len() && !is_ascii_ws(tag_str.byte(tn_end)) && tag_str.byte(tn_end) != '/' {
+            tn_end += 1
+        }
+        let tnv: view str = tag_str[0..tn_end]
+        let tname = std.text.ascii_lower_str(tnv.to_owned())
+
+        if tname == "line" {
+            let x1 = svg_attr_f64(tag_str, "x1", 0.0)?
+            let y1 = svg_attr_f64(tag_str, "y1", 0.0)?
+            let x2 = svg_attr_f64(tag_str, "x2", 0.0)?
+            let y2 = svg_attr_f64(tag_str, "y2", 0.0)?
+            curves.push(.Line(bc_geom.Line2.new(bc_math.Vec2.new(x1, y1), bc_math.Vec2.new(x2, y2))))
+        } else if tname == "rect" {
+            let x = svg_attr_f64(tag_str, "x", 0.0)?
+            let y = svg_attr_f64(tag_str, "y", 0.0)?
+            let w = svg_attr_f64(tag_str, "width", 0.0)?
+            let h = svg_attr_f64(tag_str, "height", 0.0)?
+            if w > 0.0 && h > 0.0 {
+                let p0 = bc_math.Vec2.new(x, y)
+                let p1 = bc_math.Vec2.new(x + w, y)
+                let p2 = bc_math.Vec2.new(x + w, y + h)
+                let p3 = bc_math.Vec2.new(x, y + h)
+                curves.push(.Line(bc_geom.Line2.new(p0, p1)))
+                curves.push(.Line(bc_geom.Line2.new(p1, p2)))
+                curves.push(.Line(bc_geom.Line2.new(p2, p3)))
+                curves.push(.Line(bc_geom.Line2.new(p3, p0)))
+            }
+        } else if tname == "circle" {
+            let cx = svg_attr_f64(tag_str, "cx", 0.0)?
+            let cy = svg_attr_f64(tag_str, "cy", 0.0)?
+            let r = svg_attr_f64(tag_str, "r", 0.0)?
+            if r > 0.0 {
+                curves.push(.Circle(bc_geom.Circle2.new(bc_math.Vec2.new(cx, cy), r)))
+            }
+        } else if tname == "ellipse" {
+            let cx = svg_attr_f64(tag_str, "cx", 0.0)?
+            let cy = svg_attr_f64(tag_str, "cy", 0.0)?
+            let rx = svg_attr_f64(tag_str, "rx", 0.0)?
+            let ry = svg_attr_f64(tag_str, "ry", 0.0)?
+            if rx > 0.0 && ry > 0.0 {
+                curves.push(.Ellipse(bc_geom.Ellipse2.new(bc_math.Vec2.new(cx, cy), rx, ry, 0.0, 0.0, std.f64.TAU)))
+            }
+        } else if tname == "polyline" || tname == "polygon" {
+            if xml_attr_value(tag_str, "points") is .Some(ps) {
+                let pts = svg_parse_points(ps)?
+                if pts.len() >= 2 {
+                    for k in 0..(pts.len() - 1) {
+                        curves.push(.Line(bc_geom.Line2.new(pts[k], pts[k + 1])))
+                    }
+                    if tname == "polygon" && !pts[pts.len() - 1].approx_eq(pts[0], 1.0e-9) {
+                        curves.push(.Line(bc_geom.Line2.new(pts[pts.len() - 1], pts[0])))
+                    }
+                }
+            }
+        } else if tname == "path" {
+            if xml_attr_value(tag_str, "d") is .Some(ds) {
+                svg_parse_path(ds, mut curves)?
+            }
+        }
+    }
+    curves
+}
+
+// ---------------------------------------------------------------------------
+// 3. Airfoil `.dat` (Selig & Lednicer)
+// ---------------------------------------------------------------------------
+
+/// Imports a Selig or Lednicer airfoil `.dat` coordinate file into an ordered contour.
+pub fn import_airfoil_dat(text: str) -> AirfoilData fails { IoError } {
+    let spans = split_line_spans(text)
+    if spans.is_empty() {
+        fail io_err("Airfoil", "Airfoil input is empty")
+    }
+
+    // First non-empty line is the airfoil name
+    let name = "airfoil"
+    let first_data_line: u64 = 0
+    for si in 0..spans.len() {
+        let (a, b) = spans[si]
+        let lv: view str = text[a..b]
+        let tr: view str = lv.trim_view()
+        if !tr.is_empty() {
+            name = tr.to_owned()
+            first_data_line = si + 1
+            break
+        }
+    }
+
+    let raw_pairs: Vec<bc_math.Vec2> = []
+    let lednicer_counts: Option<(u64, u64)> = .None
+    let saw_first_pair = false
+
+    for si in first_data_line..spans.len() {
+        let (a, b) = spans[si]
+        let lv: view str = text[a..b]
+        let tr: view str = lv.trim_view()
+        if tr.is_empty() || tr.byte(0) == '#' { continue }
+        let toks = split_ws(tr.to_owned())
+        if toks.len() < 2 { continue }
+        let x = parse_f64_io(toks[0], "Airfoil")?
+        let y = parse_f64_io(toks[1], "Airfoil")?
+        if !saw_first_pair {
+            saw_first_pair = true
+            // Lednicer format starts with `(n_upper, n_lower)` counts > 1.0
+            if x > 1.5 && y > 1.5 {
+                lednicer_counts = .Some((std.f64.round(x).to_u64(), std.f64.round(y).to_u64()))
+                continue
+            }
+        }
+        raw_pairs.push(bc_math.Vec2.new(x, y))
+    }
+
+    if raw_pairs.len() < 3 {
+        fail io_err("Airfoil", "Airfoil file contains fewer than 3 coordinate points")
+    }
+
+    let points: Vec<bc_math.Vec2> = match lednicer_counts {
+        .Some((nu, nl)) => {
+            if raw_pairs.len() < nu + nl {
+                fail io_err("Airfoil", "Lednicer airfoil has fewer points than header counts")
+            }
+            // Reverse upper surface (TE -> LE), then append lower surface (LE -> TE)
+            let merged = Vec.with_capacity<bc_math.Vec2>(nu + nl)
+            let k = nu
+            while k > 0 {
+                k -= 1
+                merged.push(raw_pairs[k])
+            }
+            for j in 0..nl {
+                let p = raw_pairs[nu + j]
+                if j == 0 && !merged.is_empty() && merged[merged.len() - 1].approx_eq(p, 1.0e-9) {
+                    continue
+                }
+                merged.push(p)
+            }
+            merged
+        }
+        .None => raw_pairs
+    }
+
+    AirfoilData { name, points }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Excellon Drill, Gerber RS-274X, and KiCad PCB
+// ---------------------------------------------------------------------------
+
+/// Parses a fixed-point or decimal coordinate string used in Excellon and Gerber files.
+priv fn parse_eda_coord(
+    digits_str: str,
+    dec_digits: u64,
+    trailing_zero_suppression: bool,
+    int_digits: u64,
+    format: str,
+) -> f64 fails { IoError } {
+    if digits_str.contains(".") {
+        return parse_f64_io(digits_str, format)?
+    }
+    let sign: f64 = 1.0
+    let start: u64 = 0
+    if !digits_str.is_empty() {
+        if digits_str.byte(0) == '-' { sign = -1.0; start = 1 }
+        else if digits_str.byte(0) == '+' { start = 1 }
+    }
+    let body_v: view str = digits_str[start..digits_str.len()]
+    let body = body_v.to_owned()
+    if body.is_empty() { fail io_err(format, "Empty EDA coordinate") }
+
+    let total_width = int_digits + dec_digits
+    let padded = if trailing_zero_suppression && body.len() < total_width {
+        let b = std.bytes.Bytes.with_capacity(total_width)
+        b.push_str(body)
+        for _ in body.len()..total_width { b.push_byte('0') }
+        bytes_into_string(move b)
+    } else {
+        body
+    }
+    let raw = parse_i64_io(padded, format)?.to_f64()
+    let scale = std.f64.pow(10.0, dec_digits.to_f64())
+    sign * (raw / scale)
+}
+
+/// Imports an Excellon NC drill file as `(x_mm, y_mm, diameter_mm)` tuples.
+pub fn import_excellon(text: str) -> Vec<(f64, f64, f64)> fails { IoError } {
+    let spans = split_line_spans(text)
+    let tools: Map<u64, f64> = Map.new()
+    let cur_tool: u64 = 0
+    let unit_mm: f64 = 1.0
+    let int_digits: u64 = 3
+    let dec_digits: u64 = 3
+    let tz_suppress = false
+    let cur_x: f64 = 0.0
+    let cur_y: f64 = 0.0
+    let drills: Vec<(f64, f64, f64)> = []
+
+    for si in 0..spans.len() {
+        let (a, b) = spans[si]
+        let lv: view str = text[a..b]
+        let tr: view str = lv.trim_view()
+        if tr.is_empty() || tr.byte(0) == ';' { continue }
+        let line = tr.to_owned()
+        let up = std.text.ascii_upper_str(line)
+
+        if up.starts_with("METRIC") || up == "M71" {
+            unit_mm = 1.0
+            int_digits = 3
+            dec_digits = 3
+            if find_substr_from(up, "TZ", 0) is .Some(_) { tz_suppress = false }
+            else if find_substr_from(up, "LZ", 0) is .Some(_) { tz_suppress = true }
+            continue
+        }
+        if up.starts_with("INCH") || up == "M72" {
+            unit_mm = 25.4
+            int_digits = 2
+            dec_digits = 4
+            if find_substr_from(up, "TZ", 0) is .Some(_) { tz_suppress = false }
+            else if find_substr_from(up, "LZ", 0) is .Some(_) { tz_suppress = true }
+            continue
+        }
+
+        // Tool definition `T01C0.8` or tool selection `T01`
+        if up.byte(0) == 'T' {
+            let p: u64 = 1
+            while p < up.len() && is_ascii_digit(up.byte(p)) { p += 1 }
+            if p > 1 {
+                let tid_v: view str = up[1..p]
+                let tid = parse_u64_io(tid_v.to_owned(), "Excellon")?
+                if find_substr_from(up, "C", p) is .Some(cpos) {
+                    let ds = cpos + 1
+                    let de = ds
+                    while de < up.len() && (is_ascii_digit(up.byte(de)) || up.byte(de) == '.') {
+                        de += 1
+                    }
+                    let dv: view str = up[ds..de]
+                    let diam = parse_f64_io(dv.to_owned(), "Excellon")? * unit_mm
+                    let _ = tools.insert(tid, diam)
+                } else {
+                    cur_tool = tid
+                }
+            }
+            continue
+        }
+
+        // Coordinate hit line containing X and/or Y
+        let has_coord = false
+        let i: u64 = 0
+        while i < up.len() {
+            let ch = up.byte(i)
+            if ch == 'X' || ch == 'Y' {
+                let s = i + 1
+                let e = s
+                if e < up.len() && (up.byte(e) == '+' || up.byte(e) == '-') { e += 1 }
+                while e < up.len() && (is_ascii_digit(up.byte(e)) || up.byte(e) == '.') { e += 1 }
+                if e > s {
+                    let cv: view str = up[s..e]
+                    let val = parse_eda_coord(cv.to_owned(), dec_digits, tz_suppress, int_digits, "Excellon")? * unit_mm
+                    if ch == 'X' { cur_x = val } else { cur_y = val }
+                    has_coord = true
+                }
+                i = e
+            } else {
+                i += 1
+            }
+        }
+        if has_coord {
+            let diam = tools.get_cloned(cur_tool) ?? 0.0
+            drills.push((cur_x, cur_y, diam))
+        }
+    }
+    drills
+}
+
+/// Imports linear draw segments (`D01`) from a Gerber RS-274X file in millimeters.
+pub fn import_gerber(text: str) -> Vec<(bc_math.Vec2, bc_math.Vec2)> fails { IoError } {
+    if text.trim_view().is_empty() {
+        fail io_err("Gerber", "Gerber input is empty")
+    }
+    let unit_mm: f64 = 1.0
+    let int_x: u64 = 2
+    let dec_x: u64 = 4
+    let int_y: u64 = 2
+    let dec_y: u64 = 4
+    let tz_suppress = false
+    let cur = bc_math.Vec2.zero()
+    let segs: Vec<(bc_math.Vec2, bc_math.Vec2)> = []
+
+    // Split on `*` command delimiters while tracking `%...%` extended commands
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (is_ascii_ws(text.byte(i)) || text.byte(i) == '%') { i += 1 }
+        if i >= n { break }
+        let start = i
+        while i < n && text.byte(i) != '*' { i += 1 }
+        let cmd_v: view str = text[start..i]
+        if i < n { i += 1 }
+        let trimmed: view str = cmd_v.trim_view()
+        if trimmed.is_empty() { continue }
+        let cmd = trimmed.to_owned()
+
+        if cmd == "MOIN" {
+            unit_mm = 25.4
+            continue
+        }
+        if cmd == "MOMM" {
+            unit_mm = 1.0
+            continue
+        }
+        if cmd.starts_with("FS") {
+            // Example: `FSLAX24Y24` or `FSTAX35Y35`
+            if cmd.len() >= 3 && cmd.byte(2) == 'T' { tz_suppress = true }
+            else { tz_suppress = false }
+            if find_substr_from(cmd, "X", 2) is .Some(xp) {
+                if xp + 2 < cmd.len() && is_ascii_digit(cmd.byte(xp + 1)) && is_ascii_digit(cmd.byte(xp + 2)) {
+                    int_x = (cmd.byte(xp + 1) - '0').to_u64()
+                    dec_x = (cmd.byte(xp + 2) - '0').to_u64()
+                }
+            }
+            if find_substr_from(cmd, "Y", 2) is .Some(yp) {
+                if yp + 2 < cmd.len() && is_ascii_digit(cmd.byte(yp + 1)) && is_ascii_digit(cmd.byte(yp + 2)) {
+                    int_y = (cmd.byte(yp + 1) - '0').to_u64()
+                    dec_y = (cmd.byte(yp + 2) - '0').to_u64()
+                }
+            }
+            continue
+        }
+        if cmd.starts_with("G04") || cmd.starts_with("AD") || cmd.starts_with("LP") || cmd == "M02" {
+            continue
+        }
+
+        // Parse optional X, Y, and D operation code
+        let nx = cur.x
+        let ny = cur.y
+        let has_xy = false
+        let d_code: Option<u64> = .None
+
+        let p: u64 = 0
+        while p < cmd.len() {
+            let ch = cmd.byte(p)
+            if ch == 'X' || ch == 'Y' {
+                let s = p + 1
+                let e = s
+                if e < cmd.len() && (cmd.byte(e) == '+' || cmd.byte(e) == '-') { e += 1 }
+                while e < cmd.len() && (is_ascii_digit(cmd.byte(e)) || cmd.byte(e) == '.') { e += 1 }
+                if e > s {
+                    let cv: view str = cmd[s..e]
+                    if ch == 'X' {
+                        nx = parse_eda_coord(cv.to_owned(), dec_x, tz_suppress, int_x, "Gerber")? * unit_mm
+                    } else {
+                        ny = parse_eda_coord(cv.to_owned(), dec_y, tz_suppress, int_y, "Gerber")? * unit_mm
+                    }
+                    has_xy = true
+                }
+                p = e
+            } else if ch == 'D' {
+                let s = p + 1
+                let e = s
+                while e < cmd.len() && is_ascii_digit(cmd.byte(e)) { e += 1 }
+                if e > s {
+                    let dv: view str = cmd[s..e]
+                    d_code = .Some(parse_u64_io(dv.to_owned(), "Gerber")?)
+                }
+                p = e
+            } else {
+                p += 1
+            }
+        }
+
+        let target = bc_math.Vec2.new(nx, ny)
+        match d_code {
+            .Some(1) => {
+                segs.push((cur, target))
+                cur = target
+            }
+            .Some(2) | .Some(3) => {
+                cur = target
+            }
+            _ => {
+                if has_xy { cur = target }
+            }
+        }
+    }
+    segs
+}
+
+/// Finds the matching `)` for an opening `(` at `open_pos` in an S-expression string.
+priv fn find_matching_paren(s: str, open_pos: u64) -> Option<u64> {
+    let n = s.len()
+    let depth: u64 = 0
+    let in_quote = false
+    let i = open_pos
+    while i < n {
+        let c = s.byte(i)
+        if c == '"' {
+            in_quote = !in_quote
+        } else if !in_quote {
+            if c == '(' {
+                depth += 1
+            } else if c == ')' {
+                if depth <= 1 { return .Some(i) }
+                depth -= 1
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Extracts `(<key> ...)` arguments from a KiCad S-expression block.
+priv fn kicad_subexpr_tokens(block: str, key: str) -> Option<Vec<str>> {
+    let needle = "($key "
+    let .Some(pos) = find_substr_from(block, needle, 0) else { return .None }
+    let .Some(end) = find_matching_paren(block, pos) else { return .None }
+    let inner_v: view str = block[(pos + needle.len())..end]
+    let toks = split_ws(inner_v.to_owned())
+    // Strip surrounding quotes on tokens
+    for i in 0..toks.len() {
+        let t = toks[i]
+        if t.len() >= 2 && t.byte(0) == '"' && t.byte(t.len() - 1) == '"' {
+            let sub: view str = t[1..(t.len() - 1)]
+            toks[i] = sub.to_owned()
+        }
+    }
+    .Some(toks)
+}
+
+/// Chains unordered 2D outline segments into an ordered vertex loop.
+priv fn chain_outline_segments(segs: [(bc_math.Vec2, bc_math.Vec2)]) -> Vec<bc_math.Vec2> {
+    if segs.is_empty() { return [] }
+    let used = Vec.filled<bool>(segs.len(), false)
+    let out: Vec<bc_math.Vec2> = []
+    out.push(segs[0].0)
+    let cur = segs[0].1
+    used[0] = true
+
+    let tol = 1.0e-3
+    for _ in 1..segs.len() {
+        out.push(cur)
+        let matched = for j in 0..segs.len() {
+            if used[j] { continue }
+            let (a, b) = segs[j]
+            if cur.dist(a) <= tol {
+                used[j] = true
+                cur = b
+                break true
+            } else if cur.dist(b) <= tol {
+                used[j] = true
+                cur = a
+                break true
+            }
+        } else {
+            false
+        }
+        if !matched { break }
+    }
+    if !cur.approx_eq(out[0], tol) {
+        out.push(cur)
+    }
+    out
+}
+
+/// Imports a KiCad `.kicad_pcb` S-expression board file.
+pub fn import_kicad_pcb(text: str) -> PcbBoard fails { IoError } {
+    if find_substr_from(text, "(kicad_pcb", 0) is .None {
+        fail io_err("KiCad", "Missing (kicad_pcb root S-expression")
+    }
+
+    let thickness = 1.6
+    if kicad_subexpr_tokens(text, "thickness") is .Some(toks) {
+        if !toks.is_empty() {
+            if (try parse_f64_io(toks[0], "KiCad")) is .Ok(v) { thickness = v }
+        }
+    }
+
+    let outline_segs: Vec<(bc_math.Vec2, bc_math.Vec2)> = []
+    let outline: Vec<bc_math.Vec2> = []
+    let drills: Vec<(f64, f64, f64)> = []
+    let traces: Vec<(bc_math.Vec2, bc_math.Vec2, f64)> = []
+
+    // Parse `(gr_line ...)` on `Edge.Cuts`
+    let pos: u64 = 0
+    while find_substr_from(text, "(gr_line", pos) is .Some(p) {
+        let .Some(end) = find_matching_paren(text, p) else { break }
+        let block_v: view str = text[p..(end + 1)]
+        let block = block_v.to_owned()
+        pos = end + 1
+        let is_edge = if kicad_subexpr_tokens(block, "layer") is .Some(lt) {
+            !lt.is_empty() && lt[0] == "Edge.Cuts"
+        } else {
+            false
+        }
+        if is_edge {
+            if kicad_subexpr_tokens(block, "start") is .Some(st) {
+                if kicad_subexpr_tokens(block, "end") is .Some(en) {
+                    if st.len() >= 2 && en.len() >= 2 {
+                        let a = bc_math.Vec2.new(parse_f64_io(st[0], "KiCad")?, parse_f64_io(st[1], "KiCad")?)
+                        let b = bc_math.Vec2.new(parse_f64_io(en[0], "KiCad")?, parse_f64_io(en[1], "KiCad")?)
+                        outline_segs.push((a, b))
+                    }
+                }
+            }
+        }
+    }
+
+    // Parse `(gr_rect ...)` on `Edge.Cuts`
+    pos = 0
+    while find_substr_from(text, "(gr_rect", pos) is .Some(p) {
+        let .Some(end) = find_matching_paren(text, p) else { break }
+        let block_v: view str = text[p..(end + 1)]
+        let block = block_v.to_owned()
+        pos = end + 1
+        let is_edge = if kicad_subexpr_tokens(block, "layer") is .Some(lt) {
+            !lt.is_empty() && lt[0] == "Edge.Cuts"
+        } else {
+            false
+        }
+        if is_edge {
+            if kicad_subexpr_tokens(block, "start") is .Some(st) {
+                if kicad_subexpr_tokens(block, "end") is .Some(en) {
+                    if st.len() >= 2 && en.len() >= 2 {
+                        let x0 = parse_f64_io(st[0], "KiCad")?
+                        let y0 = parse_f64_io(st[1], "KiCad")?
+                        let x1 = parse_f64_io(en[0], "KiCad")?
+                        let y1 = parse_f64_io(en[1], "KiCad")?
+                        outline.push(bc_math.Vec2.new(x0, y0))
+                        outline.push(bc_math.Vec2.new(x1, y0))
+                        outline.push(bc_math.Vec2.new(x1, y1))
+                        outline.push(bc_math.Vec2.new(x0, y1))
+                    }
+                }
+            }
+        }
+    }
+
+    if outline.is_empty() && !outline_segs.is_empty() {
+        outline = chain_outline_segments(outline_segs.view_of())
+    }
+
+    // Parse copper `(segment ...)` traces
+    pos = 0
+    while find_substr_from(text, "(segment", pos) is .Some(p) {
+        let .Some(end) = find_matching_paren(text, p) else { break }
+        let block_v: view str = text[p..(end + 1)]
+        let block = block_v.to_owned()
+        pos = end + 1
+        if kicad_subexpr_tokens(block, "start") is .Some(st) {
+            if kicad_subexpr_tokens(block, "end") is .Some(en) {
+                if st.len() >= 2 && en.len() >= 2 {
+                    let a = bc_math.Vec2.new(parse_f64_io(st[0], "KiCad")?, parse_f64_io(st[1], "KiCad")?)
+                    let b = bc_math.Vec2.new(parse_f64_io(en[0], "KiCad")?, parse_f64_io(en[1], "KiCad")?)
+                    let w = if kicad_subexpr_tokens(block, "width") is .Some(wt) {
+                        if !wt.is_empty() { parse_f64_or(wt[0], 0.25) } else { 0.25 }
+                    } else {
+                        0.25
+                    }
+                    traces.push((a, b, w))
+                }
+            }
+        }
+    }
+
+    // Parse `(via ...)` drills
+    pos = 0
+    while find_substr_from(text, "(via", pos) is .Some(p) {
+        let .Some(end) = find_matching_paren(text, p) else { break }
+        let block_v: view str = text[p..(end + 1)]
+        let block = block_v.to_owned()
+        pos = end + 1
+        if kicad_subexpr_tokens(block, "at") is .Some(at_t) {
+            if kicad_subexpr_tokens(block, "drill") is .Some(dr_t) {
+                if at_t.len() >= 2 && !dr_t.is_empty() {
+                    let x = parse_f64_io(at_t[0], "KiCad")?
+                    let y = parse_f64_io(at_t[1], "KiCad")?
+                    let d = parse_f64_io(dr_t[0], "KiCad")?
+                    drills.push((x, y, d))
+                }
+            }
+        }
+    }
+
+    // Parse `(footprint ...)` and `(module ...)` pad drills transformed to board space
+    let fp_tags: [str; 2] = ["(footprint", "(module"]
+    for ti in 0..2u64 {
+        let tag = fp_tags[ti]
+        pos = 0
+        while find_substr_from(text, tag, pos) is .Some(p) {
+            let .Some(end) = find_matching_paren(text, p) else { break }
+            let fp_v: view str = text[p..(end + 1)]
+            let fp_block = fp_v.to_owned()
+            pos = end + 1
+
+            let fx: f64 = 0.0; let fy: f64 = 0.0; let frot_deg: f64 = 0.0
+            if kicad_subexpr_tokens(fp_block, "at") is .Some(at_t) {
+                if at_t.len() >= 2 {
+                    fx = parse_f64_or(at_t[0], 0.0)
+                    fy = parse_f64_or(at_t[1], 0.0)
+                }
+                if at_t.len() >= 3 {
+                    frot_deg = parse_f64_or(at_t[2], 0.0)
+                }
+            }
+            let rot_rad = bc_math.deg_to_rad(frot_deg)
+
+            let ppos: u64 = 0
+            while find_substr_from(fp_block, "(pad", ppos) is .Some(pp) {
+                let .Some(pend) = find_matching_paren(fp_block, pp) else { break }
+                let pad_v: view str = fp_block[pp..(pend + 1)]
+                let pad_block = pad_v.to_owned()
+                ppos = pend + 1
+                if kicad_subexpr_tokens(pad_block, "drill") is .Some(dr_t) {
+                    if kicad_subexpr_tokens(pad_block, "at") is .Some(pat_t) {
+                        if !dr_t.is_empty() && pat_t.len() >= 2 {
+                            // Drill token may start with "oval"; pick the first numeric token
+                            let d_opt: Option<f64> = .None
+                            for k in 0..dr_t.len() {
+                                if (try parse_f64_io(dr_t[k], "KiCad")) is .Ok(dv) {
+                                    d_opt = .Some(dv)
+                                    break
+                                }
+                            }
+                            if d_opt is .Some(d) {
+                                let local = bc_math.Vec2.new(
+                                    parse_f64_io(pat_t[0], "KiCad")?,
+                                    parse_f64_io(pat_t[1], "KiCad")?,
+                                )
+                                let world = local.rotate(rot_rad).add(bc_math.Vec2.new(fx, fy))
+                                drills.push((world.x, world.y, d))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    PcbBoard { outline, drills, traces, thickness_mm: thickness }
+}

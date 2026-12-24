@@ -1,0 +1,500 @@
+namespace bc_sketch
+
+/// Stable IDs are translated once per solve. Fixed coordinates never enter q.
+priv struct Layout {
+    priv columns: Map<u32, u64>
+    priv points: Map<u32, u64>
+    priv curves: Map<u32, u64>
+    priv spatial: bool
+}
+
+priv const FIXED: u64 = 0xffff_ffff_ffff_ffff
+
+@derive(Copy)
+priv struct Node {
+    priv id: u32
+    priv v: bc_math.Vec3
+    priv col: u64
+}
+
+@derive(Copy)
+priv struct Geometry {
+    priv kind: CurveKind
+    priv a: Node
+    priv b: Node
+    priv o: Node
+    priv r: f64
+    priv col: u64
+}
+
+priv fn layout(sk: Sketch) -> (Layout, Vec<f64>) fails { SketchError } {
+    let l = Layout { columns: Map.new(), points: Map.new(), curves: Map.new(), spatial: sk.is_3d }
+    let q: Vec<f64> = []
+    for i in 0..sk.points.len() {
+        let p = sk.points[i]
+        if l.points.contains(p.id) || !bc_math.Vec3.new(p.x, p.y, p.z).is_finite() {
+            fail SketchError { message: "invalid sketch point" }
+        }
+        l.points.insert(p.id, i)
+        if !p.fixed {
+            l.columns.insert(p.id, q.len())
+            q.push(p.x)
+            q.push(p.y)
+            if sk.is_3d { q.push(p.z) }
+        }
+    }
+    for i in 0..sk.curves.len() {
+        let c: view SketchCurve = sk.curves[i]
+        if l.curves.contains(c.id) || l.points.contains(c.id) || !l.points.contains(c.p0) || !l.points.contains(c.p1) {
+            fail SketchError { message: "invalid sketch curve" }
+        }
+        l.curves.insert(c.id, i)
+        if c.center is .Some(id) {
+            if !l.points.contains(id) { fail SketchError { message: "dangling center" } }
+        }
+        if is_round(c.kind) || c.kind == .Ellipse {
+            let .Some(_) = c.center else { fail SketchError { message: "missing center" } }
+            if !positive(c.radius) { fail SketchError { message: "invalid conic" } }
+            if c.kind == .Ellipse {
+                if !positive(c.radius_minor) || !std.f64.is_finite(c.rotation) { fail SketchError { message: "invalid ellipse" } }
+            } else {
+                l.columns.insert(c.id, q.len())
+                q.push(c.radius)
+            }
+        }
+        if c.kind == .Spline && c.ctrl_points.len() < 2 { fail SketchError { message: "missing fit points" } }
+        for id in c.ctrl_points {
+            if !l.points.contains(id) { fail SketchError { message: "dangling spline point" } }
+        }
+    }
+    for c in sk.constraints {
+        if c.active && !c.driven { validate_constraint(sk, c.kind)? }
+    }
+    (l, q)
+}
+
+priv fn node(sk: Sketch, l: Layout, q: Vec<f64>, id: u32) -> Node {
+    let col = l.columns.get_cloned(id) ?? FIXED
+    if col == FIXED {
+        let p = sk.points[l.points.get_cloned(id) ?? 0]
+        return Node { id, v: bc_math.Vec3.new(p.x, p.y, if l.spatial { p.z } else { 0.0 }), col }
+    }
+    Node { id, v: bc_math.Vec3.new(q[col], q[col + 1], if l.spatial { q[col + 2] } else { 0.0 }), col }
+}
+
+priv fn geometry(sk: Sketch, l: Layout, q: Vec<f64>, id: u32) -> Geometry {
+    let c: view SketchCurve = sk.curves[l.curves.get_cloned(id) ?? 0]
+    let a = node(sk, l, q, c.p0)
+    let b = node(sk, l, q, c.p1)
+    let o = if c.center is .Some(i) { node(sk, l, q, i) } else { a }
+    let col = l.columns.get_cloned(id) ?? FIXED
+    let r = if col == FIXED { c.radius } else { q[col] }
+    Geometry { kind: c.kind, a, b, o, r, col }
+}
+
+/// Each equation starts a row. Contributions accumulate when a vertex
+/// participates in the same relation through more than one curve.
+priv struct Equations {
+    priv j: bc_math.DenseMat
+    priv r: Vec<f64>
+    priv spatial: bool
+}
+
+priv fn Equations.row(mut e: Equations, residual: f64) {
+    e.r.push(residual)
+    e.j.rows += 1
+    for _ in 0..e.j.cols { e.j.data.push(0.0) }
+}
+
+priv fn Equations.scalar(mut e: Equations, col: u64, d: f64) {
+    if col != FIXED {
+        let i = (e.j.rows - 1) * e.j.cols + col
+        e.j.data[i] = e.j.data[i] + d
+    }
+}
+
+priv fn Equations.grad(mut e: Equations, p: Node, d: bc_math.Vec3) {
+    if p.col == FIXED { return }
+    e.scalar(p.col, d.x)
+    e.scalar(p.col + 1, d.y)
+    if e.spatial { e.scalar(p.col + 2, d.z) }
+}
+
+priv fn Equations.direction(mut e: Equations, g: Geometry, d: bc_math.Vec3) {
+    e.grad(g.a, d.neg())
+    e.grad(g.b, d)
+}
+
+priv fn axis(i: u64) -> bc_math.Vec3 {
+    if i == 0 { return bc_math.Vec3.unit_x() }
+    if i == 1 { return bc_math.Vec3.unit_y() }
+    bc_math.Vec3.unit_z()
+}
+
+priv fn Equations.delta(mut e: Equations, a: Node, b: Node, u: bc_math.Vec3, value: f64) {
+    e.row(b.v.sub(a.v).dot(u) - value)
+    e.grad(a, u.neg())
+    e.grad(b, u)
+}
+
+priv fn Equations.coincident(mut e: Equations, a: Node, b: Node) {
+    let count = if e.spatial { 3u64 } else { 2u64 }
+    for i in 0..count { e.delta(a, b, axis(i), 0.0) }
+}
+
+priv fn Equations.distance(mut e: Equations, a: Node, b: Node, value: f64) {
+    let d = b.v.sub(a.v)
+    // At zero separation choose a reproducible escape direction.
+    e.delta(a, b, d.try_normalize() ?? axis(0), value)
+}
+
+priv fn Equations.target(mut e: Equations, p: Node, x: f64, y: f64, weight: f64) {
+    e.row((p.v.x - x) * weight)
+    e.grad(p, axis(0).scale(weight))
+    e.row((p.v.y - y) * weight)
+    e.grad(p, axis(1).scale(weight))
+}
+
+priv fn xy3(v: bc_math.Vec3) -> bc_math.Vec3 {
+    bc_math.Vec3.new(v.x, v.y, 0.0)
+}
+
+priv fn normal(v: bc_math.Vec3) -> bc_math.Vec3 {
+    bc_math.Vec3.new(-v.y, v.x, 0.0)
+}
+
+/// Signed offset along the line normal. Its derivative includes rotation of the normal.
+priv fn Equations.incidence(mut e: Equations, line: Geometry, p: Node, radius: f64, col: u64) {
+    let d = xy3(line.b.v.sub(line.a.v))
+    let t = d.normalize()
+    let n = normal(t)
+    let v = p.v.sub(line.a.v)
+    let h = n.dot(v)
+    let side = if h < 0.0 { -1.0 } else { 1.0 }
+    e.row(h - side * radius)
+    e.scalar(col, -side)
+    e.grad(p, n)
+    e.grad(line.a, n.neg())
+    e.direction(line, n.scale(-v.dot(t) / d.len()))
+}
+
+/// Direction angle modulo pi for unoriented relations, modulo tau for dimensions.
+priv fn Equations.angle(mut e: Equations, a: Geometry, b: Geometry, rad: f64, period: f64) {
+    if e.spatial {
+        let u = a.b.v.sub(a.a.v)
+        let v = b.b.v.sub(b.a.v)
+        let w = u.cross(v)
+        let (fallback, _) = u.orthogonal_basis()
+        let n = w.try_normalize() ?? fallback
+        e.row(std.f64.atan2(w.len(), u.dot(v)) - std.f64.acos(std.f64.cos(rad)))
+        e.direction(a, n.cross(u).scale(-1.0 / u.len_sq()))
+        e.direction(b, n.cross(v).scale(1.0 / v.len_sq()))
+        return
+    }
+    let u = xy3(a.b.v.sub(a.a.v))
+    let v = xy3(b.b.v.sub(b.a.v))
+    let diff = std.f64.atan2(u.cross(v).z, u.dot(v)) - rad
+    e.row(diff - period * std.f64.round(diff / period))
+    e.direction(a, normal(u).scale(-1.0 / u.len_sq()))
+    e.direction(b, normal(v).scale(1.0 / v.len_sq()))
+}
+
+/// In 3D two independent components of the cross product vanish.
+/// Drop the component along the dominant coordinate to avoid a redundant row.
+priv fn Equations.aligned(mut e: Equations, a: Geometry, b: Geometry) {
+    let u = a.b.v.sub(a.a.v)
+    let v = b.b.v.sub(b.a.v)
+    let drop_axis = u.abs_elem().max_axis().to_u64()
+    for i in 0..3u64 {
+        if i == drop_axis { continue }
+        let n = axis(i)
+        e.row(n.dot(u.cross(v)))
+        e.direction(a, v.cross(n))
+        e.direction(b, n.cross(u))
+    }
+}
+
+priv fn Equations.on_line(mut e: Equations, a: Geometry, p: Node) {
+    if e.spatial {
+        let b = Geometry { kind: .Line, a: a.a, b: p, o: p, r: 0.0, col: FIXED }
+        e.aligned(a, b)
+    } else {
+        e.incidence(a, p, 0.0, FIXED)
+    }
+}
+
+/// Reflection requires the midpoint on the axis and the chord normal to it.
+priv fn Equations.symmetric(mut e: Equations, a: Node, b: Node, line: Geometry) {
+    if e.spatial {
+        let d = line.b.v.sub(line.a.v)
+        let chord = b.v.sub(a.v)
+        let mid = a.v.lerp(b.v, 0.5).sub(line.a.v)
+        let drop_axis = d.max_axis().to_u64()
+        for i in 0..3u64 {
+            if i == drop_axis { continue }
+            let u = axis(i)
+            let g = u.cross(d)
+            e.row(mid.dot(g))
+            e.grad(a, g.scale(0.5))
+            e.grad(b, g.scale(0.5))
+            e.grad(line.a, g.neg())
+            e.direction(line, mid.cross(u))
+        }
+        e.delta(a, b, d, 0.0)
+        e.direction(line, chord)
+        return
+    }
+    let d = xy3(line.b.v.sub(line.a.v))
+    let t = d.normalize()
+    let n = normal(t)
+    let m = a.v.lerp(b.v, 0.5).sub(line.a.v)
+    let v = b.v.sub(a.v)
+    e.row(m.dot(n))
+    e.grad(a, n.scale(0.5))
+    e.grad(b, n.scale(0.5))
+    e.grad(line.a, n.neg())
+    e.direction(line, n.scale(-m.dot(t) / d.len()))
+    e.delta(a, b, t, 0.0)
+    e.direction(line, n.scale(v.dot(n) / d.len()))
+}
+
+/// At a shared arc endpoint, signed distance to the circle is stationary
+/// at tangency. A perpendicular radius gives an independent first derivative.
+priv fn Equations.touch(mut e: Equations, line: Geometry, round: Geometry) {
+    if e.spatial {
+        e.delta(line.a, line.b, axis(2), 0.0)
+        e.delta(line.a, round.o, axis(2), 0.0)
+    }
+    if round.kind == .Arc {
+        for endpoint in [round.a, round.b] {
+            if endpoint.id == line.a.id || endpoint.id == line.b.id {
+                let spoke = Geometry { kind: .Line, a: round.o, b: endpoint, o: round.o, r: 0.0, col: FIXED }
+                e.angle(line, spoke, std.f64.HALF_PI, std.f64.PI)
+                return
+            }
+        }
+    }
+    e.incidence(line, round.o, round.r, round.col)
+}
+
+/// The ellipse support radius varies with the line normal. Its derivative
+/// is the contact vector dotted with the change in the normal.
+priv fn Equations.touch_ellipse(mut e: Equations, line: Geometry, oval: Geometry, c: SketchCurve) {
+    let d = xy3(line.b.v.sub(line.a.v))
+    let t = d.normalize()
+    let n = normal(t)
+    let (s, co) = std.f64.sin_cos(c.rotation)
+    let x = bc_math.Vec3.new(co, s, 0.0).scale(c.radius)
+    let y = bc_math.Vec3.new(-s, co, 0.0).scale(c.radius_minor)
+    let u = x.dot(n)
+    let v = y.dot(n)
+    let support = std.f64.hypot(u, v)
+    let contact = x.scale(u / support).add(y.scale(v / support))
+    let h = n.dot(oval.o.v.sub(line.a.v))
+    let side = if h < 0.0 { -1.0 } else { 1.0 }
+    if e.spatial {
+        e.delta(line.a, line.b, axis(2), 0.0)
+        e.delta(line.a, oval.o, axis(2), 0.0)
+    }
+    e.incidence(line, oval.o, support, FIXED)
+    e.direction(line, n.scale(side * contact.dot(t) / d.len()))
+}
+
+priv fn Equations.tangent(mut e: Equations, a: Geometry, b: Geometry, sk: Sketch, l: Layout, c1: u32, c2: u32) {
+    if is_line(a.kind) {
+        e.touch(a, b)
+    } else if is_line(b.kind) {
+        e.touch(b, a)
+    } else {
+        if e.spatial { e.delta(a.o, b.o, axis(2), 0.0) }
+        // Hold the initial contact branch throughout LM. Two equal circles
+        // cannot have isolated internal contact, even at coincident centers.
+        let p = sk.points[l.points.get_cloned(a.o.id) ?? 0]
+        let q = sk.points[l.points.get_cloned(b.o.id) ?? 0]
+        let d = std.f64.hypot(p.x - q.x, p.y - q.y)
+        let ra = sk.curves[l.curves.get_cloned(c1) ?? 0].radius
+        let rb = sk.curves[l.curves.get_cloned(c2) ?? 0].radius
+        let diff = std.f64.abs(ra - rb)
+        let inner = diff > bc_math.EPS && std.f64.abs(d - diff) < std.f64.abs(d - ra - rb)
+        let sa = if inner && ra < rb { -1.0 } else { 1.0 }
+        let sb = if inner && ra > rb { -1.0 } else { 1.0 }
+        e.distance(a.o, b.o, sa * a.r + sb * b.r)
+        e.scalar(a.col, -sa)
+        e.scalar(b.col, -sb)
+    }
+}
+
+priv fn Equations.on_curve(mut e: Equations, sk: Sketch, l: Layout, q: Vec<f64>, p: Node, id: u32) {
+    let g = geometry(sk, l, q, id)
+    let c: view SketchCurve = sk.curves[l.curves.get_cloned(id) ?? 0]
+    if e.spatial && (is_round(g.kind) || g.kind == .Ellipse) { e.delta(g.o, p, axis(2), 0.0) }
+    if is_line(g.kind) {
+        e.on_line(g, p)
+    } else if is_round(g.kind) {
+        e.distance(g.o, p, g.r)
+        e.scalar(g.col, -1.0)
+    } else if g.kind == .Ellipse {
+        let (s, co) = std.f64.sin_cos(c.rotation)
+        let x = bc_math.Vec3.new(co, s, 0.0)
+        let y = normal(x)
+        let d = p.v.sub(g.o.v)
+        let u = d.dot(x) / g.r
+        let v = d.dot(y) / c.radius_minor
+        let h = std.f64.hypot(u, v)
+        let grad = if h > bc_math.EPS {
+            x.scale(u / (h * g.r)).add(y.scale(v / (h * c.radius_minor)))
+        } else { x.scale(1.0 / g.r) }
+        e.row(h - 1.0)
+        e.grad(p, grad)
+        e.grad(g.o, grad.neg())
+    } else {
+        let fit: Vec<bc_math.Vec2> = []
+        for i in c.ctrl_points {
+            let v = node(sk, l, q, i).v
+            fit.push(bc_math.Vec2.new(v.x, v.y))
+        }
+        let target = bc_math.Vec2.new(p.v.x, p.v.y)
+        let (span, t) = closest_fit(fit, c.closed, target)
+        let point = cubic(fit, c.closed, span, t)
+        let tangent = cubic_derivative(fit, c.closed, span, t)
+        // Beyond an open endpoint there is no free tangent direction.
+        let delta = target.sub(point)
+        let before = span == 0 && t == 0.0 && delta.dot(tangent) < 0.0
+        let after = span + 2 == fit.len() && t == 1.0 && delta.dot(tangent) > 0.0
+        let n = if (!c.closed && (before || after)) || tangent.len() <= bc_math.EPS {
+            delta.try_normalize() ?? bc_math.Vec2.unit_x()
+        } else { tangent.perp().normalize() }
+        let grad = bc_math.Vec3.new(n.x, n.y, 0.0)
+        e.row(target.sub(point).dot(n))
+        e.grad(p, grad)
+        let weights = basis(t)
+        for j in 0..4u64 {
+            let i = fit_index(fit.len(), c.closed, span, j)
+            e.grad(node(sk, l, q, c.ctrl_points[i]), grad.scale(-weights[j]))
+        }
+    }
+}
+
+priv fn relation(mut e: Equations, sk: Sketch, l: Layout, q: Vec<f64>, k: ConstraintKind) {
+    match k {
+        .Coincident { p1, p2 } => e.coincident(node(sk, l, q, p1), node(sk, l, q, p2))
+        .Horizontal { line } => {
+            let g = geometry(sk, l, q, line)
+            e.delta(g.a, g.b, axis(1), 0.0)
+        }
+        .Vertical { line } => {
+            let g = geometry(sk, l, q, line)
+            e.delta(g.a, g.b, axis(0), 0.0)
+        }
+        .Fix { point, x, y } => e.target(node(sk, l, q, point), x, y, 1.0)
+        .Parallel { l1, l2 } => {
+            if l.spatial { e.aligned(geometry(sk, l, q, l1), geometry(sk, l, q, l2)) }
+            else { e.angle(geometry(sk, l, q, l1), geometry(sk, l, q, l2), 0.0, std.f64.PI) }
+        }
+        .Perpendicular { l1, l2 } => {
+            let a = geometry(sk, l, q, l1)
+            let b = geometry(sk, l, q, l2)
+            if l.spatial {
+                let u = a.b.v.sub(a.a.v)
+                let v = b.b.v.sub(b.a.v)
+                e.row(u.dot(v))
+                e.direction(a, v)
+                e.direction(b, u)
+            } else { e.angle(a, b, std.f64.HALF_PI, std.f64.PI) }
+        }
+        .Collinear { l1, l2 } => {
+            let a = geometry(sk, l, q, l1)
+            let b = geometry(sk, l, q, l2)
+            e.on_line(a, b.a)
+            e.on_line(a, b.b)
+        }
+        .Equal { c1, c2 } => {
+            let a = geometry(sk, l, q, c1)
+            let b = geometry(sk, l, q, c2)
+            if is_line(a.kind) {
+                e.distance(a.a, a.b, b.a.v.dist(b.b.v))
+                e.direction(b, b.a.v.sub(b.b.v).normalize())
+            } else {
+                e.row(a.r - b.r)
+                e.scalar(a.col, 1.0)
+                e.scalar(b.col, -1.0)
+            }
+        }
+        .Concentric { c1, c2 } => e.coincident(geometry(sk, l, q, c1).o, geometry(sk, l, q, c2).o)
+        .Midpoint { point, line } => {
+            let a = geometry(sk, l, q, line)
+            let p = node(sk, l, q, point)
+            let count = if l.spatial { 3u64 } else { 2u64 }
+            for i in 0..count {
+                let u = axis(i)
+                e.row(p.v.sub(a.a.v.lerp(a.b.v, 0.5)).dot(u))
+                e.grad(p, u)
+                e.grad(a.a, u.scale(-0.5))
+                e.grad(a.b, u.scale(-0.5))
+            }
+        }
+        .Symmetry { p1, p2, axis_line } => e.symmetric(node(sk, l, q, p1), node(sk, l, q, p2), geometry(sk, l, q, axis_line))
+        .Tangent { c1, c2 } => {
+            let a = geometry(sk, l, q, c1)
+            let b = geometry(sk, l, q, c2)
+            if a.kind == .Ellipse {
+                e.touch_ellipse(b, a, sk.curves[l.curves.get_cloned(c1) ?? 0])
+            } else if b.kind == .Ellipse {
+                e.touch_ellipse(a, b, sk.curves[l.curves.get_cloned(c2) ?? 0])
+            } else {
+                e.tangent(a, b, sk, l, c1, c2)
+            }
+        }
+        .PointOnCurve { point, curve } => e.on_curve(sk, l, q, node(sk, l, q, point), curve)
+        .Distance { p1, p2, value, .. } => {
+            if value == 0.0 { e.coincident(node(sk, l, q, p1), node(sk, l, q, p2)) }
+            else { e.distance(node(sk, l, q, p1), node(sk, l, q, p2), value) }
+        }
+        .HorizontalDist { p1, p2, value, .. } => e.delta(node(sk, l, q, p1), node(sk, l, q, p2), axis(0), value)
+        .VerticalDist { p1, p2, value, .. } => e.delta(node(sk, l, q, p1), node(sk, l, q, p2), axis(1), value)
+        .Angle { l1, l2, rad, .. } => e.angle(geometry(sk, l, q, l1), geometry(sk, l, q, l2), rad, std.f64.TAU)
+        .Radius { curve, value, .. } => {
+            let a = geometry(sk, l, q, curve)
+            e.row(a.r - value)
+            e.scalar(a.col, 1.0)
+        }
+        .Diameter { curve, value, .. } => {
+            let a = geometry(sk, l, q, curve)
+            e.row(2.0 * a.r - value)
+            e.scalar(a.col, 2.0)
+        }
+        .Driven => {}
+    }
+}
+
+priv fn linearize(sk: Sketch, l: Layout, q: Vec<f64>) -> Equations {
+    let e = Equations { j: bc_math.DenseMat.zeros(0, q.len()), r: [], spatial: l.spatial }
+    for c in sk.curves {
+        if c.kind == .Arc {
+            let g = geometry(sk, l, q, c.id)
+            if l.spatial {
+                e.delta(g.o, g.a, axis(2), 0.0)
+                e.delta(g.o, g.b, axis(2), 0.0)
+            }
+            e.distance(g.o, g.a, g.r)
+            e.scalar(g.col, -1.0)
+            e.distance(g.o, g.b, g.r)
+            e.scalar(g.col, -1.0)
+        }
+    }
+    for c in sk.constraints {
+        if c.active && !c.driven { relation(mut e, sk, l, q, c.kind) }
+    }
+    e
+}
+
+priv fn objective(sk: Sketch, l: Layout, q: Vec<f64>, drag: Option<(u32, bc_math.Vec2)>) -> Equations {
+    let e = linearize(sk, l, q)
+    if drag is .Some(pair) {
+        let (id, target) = pair
+        // A quarter-weight cursor can follow tight turns within the soft
+        // iteration budget. The hard pass removes the temporary rows.
+        e.target(node(sk, l, q, id), target.x, target.y, 0.25)
+    }
+    e
+}

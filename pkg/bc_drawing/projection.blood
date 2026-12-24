@@ -1,0 +1,712 @@
+/// 3D-to-2D orthographic & isometric mesh projection, silhouette + crease edge extraction,
+/// BVH hidden-line removal (HLR), 3D plane section slicing + loop stitching + hatching,
+/// and automatic 4-view engineering sheet layout.
+namespace bc_drawing
+
+/// Orthonormal orthographic view basis where `to_eye` points from model toward viewer,
+/// `right` points to +X on the drawing sheet, and `up` points to +Y on the drawing sheet.
+@derive(Copy, Eq)
+priv struct ViewBasis {
+    priv right: bc_math.Vec3
+    priv up: bc_math.Vec3
+    priv to_eye: bc_math.Vec3
+    priv pivot: bc_math.Vec3
+}
+
+/// Builds a right-handed orthographic projection basis (`right x up = to_eye`).
+priv fn build_view_basis(
+    view_dir: bc_math.Vec3,
+    up_dir: bc_math.Vec3,
+    pivot: bc_math.Vec3,
+) -> ViewBasis {
+    let to_eye = view_dir.try_normalize() ?? bc_math.Vec3.new(0.0, -1.0, 0.0)
+    let up_cand = up_dir.reject_from(to_eye)
+    let up = match up_cand.try_normalize() {
+        .Some(u) => u
+        .None => {
+            let fallback = if std.f64.abs(to_eye.z) < 0.9 {
+                bc_math.Vec3.unit_z()
+            } else {
+                bc_math.Vec3.unit_y()
+            }
+            fallback.reject_from(to_eye).normalize()
+        }
+    }
+    let right = up.cross(to_eye).normalize()
+    ViewBasis { right, up, to_eye, pivot }
+}
+
+priv fn project_point_2d(basis: ViewBasis, p: bc_math.Vec3, scale: f64) -> bc_math.Vec2 {
+    let rel = p.sub(basis.pivot)
+    bc_math.Vec2.new(rel.dot(basis.right) * scale, rel.dot(basis.up) * scale)
+}
+
+/// Packs an undirected edge `(min(a,b), max(a,b))` into a `u64` key.
+priv fn pack_edge_key(a: u32, b: u32) -> u64 {
+    if a <= b {
+        (a.to_u64() << 32) | b.to_u64()
+    } else {
+        (b.to_u64() << 32) | a.to_u64()
+    }
+}
+
+/// Tests whether `tri_id` is one of the edge's own incident triangles.
+priv fn is_incident_tri(inc: [u64], tri_id: u32) -> bool {
+    let target = tri_id.to_u64()
+    for i in 0..inc.len() {
+        if inc[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+/// Tests whether 3D point `p` is visible from `basis.to_eye` using BVH raycasting.
+/// Skips self-intersections with `inc` (the edge's own incident triangles).
+priv fn point_is_visible(
+    bvh: bc_geom.Bvh3,
+    mesh: bc_geom.TriMesh,
+    p: bc_math.Vec3,
+    to_eye: bc_math.Vec3,
+    bias: f64,
+    inc: [u64],
+) -> bool {
+    let cur = p.add(to_eye.scale(bias))
+    for _ in 0..6u64 {
+        let ray = bc_math.Ray3 { origin: cur, dir: to_eye }
+        match bc_geom.Bvh3.raycast(bvh, mesh, ray) {
+            .None => return true
+            .Some((t, hit_tri, hit_pos, _)) => {
+                if is_incident_tri(inc, hit_tri) && t < bias * 10.0 {
+                    cur = hit_pos.add(to_eye.scale(bias))
+                    continue
+                }
+                if !is_incident_tri(inc, hit_tri) {
+                    return false
+                }
+                cur = hit_pos.add(to_eye.scale(bias))
+            }
+        }
+    }
+    true
+}
+
+/// Quantized 2D segment key for deduplicating overlapping visible/hidden edges.
+@derive(Copy, Eq, Hash)
+priv struct Seg2Key {
+    priv ax: i64
+    priv ay: i64
+    priv bx: i64
+    priv by: i64
+}
+
+priv fn make_seg2_key(a: bc_math.Vec2, b: bc_math.Vec2) -> Seg2Key {
+    let q = 1000.0
+    let ax = std.f64.round(a.x * q).to_i64()
+    let ay = std.f64.round(a.y * q).to_i64()
+    let bx = std.f64.round(b.x * q).to_i64()
+    let by = std.f64.round(b.y * q).to_i64()
+    if ax < bx || (ax == bx && ay <= by) {
+        Seg2Key { ax, ay, bx, by }
+    } else {
+        Seg2Key { ax: bx, ay: by, bx: ax, by: ay }
+    }
+}
+
+/// Checks if a hidden 2D segment `(ha, hb)` is covered by any visible 2D segment.
+priv fn is_covered_by_visible(
+    ha: bc_math.Vec2,
+    hb: bc_math.Vec2,
+    vis_lines: [DrawLine2D],
+) -> bool {
+    let mid = ha.lerp(hb, 0.5)
+    let tol = 1.0e-3
+    for i in 0..vis_lines.len() {
+        let vl = vis_lines[i]
+        let (da, _) = bc_math.point_segment_dist_2d(ha, vl.a, vl.b)
+        if da > tol { continue }
+        let (db, _) = bc_math.point_segment_dist_2d(hb, vl.a, vl.b)
+        if db > tol { continue }
+        let (dm, _) = bc_math.point_segment_dist_2d(mid, vl.a, vl.b)
+        if dm <= tol {
+            return true
+        }
+    }
+    false
+}
+
+/// Projects `mesh` onto a 2D drawing view using crease + silhouette + boundary edge extraction
+/// and BVH hidden-line classification.
+priv fn project_mesh_lines(
+    mesh: bc_geom.TriMesh,
+    view_dir: bc_math.Vec3,
+    up_dir: bc_math.Vec3,
+    scale: f64,
+    show_hidden: bool,
+    crease_angle_deg: f64,
+) -> Vec<DrawLine2D> {
+    let out: Vec<DrawLine2D> = []
+    if mesh.tri_count() == 0 || mesh.vertex_count() == 0 || scale <= 0.0 || !std.f64.is_finite(scale) {
+        return out
+    }
+
+    let welded = mesh.weld_vertices(1.0e-6)
+    let nt = welded.tri_count()
+    let nv = welded.vertex_count()
+    if nt == 0 || nv == 0 {
+        return out
+    }
+
+    let box3 = welded.aabb()
+    let diag = box3.size().len()
+    let bias = std.f64.max(1.0e-4, diag * 1.0e-5)
+    let basis = build_view_basis(view_dir, up_dir, box3.center())
+    let bvh = bc_geom.Bvh3.build(welded)
+
+    // Precompute per-triangle normals & viewer facing
+    let tri_normals = Vec.with_capacity<bc_math.Vec3>(nt)
+    let tri_facing = Vec.with_capacity<f64>(nt)
+    let edge_tris: Map<u64, Vec<u64>> = Map.new()
+    let edge_keys: Vec<u64> = []
+
+    for t in 0..nt {
+        let i0 = welded.indices[t * 3]
+        let i1 = welded.indices[t * 3 + 1]
+        let i2 = welded.indices[t * 3 + 2]
+        let u0 = i0.to_u64()
+        let u1 = i1.to_u64()
+        let u2 = i2.to_u64()
+        if u0 >= nv || u1 >= nv || u2 >= nv {
+            tri_normals.push(bc_math.Vec3.zero())
+            tri_facing.push(0.0)
+            continue
+        }
+        let a = welded.positions[u0]
+        let b = welded.positions[u1]
+        let c = welded.positions[u2]
+        let n = b.sub(a).cross(c.sub(a)).try_normalize() ?? bc_math.Vec3.zero()
+        tri_normals.push(n)
+        tri_facing.push(n.dot(basis.to_eye))
+
+        let es: [u64; 3] = [pack_edge_key(i0, i1), pack_edge_key(i1, i2), pack_edge_key(i2, i0)]
+        for k in 0..3u64 {
+            let ek = es[k]
+            match edge_tris.get_cloned(ek) {
+                .Some(list) => {
+                    list.push(t)
+                    let _ = edge_tris.insert(ek, move list)
+                }
+                .None => {
+                    edge_keys.push(ek)
+                    let _ = edge_tris.insert(ek, [t])
+                }
+            }
+        }
+    }
+
+    let cos_thresh = std.f64.cos(bc_math.deg_to_rad(crease_angle_deg))
+    let vis_lines: Vec<DrawLine2D> = []
+    let hid_lines: Vec<DrawLine2D> = []
+    let seen_vis: Set<Seg2Key> = Set.new()
+    let seen_hid: Set<Seg2Key> = Set.new()
+
+    for ei in 0..edge_keys.len() {
+        let ek = edge_keys[ei]
+        let inc = edge_tris.get_cloned(ek) ?? []
+        let keep = if inc.len() != 2 {
+            true
+        } else {
+            let t0 = inc[0]
+            let t1 = inc[1]
+            let n0 = tri_normals[t0]
+            let n1 = tri_normals[t1]
+            let f0 = tri_facing[t0]
+            let f1 = tri_facing[t1]
+            let is_crease = n0.dot(n1) < cos_thresh
+            let is_silhouette = (f0 > 1.0e-7 && f1 <= 1.0e-7) || (f1 > 1.0e-7 && f0 <= 1.0e-7)
+            let diff_face = t0 < welded.face_ids.len() && t1 < welded.face_ids.len()
+                && welded.face_ids[t0] != welded.face_ids[t1]
+            is_crease || is_silhouette || diff_face
+        }
+        if !keep { continue }
+
+        let va = ek >> 32
+        let vb = ek & 0xffff_ffffu64
+        let p0 = welded.positions[va]
+        let p1 = welded.positions[vb]
+        let q0 = project_point_2d(basis, p0, scale)
+        let q1 = project_point_2d(basis, p1, scale)
+        let len2d = q0.dist(q1)
+        if len2d <= 1.0e-4 { continue }
+
+        // Adaptive HLR sampling along edge with binary refinement at visibility transitions
+        let samples: u64 = std.num.clamp(std.f64.ceil(len2d / 4.0).to_u64(), 4, 24)
+        let prev_t: f64 = 0.0
+        let prev_vis = point_is_visible(bvh, welded, p0.lerp(p1, 0.01), basis.to_eye, bias, inc.view_of())
+        let run_start_t: f64 = 0.0
+
+        for s in 1..=samples {
+            let cur_t = s.to_f64() / samples.to_f64()
+            let sample_t = if s == samples { 0.99 } else { cur_t }
+            let cur_vis = point_is_visible(bvh, welded, p0.lerp(p1, sample_t), basis.to_eye, bias, inc.view_of())
+
+            if cur_vis != prev_vis {
+                // Binary search exact visibility transition in [prev_t, cur_t]
+                let lo = prev_t
+                let hi = cur_t
+                for _ in 0..8u64 {
+                    let mid = 0.5 * (lo + hi)
+                    let m_vis = point_is_visible(bvh, welded, p0.lerp(p1, mid), basis.to_eye, bias, inc.view_of())
+                    if m_vis == prev_vis {
+                        lo = mid
+                    } else {
+                        hi = mid
+                    }
+                }
+                let split_t = 0.5 * (lo + hi)
+                let seg_a = q0.lerp(q1, run_start_t)
+                let seg_b = q0.lerp(q1, split_t)
+                if seg_a.dist(seg_b) > 1.0e-4 {
+                    let key = make_seg2_key(seg_a, seg_b)
+                    if prev_vis {
+                        if !seen_vis.contains(key) {
+                            let _ = seen_vis.insert(key)
+                            vis_lines.push(DrawLine2D.new(seg_a, seg_b, .Visible))
+                        }
+                    } else if show_hidden {
+                        if !seen_hid.contains(key) {
+                            let _ = seen_hid.insert(key)
+                            hid_lines.push(DrawLine2D.new(seg_a, seg_b, .Hidden))
+                        }
+                    }
+                }
+                run_start_t = split_t
+                prev_vis = cur_vis
+            }
+            prev_t = cur_t
+        }
+
+        // Flush final run to t = 1.0
+        let final_a = q0.lerp(q1, run_start_t)
+        let final_b = q1
+        if final_a.dist(final_b) > 1.0e-4 {
+            let key = make_seg2_key(final_a, final_b)
+            if prev_vis {
+                if !seen_vis.contains(key) {
+                    let _ = seen_vis.insert(key)
+                    vis_lines.push(DrawLine2D.new(final_a, final_b, .Visible))
+                }
+            } else if show_hidden {
+                if !seen_hid.contains(key) {
+                    let _ = seen_hid.insert(key)
+                    hid_lines.push(DrawLine2D.new(final_a, final_b, .Hidden))
+                }
+            }
+        }
+    }
+
+    // Emit visible lines first, then non-overlapping hidden lines
+    for i in 0..vis_lines.len() {
+        out.push(vis_lines[i])
+    }
+    if show_hidden {
+        for i in 0..hid_lines.len() {
+            let hl = hid_lines[i]
+            if !is_covered_by_visible(hl.a, hl.b, vis_lines.view_of()) {
+                out.push(hl)
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 3D Mesh Plane Sectioning & Loop Stitching
+// ---------------------------------------------------------------------------
+
+/// Intersects a 3D triangle mesh with `plane`, returning raw 2D cut segments in plane coords.
+priv fn slice_mesh_with_plane(
+    mesh: bc_geom.TriMesh,
+    plane: bc_math.Plane,
+) -> Vec<(bc_math.Vec2, bc_math.Vec2)> {
+    let segs: Vec<(bc_math.Vec2, bc_math.Vec2)> = []
+    let nt = mesh.tri_count()
+    let nv = mesh.vertex_count()
+    if nt == 0 || nv == 0 { return segs }
+
+    let eps = 1.0e-9
+    for t in 0..nt {
+        let i0 = mesh.indices[t * 3].to_u64()
+        let i1 = mesh.indices[t * 3 + 1].to_u64()
+        let i2 = mesh.indices[t * 3 + 2].to_u64()
+        if i0 >= nv || i1 >= nv || i2 >= nv { continue }
+
+        let v0 = mesh.positions[i0]
+        let v1 = mesh.positions[i1]
+        let v2 = mesh.positions[i2]
+
+        let d0 = plane.signed_distance(v0)
+        let d1 = plane.signed_distance(v1)
+        let d2 = plane.signed_distance(v2)
+        // Perturb exact on-plane vertices infinitesimally to guarantee manifold cut crossings
+        if std.f64.abs(d0) <= eps { d0 = eps }
+        if std.f64.abs(d1) <= eps { d1 = eps }
+        if std.f64.abs(d2) <= eps { d2 = eps }
+
+        let pts: Vec<bc_math.Vec3> = []
+        if (d0 > 0.0 && d1 < 0.0) || (d0 < 0.0 && d1 > 0.0) {
+            pts.push(v0.lerp(v1, d0 / (d0 - d1)))
+        }
+        if (d1 > 0.0 && d2 < 0.0) || (d1 < 0.0 && d2 > 0.0) {
+            pts.push(v1.lerp(v2, d1 / (d1 - d2)))
+        }
+        if (d2 > 0.0 && d0 < 0.0) || (d2 < 0.0 && d0 > 0.0) {
+            pts.push(v2.lerp(v0, d2 / (d2 - d0)))
+        }
+
+        if pts.len() == 2 {
+            let p0 = plane.project_to_2d(pts[0])
+            let p1 = plane.project_to_2d(pts[1])
+            if p0.dist(p1) > 1.0e-7 {
+                segs.push((p0, p1))
+            }
+        }
+    }
+    segs
+}
+
+/// Chains unordered 2D cut segments into closed polygon loops (with `tol` endpoint welding).
+priv fn stitch_segments_to_loops(
+    segs: Vec<(bc_math.Vec2, bc_math.Vec2)>,
+    tol: f64,
+) -> Vec<Vec<bc_math.Vec2>> {
+    let loops: Vec<Vec<bc_math.Vec2>> = []
+    let n = segs.len()
+    if n < 3 { return loops }
+
+    let used = Vec.filled<bool>(n, false)
+    let tol_sq = tol * tol
+
+    for start_idx in 0..n {
+        if used[start_idx] { continue }
+        used[start_idx] = true
+        let (sa, sb) = segs[start_idx]
+        let chain: Vec<bc_math.Vec2> = [sa, sb]
+        let head = sa
+        let tail = sb
+
+        let extended = true
+        while extended {
+            extended = false
+            // Try extending tail
+            for j in 0..n {
+                if used[j] { continue }
+                let (ja, jb) = segs[j]
+                if tail.dist_sq(ja) <= tol_sq {
+                    used[j] = true
+                    tail = jb
+                    if tail.dist_sq(head) <= tol_sq {
+                        extended = false
+                        break
+                    }
+                    chain.push(tail)
+                    extended = true
+                    break
+                } else if tail.dist_sq(jb) <= tol_sq {
+                    used[j] = true
+                    tail = ja
+                    if tail.dist_sq(head) <= tol_sq {
+                        extended = false
+                        break
+                    }
+                    chain.push(tail)
+                    extended = true
+                    break
+                }
+            }
+        }
+
+        if chain.len() >= 3 {
+            loops.push(move chain)
+        }
+    }
+    loops
+}
+
+// ---------------------------------------------------------------------------
+// DrawingDoc View & Auto-Layout Constructors
+// ---------------------------------------------------------------------------
+
+/// Projects a 3D `TriMesh` (silhouette + crease edges with BVH hidden-line classification)
+/// onto `sheet_id` and returns the created view's ID (`0` if `sheet_id` does not exist).
+pub fn DrawingDoc.add_view_from_mesh(
+    mut doc: DrawingDoc,
+    sheet_id: u32,
+    name: str,
+    kind: ViewKind,
+    mesh: bc_geom.TriMesh,
+    view_dir: bc_math.Vec3,
+    up_dir: bc_math.Vec3,
+    origin_mm: bc_math.Vec2,
+    scale: f64,
+    show_hidden: bool,
+) -> u32 {
+    let .Some(si) = doc.find_sheet_index(sheet_id) else { return 0u32 }
+    let id = alloc_doc_id(mut doc)
+    let lines = project_mesh_lines(mesh, view_dir, up_dir, scale, show_hidden, 30.0)
+    let view = DrawingView {
+        id,
+        name: name.clone(),
+        kind,
+        origin_mm,
+        scale,
+        rotation_rad: 0.0,
+        show_hidden,
+        show_tangent: false,
+        lines,
+        arcs: [],
+        hatch_lines: [],
+        bounds_mm: bc_math.Aabb2.empty(),
+    }
+    view.recompute_bounds()
+    doc.sheets[si].views.push(move view)
+    id
+}
+
+/// Adds an orthographic projected view aligned to `parent_view_id` (inheriting its scale
+/// and hidden-line setting, placed at `parent.origin_mm + offset_mm`).
+pub fn DrawingDoc.add_projected_view(
+    mut doc: DrawingDoc,
+    sheet_id: u32,
+    parent_view_id: u32,
+    name: str,
+    mesh: bc_geom.TriMesh,
+    view_dir: bc_math.Vec3,
+    up_dir: bc_math.Vec3,
+    offset_mm: bc_math.Vec2,
+) -> u32 {
+    let .Some(si) = doc.find_sheet_index(sheet_id) else { return 0u32 }
+    let (origin_mm, scale, show_hidden): (bc_math.Vec2, f64, bool) = match doc.sheets[si].find_view_index(parent_view_id) {
+        .Some(pi) => (
+            doc.sheets[si].views[pi].origin_mm.add(offset_mm),
+            doc.sheets[si].views[pi].scale,
+            doc.sheets[si].views[pi].show_hidden,
+        )
+        .None => (offset_mm, 1.0, true)
+    }
+    doc.add_view_from_mesh(
+        sheet_id,
+        name,
+        .Projected,
+        mesh,
+        view_dir,
+        up_dir,
+        origin_mm,
+        scale,
+        show_hidden,
+    )
+}
+
+/// Slices `mesh` with section `plane`, stitches closed cross-section contours, fills them
+/// with clipped cross-hatch lines via `generate_hatch_lines`, and adds the `Section` view.
+pub fn DrawingDoc.add_section_view(
+    mut doc: DrawingDoc,
+    sheet_id: u32,
+    name: str,
+    mesh: bc_geom.TriMesh,
+    plane: bc_math.Plane,
+    origin_mm: bc_math.Vec2,
+    scale: f64,
+    hatch_angle_rad: f64,
+    hatch_spacing_mm: f64,
+) -> u32 {
+    let .Some(si) = doc.find_sheet_index(sheet_id) else { return 0u32 }
+    let id = alloc_doc_id(mut doc)
+
+    let raw_segs = slice_mesh_with_plane(mesh, plane)
+    let raw_loops = stitch_segments_to_loops(raw_segs, 1.0e-4)
+
+    // Compute 2D centroid of cross-section so view-local coordinates are centered at (0, 0)
+    let sec_box = bc_math.Aabb2.empty()
+    for l in 0..raw_loops.len() {
+        let lp = raw_loops[l]
+        for i in 0..lp.len() {
+            sec_box = sec_box.include_point(lp[i])
+        }
+    }
+    let sec_center = if sec_box.is_empty() { bc_math.Vec2.zero() } else { sec_box.center() }
+
+    let lines: Vec<DrawLine2D> = []
+    let scaled_loops: Vec<Vec<bc_math.Vec2>> = []
+    let cut_weight = LineStyle.Visible.default_weight_mm()
+
+    for l in 0..raw_loops.len() {
+        let lp = raw_loops[l]
+        let scaled = Vec.with_capacity<bc_math.Vec2>(lp.len())
+        for i in 0..lp.len() {
+            scaled.push(lp[i].sub(sec_center).scale(scale))
+        }
+        let n = scaled.len()
+        for i in 0..n {
+            let j = if i + 1 < n { i + 1 } else { 0 }
+            lines.push(DrawLine2D {
+                a: scaled[i],
+                b: scaled[j],
+                style: .Visible,
+                weight_mm: cut_weight,
+            })
+        }
+        scaled_loops.push(move scaled)
+    }
+
+    let spacing = if hatch_spacing_mm > 0.1 && std.f64.is_finite(hatch_spacing_mm) {
+        hatch_spacing_mm
+    } else {
+        2.5
+    }
+    let hatch_lines = generate_hatch_lines_multi(scaled_loops, hatch_angle_rad, spacing)
+
+    let view = DrawingView {
+        id,
+        name: name.clone(),
+        kind: .Section,
+        origin_mm,
+        scale,
+        rotation_rad: 0.0,
+        show_hidden: false,
+        show_tangent: false,
+        lines,
+        arcs: [],
+        hatch_lines,
+        bounds_mm: bc_math.Aabb2.empty(),
+    }
+    view.recompute_bounds()
+    doc.sheets[si].views.push(move view)
+    id
+}
+
+/// Computes the 2D unscaled bounding-box size of `box3` when projected along `(view_dir, up_dir)`.
+priv fn projected_aabb_size(
+    box3: bc_math.Aabb3,
+    view_dir: bc_math.Vec3,
+    up_dir: bc_math.Vec3,
+) -> (f64, f64) {
+    if box3.is_empty() {
+        return (1.0, 1.0)
+    }
+    let basis = build_view_basis(view_dir, up_dir, box3.center())
+    let xs: [f64; 2] = [box3.min.x, box3.max.x]
+    let ys: [f64; 2] = [box3.min.y, box3.max.y]
+    let zs: [f64; 2] = [box3.min.z, box3.max.z]
+    let b2 = bc_math.Aabb2.empty()
+    for ix in 0..2u64 {
+        for iy in 0..2u64 {
+            for iz in 0..2u64 {
+                let pt = bc_math.Vec3.new(xs[ix], ys[iy], zs[iz])
+                b2 = b2.include_point(project_point_2d(basis, pt, 1.0))
+            }
+        }
+    }
+    let sz = b2.size()
+    (std.f64.max(sz.x, 1.0e-3), std.f64.max(sz.y, 1.0e-3))
+}
+
+/// Automatically computes an ISO 5455 fit scale and lays out standard Front, Top, Right,
+/// and Isometric views on `sheet_id`, respecting First-Angle vs Third-Angle projection and
+/// keeping all views cleanly inside the sheet border and clear of the title block.
+/// Returns the IDs `[front_id, top_id, right_id, iso_id]`.
+pub fn DrawingDoc.auto_layout_standard_views(
+    mut doc: DrawingDoc,
+    sheet_id: u32,
+    mesh: bc_geom.TriMesh,
+) -> Vec<u32> {
+    let .Some(si) = doc.find_sheet_index(sheet_id) else { return [] }
+    let border = doc.sheets[si].printable_bounds()
+    let tb = doc.sheets[si].title_block_bounds()
+    let proj_angle = doc.sheets[si].title_block.projection
+
+    // Safe printable drawing area above title block with margins for labels and dimensions
+    let pad = 14.0
+    let gap = 22.0
+    let safe_min_x = border.min.x + pad
+    let safe_max_x = border.max.x - pad
+    let safe_min_y = std.f64.max(border.min.y + pad, tb.max.y + 12.0)
+    let safe_max_y = border.max.y - pad
+    let safe_w = std.f64.max(safe_max_x - safe_min_x, 40.0)
+    let safe_h = std.f64.max(safe_max_y - safe_min_y, 40.0)
+
+    let box3 = mesh.aabb()
+    let front_dir = bc_math.Vec3.new(0.0, -1.0, 0.0)
+    let front_up = bc_math.Vec3.unit_z()
+    let top_dir = bc_math.Vec3.unit_z()
+    let top_up = bc_math.Vec3.unit_y()
+    let side_dir = if proj_angle == .ThirdAngle {
+        bc_math.Vec3.unit_x()
+    } else {
+        bc_math.Vec3.new(-1.0, 0.0, 0.0)
+    }
+    let side_up = bc_math.Vec3.unit_z()
+    let iso_dir = bc_math.Vec3.new(1.0, -1.0, 1.0).normalize()
+    let iso_up = bc_math.Vec3.unit_z()
+
+    let (wf, hf) = projected_aabb_size(box3, front_dir, front_up)
+    let (wt, ht) = projected_aabb_size(box3, top_dir, top_up)
+    let (ws, hs) = projected_aabb_size(box3, side_dir, side_up)
+    let (wi, hi) = projected_aabb_size(box3, iso_dir, iso_up)
+
+    let col_left = std.f64.max(wf, wt)
+    let col_right = std.f64.max(ws, wi)
+    let (row_bot, row_top) = if proj_angle == .ThirdAngle {
+        (std.f64.max(hf, hs), std.f64.max(ht, hi))
+    } else {
+        (std.f64.max(ht, hi), std.f64.max(hf, hs))
+    }
+
+    let avail_w = std.f64.max(safe_w - gap, 10.0)
+    let avail_h = std.f64.max(safe_h - gap, 10.0)
+    let (scale, scale_label) = auto_fit_scale(col_left + col_right, row_bot + row_top, avail_w, avail_h)
+
+    let used_w = (col_left + col_right) * scale + gap
+    let used_h = (row_bot + row_top) * scale + gap
+    let start_x = safe_min_x + 0.5 * std.f64.max(safe_w - used_w, 0.0)
+    let start_y = safe_min_y + 0.5 * std.f64.max(safe_h - used_h, 0.0)
+
+    let cx_left = start_x + 0.5 * col_left * scale
+    let cx_right = start_x + col_left * scale + gap + 0.5 * col_right * scale
+    let cy_bot = start_y + 0.5 * row_bot * scale
+    let cy_top = start_y + row_bot * scale + gap + 0.5 * row_top * scale
+
+    let (front_pos, top_pos, side_pos, iso_pos, side_name) = if proj_angle == .ThirdAngle {
+        (
+            bc_math.Vec2.new(cx_left, cy_bot),
+            bc_math.Vec2.new(cx_left, cy_top),
+            bc_math.Vec2.new(cx_right, cy_bot),
+            bc_math.Vec2.new(cx_right, cy_top),
+            "RIGHT",
+        )
+    } else {
+        (
+            bc_math.Vec2.new(cx_left, cy_top),
+            bc_math.Vec2.new(cx_left, cy_bot),
+            bc_math.Vec2.new(cx_right, cy_top),
+            bc_math.Vec2.new(cx_right, cy_bot),
+            "LEFT",
+        )
+    }
+
+    doc.sheets[si].title_block.scale_text = scale_label
+
+    let front_id = doc.add_view_from_mesh(
+        sheet_id, "FRONT", .Base, mesh, front_dir, front_up, front_pos, scale, true,
+    )
+    let top_id = doc.add_view_from_mesh(
+        sheet_id, "TOP", .Projected, mesh, top_dir, top_up, top_pos, scale, true,
+    )
+    let side_id = doc.add_view_from_mesh(
+        sheet_id, side_name, .Projected, mesh, side_dir, side_up, side_pos, scale, true,
+    )
+    let iso_id = doc.add_view_from_mesh(
+        sheet_id, "ISOMETRIC", .Isometric, mesh, iso_dir, iso_up, iso_pos, scale, false,
+    )
+    [front_id, top_id, side_id, iso_id]
+}

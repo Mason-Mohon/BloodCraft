@@ -1,0 +1,58 @@
+namespace bc_sketch
+
+/// Uniform Catmull-Rom interpolation. Clamp end controls on an open path.
+priv fn fit_index(n: u64, closed: bool, span: u64, j: u64) -> u64 {
+    if closed { return (span + j + n - 1) % n }
+    if span + j == 0 { return 0 }
+    if span + j > n { return n - 1 }
+    span + j - 1
+}
+
+priv fn basis(t: f64) -> [f64; 4] {
+    let t2 = t * t
+    let t3 = t2 * t
+    [t2 - 0.5 * (t + t3), 1.0 - 2.5 * t2 + 1.5 * t3, 0.5 * t + 2.0 * t2 - 1.5 * t3, 0.5 * (t3 - t2)]
+}
+
+priv fn interpolate(fit: Vec<bc_math.Vec2>, closed: bool, span: u64, weights: [f64; 4]) -> bc_math.Vec2 {
+    let v = bc_math.Vec2.zero()
+    for i in 0..4u64 {
+        v = v.add(fit[fit_index(fit.len(), closed, span, i)].scale(weights[i]))
+    }
+    v
+}
+
+priv fn cubic(fit: Vec<bc_math.Vec2>, closed: bool, span: u64, t: f64) -> bc_math.Vec2 {
+    interpolate(fit, closed, span, basis(t))
+}
+
+priv fn cubic_derivative(fit: Vec<bc_math.Vec2>, closed: bool, span: u64, t: f64) -> bc_math.Vec2 {
+    let d = 1.5 * t * t
+    interpolate(fit, closed, span, [2.0 * t - 0.5 - d, -5.0 * t + 3.0 * d, 0.5 + 4.0 * t - 3.0 * d, d - t])
+}
+
+priv fn closest_fit(fit: Vec<bc_math.Vec2>, closed: bool, target: bc_math.Vec2) -> (u64, f64) {
+    let count = if closed { fit.len() } else { fit.len() - 1 }
+    let span = 0u64
+    let t = 0.0
+    let best = std.f64.INFINITY
+    for i in 0..count {
+        for j in 0..=16u64 {
+            let s = j.to_f64() / 16.0
+            let d = target.dist_sq(cubic(fit, closed, i, s))
+            if d < best {
+                best = d
+                span = i
+                t = s
+            }
+        }
+    }
+    for _ in 0..20u64 {
+        let v = cubic_derivative(fit, closed, span, t)
+        if v.len_sq() < bc_math.EPS { break }
+        let dt = target.sub(cubic(fit, closed, span, t)).dot(v) / v.len_sq()
+        t = std.f64.clamp(t + dt, 0.0, 1.0)
+        if std.f64.abs(dt) < bc_math.EPS { break }
+    }
+    (span, t)
+}

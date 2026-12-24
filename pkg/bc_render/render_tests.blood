@@ -1,0 +1,499 @@
+/// Unit and integration tests for camera, PNG encoder, framebuffer,
+/// software PBR rasterizer, and Monte Carlo BVH path tracer.
+namespace bc_render
+
+priv fn read_be_u32(bytes: [u8], offset: u64) -> u32 {
+    (bytes[offset].to_u32() << 24)
+        | (bytes[offset + 1].to_u32() << 16)
+        | (bytes[offset + 2].to_u32() << 8)
+        | bytes[offset + 3].to_u32()
+}
+
+priv fn make_test_cube_body(name: str, min: bc_math.Vec3, max: bc_math.Vec3, preset: str) -> SceneBody {
+    let mesh = bc_geom.TriMesh.box_mesh(min, max)
+    let app = bc_color.find_appearance_preset(preset) ?? bc_color.default_body_appearance()
+    SceneBody.new(name, mesh, app)
+}
+
+priv fn make_test_sphere_body(name: str, center: bc_math.Vec3, radius: f64, preset: str) -> SceneBody {
+    let mesh = bc_geom.TriMesh.uv_sphere(center, radius, 12, 16)
+    let app = bc_color.find_appearance_preset(preset) ?? bc_color.default_body_appearance()
+    SceneBody.new(name, mesh, app)
+}
+
+priv fn pixel_luma(p: bc_color.Rgba8) -> f64 {
+    0.2126 * p.r.to_f64() + 0.7152 * p.g.to_f64() + 0.0722 * p.b.to_f64()
+}
+
+test "camera standard views and orbit pan zoom controls" {
+    let box3 = bc_math.Aabb3.from_min_max(bc_math.Vec3.new(-1.0, -1.0, -1.0), bc_math.Vec3.new(1.0, 1.0, 1.0))
+    let views: [StandardView; 8] = [
+        .Iso, .Front, .Back, .Top, .Bottom, .Left, .Right, .Trimetric,
+    ]
+    for i in 0..8u64 {
+        let cam = Camera.standard(views[i], box3)
+        let eye = cam.eye()
+        assert eye.is_finite()
+        assert cam.target.approx_eq(bc_math.Vec3.zero(), 1.0e-9)
+        assert cam.distance > 1.5
+        let vm = cam.view_matrix()
+        let pm = cam.proj_matrix(16.0 / 9.0)
+        assert std.f64.is_finite(vm.det())
+        assert std.f64.abs(vm.det() - 1.0) < 1.0e-6
+        assert std.f64.is_finite(pm.det())
+        // Origin must project right to the viewport center in every standard view.
+        let proj = cam.project_point(bc_math.Vec3.zero(), 200u32, 100u32)
+        assert proj is .Some(_)
+        if proj is .Some((sx, sy, depth)) {
+            assert bc_math.approx_f64(sx, 100.0, 1.0e-6)
+            assert bc_math.approx_f64(sy, 50.0, 1.0e-6)
+            assert depth > 0.0 && depth < 1.0
+        }
+    }
+
+    // Orbit clamps pitch safely at poles.
+    let c = Camera.iso()
+    let yaw0 = c.yaw
+    c.orbit(0.5, 10.0)
+    assert bc_math.approx_f64(c.yaw, yaw0 + 0.5, 1.0e-12)
+    assert bc_math.approx_f64(c.pitch, std.f64.HALF_PI, 1.0e-12)
+
+    // Pan shifts target perpendicular to line of sight.
+    let c_pan = Camera.standard(.Front, box3)
+    let t0 = c_pan.target
+    c_pan.pan(0.5, -0.25, 1.0)
+    assert c_pan.target.dist(t0) > 0.1
+    assert bc_math.approx_f64(c_pan.target.y, t0.y, 1.0e-9)
+
+    // Zoom > 1 moves closer; zoom < 1 moves farther.
+    let d0 = c_pan.distance
+    c_pan.zoom(2.0)
+    assert bc_math.approx_f64(c_pan.distance, d0 * 0.5, 1.0e-9)
+    c_pan.zoom(0.5)
+    assert bc_math.approx_f64(c_pan.distance, d0, 1.0e-9)
+
+    // Portrait aspect must move camera farther back than square aspect.
+    let c_wide = Camera.iso()
+    c_wide.fit_aabb(box3, 1.5)
+    let c_tall = Camera.iso()
+    c_tall.fit_aabb(box3, 0.5)
+    assert c_tall.distance > c_wide.distance
+}
+
+test "camera project point and pixel ray round trip in perspective and orthographic" {
+    let box3 = bc_math.Aabb3.from_min_max(bc_math.Vec3.new(-2.0, -2.0, -2.0), bc_math.Vec3.new(2.0, 2.0, 2.0))
+    let test_pts: [bc_math.Vec3; 4] = [
+        bc_math.Vec3.new(0.0, 0.0, 0.0),
+        bc_math.Vec3.new(0.8, -0.4, 0.6),
+        bc_math.Vec3.new(-0.9, 0.7, -0.5),
+        bc_math.Vec3.new(0.25, 0.9, 0.35),
+    ]
+
+    let persp = Camera.standard(.Iso, box3)
+    for i in 0..4u64 {
+        let p = test_pts[i]
+        let proj = persp.project_point(p, 320u32, 240u32)
+        assert proj is .Some(_)
+        if proj is .Some((sx, sy, _)) {
+            let ray = persp.pixel_ray(sx, sy, 320u32, 240u32)
+            assert ray.distance_to_point(p) < 1.0e-9
+        }
+    }
+
+    let ortho = Camera.standard(.Trimetric, box3)
+    ortho.projection = .Orthographic
+    ortho.fit_aabb(box3, 320.0 / 240.0)
+    for i in 0..4u64 {
+        let p = test_pts[i]
+        let proj = ortho.project_point(p, 320u32, 240u32)
+        assert proj is .Some(_)
+        if proj is .Some((sx, sy, _)) {
+            let ray = ortho.pixel_ray(sx, sy, 320u32, 240u32)
+            assert ray.distance_to_point(p) < 1.0e-9
+        }
+    }
+}
+
+test "png encoder produces valid magic chunks crc32 and lossless zlib payload" {
+    let fb = Framebuffer.new(8u32, 6u32)
+    fb.fill_gradient_bg(bc_color.from_u8(20, 40, 80), bc_color.from_u8(220, 180, 140))
+    fb.set_pixel(3u32, 2u32, bc_color.Rgba8 { r: 255u8, g: 12u8, b: 99u8, a: 200u8 })
+    let png = fb.to_png()
+
+    // Verify 8-byte PNG signature.
+    assert png.len() > 8 + 25 + 12 + 12
+    assert png[0] == 0x89u8 && png[1] == 0x50u8 && png[2] == 0x4eu8 && png[3] == 0x47u8
+    assert png[4] == 0x0du8 && png[5] == 0x0au8 && png[6] == 0x1au8 && png[7] == 0x0au8
+
+    // Walk IHDR, IDAT, and IEND chunks and verify every CRC-32.
+    let pos: u64 = 8
+    let saw_ihdr = false
+    let saw_idat = false
+    let saw_iend = false
+    let idat_payload: Vec<u8> = []
+
+    while pos + 12 <= png.len() {
+        let chunk_len = read_be_u32(png.view_of(), pos).to_u64()
+        let tag_start = pos + 4
+        let data_start = pos + 8
+        let data_end = data_start + chunk_len
+        assert data_end + 4 <= png.len()
+
+        let expected_crc = read_be_u32(png.view_of(), data_end)
+        let actual_crc = std.hash.crc32(png[tag_start..data_end])
+        assert actual_crc == expected_crc
+
+        let t0 = png[tag_start]
+        let t1 = png[tag_start + 1]
+        let t2 = png[tag_start + 2]
+        let t3 = png[tag_start + 3]
+
+        if t0 == 0x49u8 && t1 == 0x48u8 && t2 == 0x44u8 && t3 == 0x52u8 {
+            // IHDR checks.
+            assert chunk_len == 13
+            assert read_be_u32(png.view_of(), data_start) == 8u32
+            assert read_be_u32(png.view_of(), data_start + 4) == 6u32
+            assert png[data_start + 8] == 8u8
+            assert png[data_start + 9] == 6u8
+            saw_ihdr = true
+        } else if t0 == 0x49u8 && t1 == 0x44u8 && t2 == 0x41u8 && t3 == 0x54u8 {
+            // IDAT checks: zlib header CMF=0x78, FLG=0x01.
+            assert chunk_len >= 6
+            assert png[data_start] == 0x78u8
+            assert png[data_start + 1] == 0x01u8
+            for k in data_start..data_end {
+                idat_payload.push(png[k])
+            }
+            saw_idat = true
+        } else if t0 == 0x49u8 && t1 == 0x45u8 && t2 == 0x4eu8 && t3 == 0x44u8 {
+            assert chunk_len == 0
+            saw_iend = true
+        }
+        pos = data_end + 4
+    }
+
+    assert pos == png.len()
+    assert saw_ihdr && saw_idat && saw_iend
+
+    // Decompress zlib IDAT and verify every pixel byte round-trips losslessly.
+    let raw = std.compress.deflate.inflate_zlib(idat_payload.view_of(), std.compress.deflate.Options.default())?
+    let stride = 8u64 * 4
+    assert raw.len() == 6u64 * (1 + stride)
+    for y in 0..6u64 {
+        let row_off = y * (1 + stride)
+        assert raw[row_off] == 0u8
+        for x in 0..stride {
+            assert raw[row_off + 1 + x] == fb.rgba[y * stride + x]
+        }
+    }
+}
+
+test "framebuffer aa line downsample and compare images metrics" {
+    let a = Framebuffer.new(32u32, 32u32)
+    a.fill_gradient_bg(bc_color.from_u8(240, 240, 240), bc_color.from_u8(200, 210, 220))
+    let b = Framebuffer.new(32u32, 32u32)
+    b.fill_gradient_bg(bc_color.from_u8(240, 240, 240), bc_color.from_u8(200, 210, 220))
+
+    let same = compare_images(a, b)
+    assert same.rmse == 0.0
+    assert same.max_diff == 0u8
+    assert same.diff_pixel_fraction == 0.0
+    assert std.f64.is_infinite(same.psnr_db)
+
+    b.draw_line_aa(2.0, 4.0, 29.0, 25.0, bc_color.Rgba8 { r: 20u8, g: 20u8, b: 20u8, a: 255u8 })
+    let diff = compare_images(a, b)
+    assert diff.rmse > 0.0
+    assert diff.max_diff > 50u8
+    assert diff.diff_pixel_fraction > 0.02
+    assert diff.psnr_db > 0.0 && diff.psnr_db < 60.0
+
+    let down = b.downsample_2x()
+    assert down.width == 16u32 && down.height == 16u32
+    assert down.rgba.len() == 16u64 * 16u64 * 4
+}
+
+test "rasterizer renders cube and sphere across display modes section transparent and 2x ssaa" {
+    let cube = make_test_cube_body(
+        "cube",
+        bc_math.Vec3.new(-1.0, -1.0, -1.0),
+        bc_math.Vec3.new(1.0, 1.0, 1.0),
+        "anodized-aluminum-blue",
+    )
+    let sphere = make_test_sphere_body(
+        "sphere",
+        bc_math.Vec3.new(2.2, 0.0, 0.0),
+        0.9,
+        "brass",
+    )
+    let bodies: Vec<SceneBody> = [cube, sphere]
+
+    let scene_box = bodies[0].mesh.aabb().union(bodies[1].mesh.aabb())
+    let cam = Camera.standard(.Iso, scene_box)
+    cam.fit_aabb(scene_box, 96.0 / 72.0)
+
+    // 1. ShadedWithEdges mode: shaded center pixels differ from corner background.
+    let opts = RenderOptions.default(96u32, 72u32)
+    opts.show_grid = true
+    opts.show_axes = true
+    let fb_shaded = render_viewport(bodies.view_of(), cam, opts)
+    assert fb_shaded.width == 96u32 && fb_shaded.height == 72u32
+
+    let corner = fb_shaded.get_pixel(0u32, 0u32)
+    assert corner.a == 255u8
+    let non_bg: u64 = 0
+    for y in 12..60u32 {
+        for x in 12..84u32 {
+            let p = fb_shaded.get_pixel(x, y)
+            let dr = if p.r >= corner.r { p.r - corner.r } else { corner.r - p.r }
+            let dg = if p.g >= corner.g { p.g - corner.g } else { corner.g - p.g }
+            let db = if p.b >= corner.b { p.b - corner.b } else { corner.b - p.b }
+            if dr > 15u8 || dg > 15u8 || db > 15u8 {
+                non_bg += 1
+            }
+        }
+    }
+    assert non_bg > 400
+
+    // 2. Wireframe mode produces distinct output from ShadedWithEdges.
+    let opts_wire = RenderOptions.default(96u32, 72u32)
+    opts_wire.display_mode = .Wireframe
+    opts_wire.show_grid = false
+    opts_wire.show_axes = false
+    let fb_wire = render_viewport(bodies.view_of(), cam, opts_wire)
+    let d_wire = compare_images(fb_shaded, fb_wire)
+    assert d_wire.diff_pixel_fraction > 0.1
+
+    // 3. Zebra analysis mode produces high-contrast stripes on the sphere.
+    let opts_zebra = RenderOptions.default(96u32, 72u32)
+    opts_zebra.display_mode = .Zebra
+    opts_zebra.show_grid = false
+    opts_zebra.show_axes = false
+    let fb_zebra = render_viewport(bodies.view_of(), cam, opts_zebra)
+    let d_zebra = compare_images(fb_shaded, fb_zebra)
+    assert d_zebra.rmse > 5.0
+
+    // 4. Draft, Curvature, XRay, and HiddenEdges execute cleanly and differ from empty bg.
+    let extra_modes: [DisplayMode; 4] = [.Draft, .Curvature, .XRay, .HiddenEdges]
+    for m_i in 0..4u64 {
+        let om = RenderOptions.default(64u32, 48u32)
+        om.display_mode = extra_modes[m_i]
+        om.show_grid = false
+        om.show_axes = false
+        let fb_m = render_viewport(bodies.view_of(), cam, om)
+        let bg_only = Framebuffer.new(64u32, 48u32)
+        let theme = bc_color.CadTheme.light()
+        bg_only.fill_gradient_bg(theme.vp_bg_top, theme.vp_bg_bottom)
+        assert compare_images(fb_m, bg_only).diff_pixel_fraction > 0.05
+    }
+
+    // 5. Section-cut plane clips geometry and visibly changes the render.
+    let opts_plain = RenderOptions.default(96u32, 72u32)
+    opts_plain.show_grid = false
+    opts_plain.show_axes = false
+    let fb_full = render_viewport(bodies.view_of(), cam, opts_plain)
+    let opts_sec = RenderOptions.default(96u32, 72u32)
+    opts_sec.show_grid = false
+    opts_sec.show_axes = false
+    opts_sec.section_plane = .Some(bc_math.Plane.xy())
+    let fb_sec = render_viewport(bodies.view_of(), cam, opts_sec)
+    let d_sec = compare_images(fb_full, fb_sec)
+    assert d_sec.diff_pixel_fraction > 0.05
+
+    // 6. Transparent background keeps corners transparent and body pixels opaque.
+    let opts_trans = RenderOptions.default(96u32, 72u32)
+    opts_trans.show_grid = false
+    opts_trans.show_axes = false
+    opts_trans.transparent_bg = true
+    let fb_trans = render_viewport(bodies.view_of(), cam, opts_trans)
+    assert fb_trans.get_pixel(0u32, 0u32).a == 0u8
+    let opaque_px: u64 = 0
+    for y in 0..72u32 {
+        for x in 0..96u32 {
+            if fb_trans.get_pixel(x, y).a == 255u8 {
+                opaque_px += 1
+            }
+        }
+    }
+    assert opaque_px > 500
+
+    // 7. 2x supersampling keeps output dimensions and stays close to 1x render.
+    let opts_ss = RenderOptions.default(96u32, 72u32)
+    opts_ss.show_grid = false
+    opts_ss.show_axes = false
+    opts_ss.supersample = 2u32
+    let fb_ss = render_viewport(bodies.view_of(), cam, opts_ss)
+    assert fb_ss.width == 96u32 && fb_ss.height == 72u32
+    let d_ss = compare_images(fb_full, fb_ss)
+    assert d_ss.psnr_db > 15.0
+    assert d_ss.rmse < 40.0
+}
+
+test "pathtracer renders sphere cube shadows aces tone map and is deterministic" {
+    // Floor slab beneath a metallic sphere and matte cube to cast visible shadows.
+    let floor_body = make_test_cube_body(
+        "floor",
+        bc_math.Vec3.new(-6.0, -6.0, -1.2),
+        bc_math.Vec3.new(6.0, 6.0, -1.0),
+        "matte-paint-white",
+    )
+    let cube = make_test_cube_body(
+        "cube",
+        bc_math.Vec3.new(-1.8, -0.8, -1.0),
+        bc_math.Vec3.new(-0.2, 0.8, 0.6),
+        "matte-paint-red",
+    )
+    let sphere = make_test_sphere_body(
+        "sphere",
+        bc_math.Vec3.new(1.0, 0.0, 0.0),
+        1.0,
+        "aluminum-6061-t6",
+    )
+    let bodies: Vec<SceneBody> = [floor_body, cube, sphere]
+
+    let subject_box = bc_math.Aabb3.from_min_max(
+        bc_math.Vec3.new(-2.2, -1.6, -1.0),
+        bc_math.Vec3.new(2.2, 1.6, 1.2),
+    )
+    let cam = Camera.standard(.Iso, subject_box)
+    cam.fit_aabb(subject_box, 64.0 / 48.0)
+
+    let lights: Vec<StudioLight> = [
+        StudioLight {
+            pos: bc_math.Vec3.new(4.0, -3.5, 6.0)
+            color: bc_color.from_rgb(1.0, 0.96, 0.90)
+            intensity: 48.0
+            radius: 0.4
+        }
+        StudioLight {
+            pos: bc_math.Vec3.new(-4.5, -2.0, 3.5)
+            color: bc_color.from_rgb(0.80, 0.90, 1.0)
+            intensity: 14.0
+            radius: 0.5
+        }
+    ]
+
+    let opts = PathTraceOptions {
+        width: 64u32
+        height: 48u32
+        samples_per_pixel: 4u32
+        max_bounces: 3u32
+        seed: 1337u64
+        exposure_ev: 0.0
+        tone_map: .AcesFitted
+        transparent_bg: false
+    }
+
+    let fb_aces = render_pathtraced(bodies.view_of(), cam, lights.view_of(), opts)
+    assert fb_aces.width == 64u32 && fb_aces.height == 48u32
+
+    // Verify exact determinism with the same seed.
+    let fb_aces_repeat = render_pathtraced(bodies.view_of(), cam, lights.view_of(), opts)
+    let rep_diff = compare_images(fb_aces, fb_aces_repeat)
+    assert rep_diff.rmse == 0.0
+    assert rep_diff.max_diff == 0u8
+
+    // Verify physically plausible luminance range (both bright lit areas and darker shadowed areas).
+    let min_luma = 255.0
+    let max_luma = 0.0
+    for y in 0..48u32 {
+        for x in 0..64u32 {
+            let p = fb_aces.get_pixel(x, y)
+            assert p.a == 255u8
+            let l = pixel_luma(p)
+            if l < min_luma { min_luma = l }
+            if l > max_luma { max_luma = l }
+        }
+    }
+    assert max_luma > 80.0
+    assert max_luma - min_luma > 40.0
+
+    // Verify Reinhard tone mapping differs from ACES Fitted.
+    let opts_reinhard = PathTraceOptions { tone_map: .Reinhard, ..opts }
+    let fb_reinhard = render_pathtraced(bodies.view_of(), cam, lights.view_of(), opts_reinhard)
+    let tm_diff = compare_images(fb_aces, fb_reinhard)
+    assert tm_diff.rmse > 1.0
+
+    // Verify shadow ray actually darkens occluded floor compared to an unoccluded floor.
+    let floor_only: Vec<SceneBody> = [
+        make_test_cube_body(
+            "floor",
+            bc_math.Vec3.new(-6.0, -6.0, -1.2),
+            bc_math.Vec3.new(6.0, 6.0, -1.0),
+            "matte-paint-white",
+        )
+    ]
+    let fb_unocc = render_pathtraced(floor_only.view_of(), cam, lights.view_of(), opts)
+    // Sample a point on the floor directly behind the sphere from the key light (-X/+Y shadow side).
+    let shadow_pt = bc_math.Vec3.new(-0.3, 1.0, -1.0)
+    if cam.project_point(shadow_pt, 64u32, 48u32) is .Some((sx, sy, _)) {
+        let px = std.f64.clamp(sx, 0.0, 63.0).to_u32()
+        let py = std.f64.clamp(sy, 0.0, 47.0).to_u32()
+        let occ_l = pixel_luma(fb_aces.get_pixel(px, py))
+        let unocc_l = pixel_luma(fb_unocc.get_pixel(px, py))
+        assert occ_l < unocc_l
+    }
+
+    // Verify transparent background mode leaves empty sky transparent.
+    let solo: Vec<SceneBody> = [
+        make_test_sphere_body("solo", bc_math.Vec3.zero(), 1.0, "gold")
+    ]
+    let cam_solo = Camera.standard(.Iso, solo[0].mesh.aabb())
+    cam_solo.fit_aabb(solo[0].mesh.aabb(), 32.0 / 24.0)
+    let opts_t = PathTraceOptions {
+        width: 32u32
+        height: 24u32
+        samples_per_pixel: 2u32
+        max_bounces: 2u32
+        seed: 7u64
+        exposure_ev: 0.0
+        tone_map: .AcesFitted
+        transparent_bg: true
+    }
+    let fb_t = render_pathtraced(solo.view_of(), cam_solo, lights.view_of(), opts_t)
+    assert fb_t.get_pixel(0u32, 0u32).a == 0u8
+    assert fb_t.get_pixel(16u32, 12u32).a == 255u8
+}
+
+test "rasterizer selection tint dark theme and hostile zero inputs" {
+    let cube = make_test_cube_body(
+        "sel_cube",
+        bc_math.Vec3.new(-1.0, -1.0, -1.0),
+        bc_math.Vec3.new(1.0, 1.0, 1.0),
+        "steel-1018",
+    )
+    let bodies_a: Vec<SceneBody> = [cube]
+    let sel_cube = make_test_cube_body(
+        "sel_cube",
+        bc_math.Vec3.new(-1.0, -1.0, -1.0),
+        bc_math.Vec3.new(1.0, 1.0, 1.0),
+        "steel-1018",
+    )
+    sel_cube.selected = true
+    let bodies_b: Vec<SceneBody> = [sel_cube]
+
+    let cam = Camera.standard(.Iso, bodies_a[0].mesh.aabb())
+    let opts = RenderOptions.default(64u32, 48u32)
+    opts.theme = .Dark
+    opts.show_grid = false
+    opts.show_axes = false
+    let fb_unsel = render_viewport(bodies_a.view_of(), cam, opts)
+    let fb_sel = render_viewport(bodies_b.view_of(), cam, opts)
+    assert compare_images(fb_unsel, fb_sel).rmse > 5.0
+
+    // Zero-dimension and mismatched-size inputs must not panic.
+    let opts_zero = RenderOptions.default(0u32, 0u32)
+    let fb_z = render_viewport(bodies_a.view_of(), cam, opts_zero)
+    assert fb_z.width == 0u32 && fb_z.height == 0u32 && fb_z.rgba.is_empty()
+    let mismatch = compare_images(fb_sel, fb_z)
+    assert mismatch.max_diff == 255u8 && mismatch.diff_pixel_fraction == 1.0
+
+    let pt_zero = PathTraceOptions.default(0u32, 0u32)
+    let empty_lights: Vec<StudioLight> = []
+    let fb_ptz = render_pathtraced(bodies_a.view_of(), cam, empty_lights.view_of(), pt_zero)
+    assert fb_ptz.rgba.is_empty()
+
+    // Short RGBA slice passed to PNG encoder pads cleanly without panic.
+    let short_rgba: Vec<u8> = [255u8, 0u8]
+    let png = encode_png_rgba(2u32, 2u32, short_rgba.view_of())
+    assert png.len() > 8 && png[0] == 0x89u8 && png[1] == 0x50u8
+}

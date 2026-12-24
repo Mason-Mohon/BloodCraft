@@ -1,0 +1,408 @@
+/// Pure-Blood RGBA8 PNG encoder, framebuffer primitives, 2x downsampling,
+/// anti-aliased line drawing, and image comparison metrics.
+namespace bc_render
+
+/// Image comparison metrics matching SolidCraft's `compare_picture` tool.
+@derive(Copy, Show)
+pub struct ImageDiff {
+    pub rmse: f64
+    pub max_diff: u8
+    pub diff_pixel_fraction: f64
+    pub psnr_db: f64
+}
+
+/// Top-down RGBA8 image buffer.
+pub struct Framebuffer {
+    pub width: u32
+    pub height: u32
+    pub rgba: Vec<u8>
+}
+
+/// Appends a big-endian `u32` to `out`.
+priv fn push_be_u32(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24) & 0xffu32).to_u8())
+    out.push(((v >> 16) & 0xffu32).to_u8())
+    out.push(((v >> 8) & 0xffu32).to_u8())
+    out.push((v & 0xffu32).to_u8())
+}
+
+/// Appends one PNG chunk with length, 4-byte type tag, payload, and IEEE CRC-32.
+priv fn push_png_chunk(mut out: Vec<u8>, tag: [u8; 4], data: [u8]) {
+    push_be_u32(mut out, data.len().to_u32())
+    out.push(tag[0])
+    out.push(tag[1])
+    out.push(tag[2])
+    out.push(tag[3])
+    for i in 0..data.len() {
+        out.push(data[i])
+    }
+    let tag_crc = std.hash.crc32(tag)
+    let crc = std.hash.crc32_from(tag_crc, data)
+    push_be_u32(mut out, crc)
+}
+
+/// Encodes straight-alpha RGBA8 pixels into a spec-compliant PNG byte vector.
+pub fn encode_png_rgba(width: u32, height: u32, rgba: [u8]) -> Vec<u8> {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let stride = w * 4
+    let raw_len = h * (1 + stride)
+    let raw = Vec.with_capacity<u8>(raw_len)
+    let src_len = rgba.len()
+
+    for y in 0..h {
+        // Filter type 0 (None).
+        raw.push(0u8)
+        let row_start = y * stride
+        for x in 0..stride {
+            let idx = row_start + x
+            let b = if idx < src_len { rgba[idx] } else { 0u8 }
+            raw.push(b)
+        }
+    }
+
+    // Level 1 emits CMF=0x78, FLG=0x01, compressed DEFLATE blocks, and Adler-32.
+    let zlib_data = std.compress.deflate.deflate_zlib_level(raw.view_of(), 1u8)
+
+    let out = Vec.with_capacity<u8>(8 + 25 + 12 + zlib_data.len() + 12)
+    // PNG 8-byte file signature.
+    out.push(0x89u8)
+    out.push(0x50u8)
+    out.push(0x4eu8)
+    out.push(0x47u8)
+    out.push(0x0du8)
+    out.push(0x0au8)
+    out.push(0x1au8)
+    out.push(0x0au8)
+
+    // IHDR chunk: width, height, 8-bit depth, RGBA color type (6).
+    let ihdr: Vec<u8> = Vec.with_capacity<u8>(13)
+    push_be_u32(mut ihdr, width)
+    push_be_u32(mut ihdr, height)
+    ihdr.push(8u8)
+    ihdr.push(6u8)
+    ihdr.push(0u8)
+    ihdr.push(0u8)
+    ihdr.push(0u8)
+    push_png_chunk(mut out, [0x49u8, 0x48u8, 0x44u8, 0x52u8], ihdr.view_of())
+
+    // IDAT chunk containing the RFC 1950 zlib stream.
+    push_png_chunk(mut out, [0x49u8, 0x44u8, 0x41u8, 0x54u8], zlib_data.view_of())
+
+    // IEND chunk.
+    let empty: Vec<u8> = []
+    push_png_chunk(mut out, [0x49u8, 0x45u8, 0x4eu8, 0x44u8], empty.view_of())
+    out
+}
+
+/// Allocates a transparent black framebuffer of size `width` by `height`.
+pub fn Framebuffer.new(width: u32, height: u32) -> Framebuffer {
+    let n = width.to_u64() * height.to_u64() * 4
+    Framebuffer {
+        width
+        height
+        rgba: Vec.filled<u8>(n, 0u8)
+    }
+}
+
+/// Writes an RGBA8 pixel if `(x, y)` lies inside the framebuffer.
+pub fn Framebuffer.set_pixel(mut fb: Framebuffer, x: u32, y: u32, c: bc_color.Rgba8) {
+    if x >= fb.width || y >= fb.height { return }
+    let idx = (y.to_u64() * fb.width.to_u64() + x.to_u64()) * 4
+    fb.rgba[idx] = c.r
+    fb.rgba[idx + 1] = c.g
+    fb.rgba[idx + 2] = c.b
+    fb.rgba[idx + 3] = c.a
+}
+
+/// Composites `c` over the destination pixel with Porter-Duff source-over blending.
+pub fn Framebuffer.blend_pixel(mut fb: Framebuffer, x: u32, y: u32, c: bc_color.Rgba8) {
+    if x >= fb.width || y >= fb.height || c.a == 0u8 { return }
+    let idx = (y.to_u64() * fb.width.to_u64() + x.to_u64()) * 4
+    if c.a == 255u8 {
+        fb.rgba[idx] = c.r
+        fb.rgba[idx + 1] = c.g
+        fb.rgba[idx + 2] = c.b
+        fb.rgba[idx + 3] = 255u8
+        return
+    }
+    let sa = c.a.to_f64() / 255.0
+    let da = fb.rgba[idx + 3].to_f64() / 255.0
+    let inv_sa = 1.0 - sa
+    let out_a = sa + da * inv_sa
+    if out_a <= 1.0e-9 {
+        return
+    }
+    let w_dst = da * inv_sa
+    let r = (c.r.to_f64() * sa + fb.rgba[idx].to_f64() * w_dst) / out_a
+    let g = (c.g.to_f64() * sa + fb.rgba[idx + 1].to_f64() * w_dst) / out_a
+    let b = (c.b.to_f64() * sa + fb.rgba[idx + 2].to_f64() * w_dst) / out_a
+    fb.rgba[idx] = std.f64.round(std.f64.clamp(r, 0.0, 255.0)).to_u8()
+    fb.rgba[idx + 1] = std.f64.round(std.f64.clamp(g, 0.0, 255.0)).to_u8()
+    fb.rgba[idx + 2] = std.f64.round(std.f64.clamp(b, 0.0, 255.0)).to_u8()
+    fb.rgba[idx + 3] = std.f64.round(std.f64.clamp(out_a * 255.0, 0.0, 255.0)).to_u8()
+}
+
+/// Reads the RGBA8 pixel at `(x, y)`, or transparent black if out of bounds.
+pub fn Framebuffer.get_pixel(fb: Framebuffer, x: u32, y: u32) -> bc_color.Rgba8 {
+    if x >= fb.width || y >= fb.height {
+        return bc_color.Rgba8 { r: 0u8, g: 0u8, b: 0u8, a: 0u8 }
+    }
+    let idx = (y.to_u64() * fb.width.to_u64() + x.to_u64()) * 4
+    bc_color.Rgba8 {
+        r: fb.rgba[idx]
+        g: fb.rgba[idx + 1]
+        b: fb.rgba[idx + 2]
+        a: fb.rgba[idx + 3]
+    }
+}
+
+/// Plots a fractional coverage pixel for Xiaolin Wu line rasterization.
+priv fn plot_aa(mut fb: Framebuffer, x: i64, y: i64, cov: f64, color: bc_color.Rgba8) {
+    if x < 0 || y < 0 { return }
+    let xu = x.to_u32()
+    let yu = y.to_u32()
+    if xu >= fb.width || yu >= fb.height { return }
+    let alpha = std.f64.round(std.f64.clamp(cov, 0.0, 1.0) * color.a.to_f64()).to_u8()
+    if alpha == 0u8 { return }
+    fb.blend_pixel(xu, yu, bc_color.Rgba8 { r: color.r, g: color.g, b: color.b, a: alpha })
+}
+
+/// Returns the fractional part of `x` in `[0, 1)`.
+priv fn frac_part(x: f64) -> f64 {
+    x - std.f64.floor(x)
+}
+
+/// Draws an anti-aliased line segment with Xiaolin Wu coverage blending.
+pub fn Framebuffer.draw_line_aa(
+    mut fb: Framebuffer,
+    x0_in: f64,
+    y0_in: f64,
+    x1_in: f64,
+    y1_in: f64,
+    color: bc_color.Rgba8,
+) {
+    if fb.width == 0u32 || fb.height == 0u32 || color.a == 0u8 { return }
+    if !std.f64.is_finite(x0_in) || !std.f64.is_finite(y0_in)
+        || !std.f64.is_finite(x1_in) || !std.f64.is_finite(y1_in)
+    {
+        return
+    }
+    let steep = std.f64.abs(y1_in - y0_in) > std.f64.abs(x1_in - x0_in)
+    let (ax, ay, bx, by) = if steep {
+        (y0_in, x0_in, y1_in, x1_in)
+    } else {
+        (x0_in, y0_in, x1_in, y1_in)
+    }
+    let (x0, y0, x1, y1) = if ax > bx {
+        (bx, by, ax, ay)
+    } else {
+        (ax, ay, bx, by)
+    }
+
+    let dx = x1 - x0
+    let dy = y1 - y0
+    if dx < 1.0e-6 {
+        let px = std.f64.round(x0).to_i64()
+        let py = std.f64.round(y0).to_i64()
+        if steep {
+            plot_aa(mut fb, py, px, 1.0, color)
+        } else {
+            plot_aa(mut fb, px, py, 1.0, color)
+        }
+        return
+    }
+    let gradient = dy / dx
+
+    // First endpoint.
+    let xend0 = std.f64.round(x0)
+    let yend0 = y0 + gradient * (xend0 - x0)
+    let xgap0 = 1.0 - frac_part(x0 + 0.5)
+    let xpxl1 = xend0.to_i64()
+    let ypxl1 = std.f64.floor(yend0).to_i64()
+    let f0 = frac_part(yend0)
+    if steep {
+        plot_aa(mut fb, ypxl1, xpxl1, (1.0 - f0) * xgap0, color)
+        plot_aa(mut fb, ypxl1 + 1, xpxl1, f0 * xgap0, color)
+    } else {
+        plot_aa(mut fb, xpxl1, ypxl1, (1.0 - f0) * xgap0, color)
+        plot_aa(mut fb, xpxl1, ypxl1 + 1, f0 * xgap0, color)
+    }
+    let intery = yend0 + gradient
+
+    // Second endpoint.
+    let xend1 = std.f64.round(x1)
+    let yend1 = y1 + gradient * (xend1 - x1)
+    let xgap1 = frac_part(x1 + 0.5)
+    let xpxl2 = xend1.to_i64()
+    let ypxl2 = std.f64.floor(yend1).to_i64()
+    let f1 = frac_part(yend1)
+    if steep {
+        plot_aa(mut fb, ypxl2, xpxl2, (1.0 - f1) * xgap1, color)
+        plot_aa(mut fb, ypxl2 + 1, xpxl2, f1 * xgap1, color)
+    } else {
+        plot_aa(mut fb, xpxl2, ypxl2, (1.0 - f1) * xgap1, color)
+        plot_aa(mut fb, xpxl2, ypxl2 + 1, f1 * xgap1, color)
+    }
+
+    // Clamp main span to framebuffer bounds for safety on long off-screen lines.
+    let max_coord = if steep { fb.height.to_i64() } else { fb.width.to_i64() }
+    let start_x = if xpxl1 + 1 < 0 { 0i64 } else { xpxl1 + 1 }
+    if start_x > xpxl1 + 1 {
+        intery = intery + gradient * (start_x - (xpxl1 + 1)).to_f64()
+    }
+    let end_x = if xpxl2 > max_coord { max_coord } else { xpxl2 }
+
+    let x = start_x
+    while x < end_x {
+        let yi = std.f64.floor(intery).to_i64()
+        let fy = frac_part(intery)
+        if steep {
+            plot_aa(mut fb, yi, x, 1.0 - fy, color)
+            plot_aa(mut fb, yi + 1, x, fy, color)
+        } else {
+            plot_aa(mut fb, x, yi, 1.0 - fy, color)
+            plot_aa(mut fb, x, yi + 1, fy, color)
+        }
+        intery += gradient
+        x += 1
+    }
+}
+
+/// Fills the framebuffer with a vertical gradient from `top` to `bottom`.
+pub fn Framebuffer.fill_gradient_bg(mut fb: Framebuffer, top: bc_color.Rgba, bottom: bc_color.Rgba) {
+    let w = fb.width.to_u64()
+    let h = fb.height.to_u64()
+    if w == 0 || h == 0 { return }
+    let denom = if h > 1 { (h - 1).to_f64() } else { 1.0 }
+    for y in 0..h {
+        let t = (y.to_f64() / denom).to_f32()
+        let col = bc_color.to_rgba8(bc_color.lerp(top, bottom, t))
+        let row_base = y * w * 4
+        for x in 0..w {
+            let idx = row_base + x * 4
+            fb.rgba[idx] = col.r
+            fb.rgba[idx + 1] = col.g
+            fb.rgba[idx + 2] = col.b
+            fb.rgba[idx + 3] = 255u8
+        }
+    }
+}
+
+/// Downsamples `fb` by 2x in both dimensions with an alpha-weighted box filter.
+pub fn Framebuffer.downsample_2x(fb: Framebuffer) -> Framebuffer {
+    let out_w = fb.width / 2u32
+    let out_h = fb.height / 2u32
+    if out_w == 0u32 || out_h == 0u32 {
+        return Framebuffer.new(out_w, out_h)
+    }
+    let out = Framebuffer.new(out_w, out_h)
+    let sw = fb.width.to_u64()
+    let ow = out_w.to_u64()
+    let oh = out_h.to_u64()
+
+    for y in 0..oh {
+        let sy0 = y * 2
+        let sy1 = sy0 + 1
+        for x in 0..ow {
+            let sx0 = x * 2
+            let sx1 = sx0 + 1
+            let i00 = (sy0 * sw + sx0) * 4
+            let i10 = (sy0 * sw + sx1) * 4
+            let i01 = (sy1 * sw + sx0) * 4
+            let i11 = (sy1 * sw + sx1) * 4
+
+            let a00 = fb.rgba[i00 + 3].to_u32()
+            let a10 = fb.rgba[i10 + 3].to_u32()
+            let a01 = fb.rgba[i01 + 3].to_u32()
+            let a11 = fb.rgba[i11 + 3].to_u32()
+            let a_sum = a00 + a10 + a01 + a11
+            let dst = (y * ow + x) * 4
+
+            if a_sum == 0u32 {
+                out.rgba[dst] = 0u8
+                out.rgba[dst + 1] = 0u8
+                out.rgba[dst + 2] = 0u8
+                out.rgba[dst + 3] = 0u8
+            } else {
+                let r_sum = fb.rgba[i00].to_u32() * a00
+                    + fb.rgba[i10].to_u32() * a10
+                    + fb.rgba[i01].to_u32() * a01
+                    + fb.rgba[i11].to_u32() * a11
+                let g_sum = fb.rgba[i00 + 1].to_u32() * a00
+                    + fb.rgba[i10 + 1].to_u32() * a10
+                    + fb.rgba[i01 + 1].to_u32() * a01
+                    + fb.rgba[i11 + 1].to_u32() * a11
+                let b_sum = fb.rgba[i00 + 2].to_u32() * a00
+                    + fb.rgba[i10 + 2].to_u32() * a10
+                    + fb.rgba[i01 + 2].to_u32() * a01
+                    + fb.rgba[i11 + 2].to_u32() * a11
+                out.rgba[dst] = ((r_sum + a_sum / 2u32) / a_sum).to_u8()
+                out.rgba[dst + 1] = ((g_sum + a_sum / 2u32) / a_sum).to_u8()
+                out.rgba[dst + 2] = ((b_sum + a_sum / 2u32) / a_sum).to_u8()
+                out.rgba[dst + 3] = ((a_sum + 2u32) / 4u32).to_u8()
+            }
+        }
+    }
+    out
+}
+
+/// Encodes `fb` as a lossless RGBA8 PNG byte vector.
+pub fn Framebuffer.to_png(fb: Framebuffer) -> Vec<u8> {
+    encode_png_rgba(fb.width, fb.height, fb.rgba.view_of())
+}
+
+/// Compares two framebuffers and returns RMSE, max channel delta, diff fraction, and PSNR.
+pub fn compare_images(a: Framebuffer, b: Framebuffer) -> ImageDiff {
+    if a.width != b.width || a.height != b.height {
+        return ImageDiff {
+            rmse: 255.0
+            max_diff: 255u8
+            diff_pixel_fraction: 1.0
+            psnr_db: 0.0
+        }
+    }
+    let n_px = a.width.to_u64() * a.height.to_u64()
+    if n_px == 0 {
+        return ImageDiff {
+            rmse: 0.0
+            max_diff: 0u8
+            diff_pixel_fraction: 0.0
+            psnr_db: std.f64.INFINITY
+        }
+    }
+
+    let sum_sq: f64 = 0.0
+    let max_d: u8 = 0u8
+    let diff_px: u64 = 0
+    for p in 0..n_px {
+        let base = p * 4
+        let px_diff = false
+        for ch in 0..4u64 {
+            let va = a.rgba[base + ch]
+            let vb = b.rgba[base + ch]
+            let d = if va >= vb { va - vb } else { vb - va }
+            if d > 0u8 {
+                px_diff = true
+                if d > max_d { max_d = d }
+                let df = d.to_f64()
+                sum_sq += df * df
+            }
+        }
+        if px_diff { diff_px += 1 }
+    }
+
+    let mse = sum_sq / (n_px * 4).to_f64()
+    let rmse = std.f64.sqrt(mse)
+    let psnr_db = if mse <= 0.0 {
+        std.f64.INFINITY
+    } else {
+        20.0 * std.f64.log10(255.0 / rmse)
+    }
+    ImageDiff {
+        rmse
+        max_diff: max_d
+        diff_pixel_fraction: diff_px.to_f64() / n_px.to_f64()
+        psnr_db
+    }
+}

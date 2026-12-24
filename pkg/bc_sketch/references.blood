@@ -1,0 +1,117 @@
+namespace bc_sketch
+
+/// Ordered references are shared by validation and cascading deletion.
+priv fn references(k: ConstraintKind) -> (Vec<u32>, Vec<u32>) {
+    match k {
+        .Coincident { p1, p2 } => ([p1, p2], [])
+        .Horizontal { line } => ([], [line])
+        .Vertical { line } => ([], [line])
+        .Fix { point, .. } => ([point], [])
+        .Parallel { l1, l2 } => ([], [l1, l2])
+        .Perpendicular { l1, l2 } => ([], [l1, l2])
+        .Collinear { l1, l2 } => ([], [l1, l2])
+        .Equal { c1, c2 } => ([], [c1, c2])
+        .Concentric { c1, c2 } => ([], [c1, c2])
+        .Midpoint { point, line } => ([point], [line])
+        .Symmetry { p1, p2, axis_line } => ([p1, p2], [axis_line])
+        .Tangent { c1, c2 } => ([], [c1, c2])
+        .PointOnCurve { point, curve } => ([point], [curve])
+        .Distance { p1, p2, .. } => ([p1, p2], [])
+        .HorizontalDist { p1, p2, .. } => ([p1, p2], [])
+        .VerticalDist { p1, p2, .. } => ([p1, p2], [])
+        .Angle { l1, l2, .. } => ([], [l1, l2])
+        .Radius { curve, .. } => ([], [curve])
+        .Diameter { curve, .. } => ([], [curve])
+        .Driven => ([], [])
+    }
+}
+
+priv fn valid_kind(k: ConstraintKind, a: CurveKind, b: CurveKind) -> bool {
+    match k {
+        .Equal { .. } => (is_line(a) && is_line(b)) || (is_round(a) && is_round(b))
+        .Concentric { .. } => (is_round(a) || a == .Ellipse) && (is_round(b) || b == .Ellipse)
+        .Tangent { .. } => (is_round(a) && is_round(b))
+            || (is_line(a) && (is_round(b) || b == .Ellipse))
+            || (is_line(b) && (is_round(a) || a == .Ellipse))
+        .PointOnCurve { .. } => true
+        .Radius { value, .. } => is_round(a) && positive(value)
+        .Diameter { value, .. } => is_round(a) && positive(value)
+        .Distance { value, .. } => value >= 0.0 && std.f64.is_finite(value)
+        .HorizontalDist { value, .. } => std.f64.is_finite(value)
+        .VerticalDist { value, .. } => std.f64.is_finite(value)
+        .Angle { rad, .. } => is_line(a) && is_line(b) && std.f64.is_finite(rad)
+        .Fix { x, y, .. } => std.f64.is_finite(x) && std.f64.is_finite(y)
+        _ => is_line(a) && is_line(b)
+    }
+}
+
+priv fn validate_constraint(sk: Sketch, k: ConstraintKind) fails { SketchError } {
+    let (points, curves) = references(k)
+    for id in points { point_index(sk, id)? }
+    let a = if curves.len() > 0 { sk.curves[curve_index(sk, curves[0])?].kind } else { CurveKind.Line }
+    let b = if curves.len() > 1 { sk.curves[curve_index(sk, curves[1])?].kind } else { CurveKind.Line }
+    if !valid_kind(k, a, b) { fail SketchError { message: "incompatible constraint or invalid dimension" } }
+}
+
+/// Add one active relation after validating all its references.
+pub fn Sketch.add_constraint(mut sk: Sketch, kind: ConstraintKind) -> Created fails { SketchError } {
+    // Leave an unevaluated radius dimension at its measured value until
+    // a parameter table supplies the first target.
+    let initial = match kind {
+        .Radius { curve, value, expr } => {
+            let r = sk.curves[curve_index(sk, curve)?].radius
+            let target = if value == 0.0 && expr.len() > 0 { r } else { value }
+            ConstraintKind.Radius { curve, value: target, expr: expr.clone() }
+        }
+        .Diameter { curve, value, expr } => {
+            let r = sk.curves[curve_index(sk, curve)?].radius
+            let target = if value == 0.0 && expr.len() > 0 { 2.0 * r } else { value }
+            ConstraintKind.Diameter { curve, value: target, expr: expr.clone() }
+        }
+        _ => kind.clone()
+    }
+    validate_constraint(sk, initial)?
+    reserve_ids(sk, 1)?
+    let ids = created()
+    constrain(mut sk, mut ids, initial)
+    ids
+}
+
+/// Remove a single relation without moving any geometry.
+pub fn Sketch.delete_constraint(mut sk: Sketch, id: u32) fails { SketchError } {
+    let n = sk.constraints.len()
+    sk.constraints.retain { c => c.id != id }
+    if n == sk.constraints.len() { fail SketchError { message: "missing constraint $id" } }
+}
+
+priv fn uses_point(c: SketchCurve, id: u32) -> bool {
+    c.p0 == id || c.p1 == id || c.center == .Some(id) || c.ctrl_points.contains(id)
+}
+
+/// Deleting a point also deletes incident curves. Surviving vertices keep their IDs.
+pub fn Sketch.delete_entity(mut sk: Sketch, id: u32) fails { SketchError } {
+    let removed: Set<u32> = Set.new()
+    for c in sk.curves {
+        if c.id == id || uses_point(c, id) { removed.insert(c.id) }
+    }
+    let n = sk.points.len()
+    sk.points.retain { p => p.id != id }
+    if n == sk.points.len() && !removed.contains(id) { fail SketchError { message: "missing entity $id" } }
+    sk.curves.retain { c => !removed.contains(c.id) }
+    sk.constraints.retain { c =>
+        let (ps, cs) = references(c.kind)
+        !ps.contains(id) && !(cs.any { cid => removed.contains(cid) })
+    }
+}
+
+/// Construction geometry remains available to the solver and is omitted from faces.
+pub fn Sketch.toggle_construction(mut sk: Sketch, id: u32) fails { SketchError } {
+    for p in mut sk.points {
+        if p.id == id {
+            p.construction = !p.construction
+            return
+        }
+    }
+    let i = curve_index(sk, id)?
+    sk.curves[i].construction = !sk.curves[i].construction
+}

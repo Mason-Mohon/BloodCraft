@@ -1,0 +1,481 @@
+/// Shared binary, text, XML, and ZIP helpers for `bc_io_mesh`.
+namespace bc_io_mesh
+
+// ---------------------------------------------------------------------------
+// Error Construction
+// ---------------------------------------------------------------------------
+
+/// Builds an `IoError` for `format` with `message`.
+priv fn io_err(format: str, message: str) -> IoError {
+    IoError { format: format.clone(), message: message.clone() }
+}
+
+// ---------------------------------------------------------------------------
+// Binary Little-Endian / Big-Endian Helpers
+// ---------------------------------------------------------------------------
+
+/// Appends a little-endian IEEE 754 `f32` to `b`.
+priv fn push_f32_le(mut b: std.bytes.Bytes, v: f64) {
+    let f = if std.f64.is_finite(v) { v.to_f32() } else { 0.0f32 }
+    b.push_u32_le(f.to_bits())
+}
+
+/// Reads a little-endian IEEE 754 `f32` at byte offset `at`.
+priv fn load_f32_le(bytes: [u8], at: u64) -> f64 {
+    std.f32.from_bits(std.bytes.load_u32_le(bytes, at)).to_f64()
+}
+
+/// Reads a big-endian IEEE 754 `f32` at byte offset `at`.
+priv fn load_f32_be(bytes: [u8], at: u64) -> f64 {
+    std.f32.from_bits(std.bytes.load_u32_be(bytes, at)).to_f64()
+}
+
+/// Reads a little-endian IEEE 754 `f64` at byte offset `at`.
+priv fn load_f64_le(bytes: [u8], at: u64) -> f64 {
+    std.f64.from_bits(std.bytes.load_u64_le(bytes, at))
+}
+
+/// Reads a big-endian IEEE 754 `f64` at byte offset `at`.
+priv fn load_f64_be(bytes: [u8], at: u64) -> f64 {
+    std.f64.from_bits(std.bytes.load_u64_be(bytes, at))
+}
+
+// ---------------------------------------------------------------------------
+// Text & Number Helpers
+// ---------------------------------------------------------------------------
+
+/// Returns `true` when `c` is an ASCII whitespace byte.
+priv fn is_ascii_ws(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x0bu8 || c == 0x0cu8
+}
+
+/// Returns `true` when `c` is an ASCII digit `'0'..'9'`.
+priv fn is_ascii_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+/// Returns `true` when `c` is an ASCII letter.
+priv fn is_ascii_alpha(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+/// Appends a clean finite decimal representation of `v` to `b`.
+priv fn bytes_push_f64(mut b: std.bytes.Bytes, v: f64) {
+    let clean = if !std.f64.is_finite(v) || v == 0.0 { 0.0 } else { v }
+    let s = ""
+    std.text.push_f64_shortest_compact(mut s, clean)
+    b.push_str(s)
+}
+
+/// Appends `v` formatted with `decimals` fixed fractional digits to `b`.
+priv fn bytes_push_f64_fixed(mut b: std.bytes.Bytes, v: f64, decimals: u8) {
+    let clean = if !std.f64.is_finite(v) || v == 0.0 { 0.0 } else { v }
+    let s = ""
+    let d = if decimals > 12u8 { 12u8 } else { decimals }
+    std.text.push_f64(mut s, clean, d)
+    b.push_str(s)
+}
+
+/// Appends `x` as decimal ASCII to `b`.
+priv fn bytes_push_u64(mut b: std.bytes.Bytes, x: u64) {
+    b.push_u64(x)
+}
+
+/// Converts a `Bytes` buffer to UTF-8 text or falls back to lossy conversion.
+priv fn bytes_into_string(move b: std.bytes.Bytes) -> str {
+    b.into_str_lossy()
+}
+
+/// Parses `s` as `f64`, returning `fallback` on malformed or non-finite input.
+priv fn parse_f64_or(s: str, fallback: f64) -> f64 {
+    let trimmed: view str = s.trim_view()
+    if trimmed.is_empty() { return fallback }
+    let parsed: Option<f64> = try std.num.parse_f64(trimmed.to_owned())
+    match parsed {
+        .Some(v) => if std.f64.is_finite(v) { v } else { fallback }
+        .None => fallback
+    }
+}
+
+/// Parses `s` as `f64` or fails with `IoError`.
+priv fn parse_f64_io(s: str, format: str) -> f64 fails { IoError } {
+    let trimmed: view str = s.trim_view()
+    if trimmed.is_empty() {
+        fail io_err(format, "Expected floating-point number")
+    }
+    let val = try { std.num.parse_f64(trimmed.to_owned())? } catch {
+        std.Malformed { .. } => fail io_err(format, "Invalid floating-point number: $trimmed")
+    }
+    if !std.f64.is_finite(val) {
+        fail io_err(format, "Non-finite floating-point number: $trimmed")
+    }
+    val
+}
+
+/// Parses `s` as `i64` or fails with `IoError`.
+priv fn parse_i64_io(s: str, format: str) -> i64 fails { IoError } {
+    let trimmed: view str = s.trim_view()
+    if trimmed.is_empty() {
+        fail io_err(format, "Expected integer")
+    }
+    try { std.num.parse_i64(trimmed.to_owned())? } catch {
+        std.Malformed { .. } => fail io_err(format, "Invalid integer: $trimmed")
+        std.Overflow { .. } => fail io_err(format, "Integer overflow: $trimmed")
+    }
+}
+
+/// Parses `s` as `u64` or fails with `IoError`.
+priv fn parse_u64_io(s: str, format: str) -> u64 fails { IoError } {
+    let trimmed: view str = s.trim_view()
+    if trimmed.is_empty() {
+        fail io_err(format, "Expected unsigned integer")
+    }
+    try { std.num.parse_u64(trimmed.to_owned())? } catch {
+        std.Malformed { .. } => fail io_err(format, "Invalid unsigned integer: $trimmed")
+        std.Overflow { .. } => fail io_err(format, "Unsigned integer overflow: $trimmed")
+    }
+}
+
+/// Splits `s` on ASCII whitespace into owned tokens.
+priv fn split_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && is_ascii_ws(s.byte(i)) { i += 1 }
+        let start = i
+        while i < n && !is_ascii_ws(s.byte(i)) { i += 1 }
+        if i > start {
+            let tok: view str = s[start..i]
+            out.push(tok.to_owned())
+        }
+    }
+    out
+}
+
+/// Splits `s` on ASCII whitespace or commas into owned tokens.
+priv fn split_ws_or_comma(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (is_ascii_ws(s.byte(i)) || s.byte(i) == ',') { i += 1 }
+        let start = i
+        while i < n && !is_ascii_ws(s.byte(i)) && s.byte(i) != ',' { i += 1 }
+        if i > start {
+            let tok: view str = s[start..i]
+            out.push(tok.to_owned())
+        }
+    }
+    out
+}
+
+/// Splits `s` into line spans `(start, end)` without trailing CR or LF.
+priv fn split_line_spans(s: str) -> Vec<(u64, u64)> {
+    let spans: Vec<(u64, u64)> = []
+    let n = s.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if s.byte(i) == '\n' {
+            let end = if i > start && s.byte(i - 1) == '\r' { i - 1 } else { i }
+            spans.push((start, end))
+            start = i + 1
+        }
+        i += 1
+    }
+    if start <= n {
+        let end = if n > start && s.byte(n - 1) == '\r' { n - 1 } else { n }
+        if start < n || spans.is_empty() {
+            spans.push((start, end))
+        }
+    }
+    spans
+}
+
+/// Decodes raw bytes to a UTF-8 `str` or fails with `IoError`.
+priv fn bytes_to_str_io(bytes: [u8], format: str) -> str fails { IoError } {
+    try { std.bytes.to_str(bytes)? } catch {
+        std.Malformed { .. } => fail io_err(format, "Input is not valid UTF-8")
+    }
+}
+
+/// Sanitizes an arbitrary name into an ASCII identifier (`[A-Za-z_][A-Za-z0-9_]*`).
+priv fn sanitize_ident(name: str, fallback: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if is_ascii_alpha(c) || is_ascii_digit(c) || c == '_' {
+            if b.is_empty() && is_ascii_digit(c) {
+                b.push_byte('_')
+            }
+            b.push_byte(c)
+        } else {
+            b.push_byte('_')
+        }
+    }
+    if b.is_empty() { fallback.clone() } else { bytes_into_string(move b) }
+}
+
+/// Appends XML-escaped text for `s` to `b`.
+priv fn push_xml_escaped(mut b: std.bytes.Bytes, s: str) {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '&' { b.push_str("&amp;") }
+        else if c == '<' { b.push_str("&lt;") }
+        else if c == '>' { b.push_str("&gt;") }
+        else if c == '"' { b.push_str("&quot;") }
+        else if c == '\'' { b.push_str("&apos;") }
+        else { b.push_byte(c) }
+    }
+}
+
+/// Finds the first occurrence of ASCII `needle` in `hay` starting at `from`.
+priv fn find_substr_from(hay: str, needle: str, from: u64) -> Option<u64> {
+    let n = hay.len()
+    let m = needle.len()
+    if m == 0 { return .Some(from) }
+    if from + m > n { return .None }
+    let first = needle.byte(0)
+    let limit = n - m
+    let i = from
+    while i <= limit {
+        if hay.byte(i) == first {
+            let ok = for j in 1..m {
+                if hay.byte(i + j) != needle.byte(j) { break false }
+            } else {
+                true
+            }
+            if ok { return .Some(i) }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Extracts an XML attribute value by name from the interior of an XML tag string.
+priv fn xml_attr_value(tag_body: str, attr_name: str) -> Option<str> {
+    let n = tag_body.len()
+    let m = attr_name.len()
+    let i: u64 = 0
+    while i < n {
+        // Skip whitespace and tag name on first token
+        while i < n && is_ascii_ws(tag_body.byte(i)) { i += 1 }
+        if i >= n { break }
+        let name_start = i
+        while i < n && !is_ascii_ws(tag_body.byte(i)) && tag_body.byte(i) != '=' && tag_body.byte(i) != '/' && tag_body.byte(i) != '>' {
+            i += 1
+        }
+        let name_end = i
+        while i < n && is_ascii_ws(tag_body.byte(i)) { i += 1 }
+        if i < n && tag_body.byte(i) == '=' {
+            i += 1
+            while i < n && is_ascii_ws(tag_body.byte(i)) { i += 1 }
+            if i < n && (tag_body.byte(i) == '"' || tag_body.byte(i) == '\'') {
+                let q = tag_body.byte(i)
+                i += 1
+                let val_start = i
+                while i < n && tag_body.byte(i) != q { i += 1 }
+                let val_end = i
+                if i < n { i += 1 }
+                if name_end - name_start == m {
+                    let k: view str = tag_body[name_start..name_end]
+                    if std.text.eq_ignore_ascii_case(k.to_owned(), attr_name) {
+                        let v: view str = tag_body[val_start..val_end]
+                        return .Some(v.to_owned())
+                    }
+                }
+            }
+        } else {
+            if i == name_start { i += 1 }
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Minimal Pure-Blood PKZIP Writer & Reader (Store + RFC 1951 Deflate)
+// ---------------------------------------------------------------------------
+
+/// One file entry inside a ZIP archive.
+priv struct ZipEntry {
+    priv path: str
+    priv data: Vec<u8>
+}
+
+/// Writes `entries` into a valid PKZIP archive using Deflate or Store compression.
+priv fn zip_write(entries: [ZipEntry]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let offsets = Vec.with_capacity<u32>(entries.len())
+    let crcs = Vec.with_capacity<u32>(entries.len())
+    let comp_sizes = Vec.with_capacity<u32>(entries.len())
+    let methods = Vec.with_capacity<u16>(entries.len())
+
+    for i in 0..entries.len() {
+        let name = entries[i].path
+        let raw = entries[i].data.view_of()
+        let crc = std.hash.crc32(raw)
+        let deflated = std.compress.deflate.deflate(raw)
+        let use_deflate = deflated.len() < raw.len()
+        let method: u16 = if use_deflate { 8u16 } else { 0u16 }
+        let payload = if use_deflate { deflated.view_of() } else { raw }
+
+        let local_off = out.len().to_u32()
+        offsets.push(local_off)
+        crcs.push(crc)
+        comp_sizes.push(payload.len().to_u32())
+        methods.push(method)
+
+        // Local file header (30 bytes + filename + payload)
+        out.push_u32_le(0x0403_4b50u32)
+        out.push_u16_le(20u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(method)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u32_le(crc)
+        out.push_u32_le(payload.len().to_u32())
+        out.push_u32_le(raw.len().to_u32())
+        out.push_u16_le(name.len().to_u16())
+        out.push_u16_le(0u16)
+        out.push_str(name)
+        out.push_bytes(payload)
+    }
+
+    let cd_offset = out.len().to_u32()
+    for i in 0..entries.len() {
+        let name = entries[i].path
+        let raw_len = entries[i].data.len().to_u32()
+        // Central directory header (46 bytes + filename)
+        out.push_u32_le(0x0201_4b50u32)
+        out.push_u16_le(20u16)
+        out.push_u16_le(20u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(methods[i])
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u32_le(crcs[i])
+        out.push_u32_le(comp_sizes[i])
+        out.push_u32_le(raw_len)
+        out.push_u16_le(name.len().to_u16())
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u32_le(0u32)
+        out.push_u32_le(offsets[i])
+        out.push_str(name)
+    }
+
+    let cd_size = out.len().to_u32() - cd_offset
+    let count = entries.len().to_u16()
+    // End of central directory record (22 bytes)
+    out.push_u32_le(0x0605_4b50u32)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(count)
+    out.push_u16_le(count)
+    out.push_u32_le(cd_size)
+    out.push_u32_le(cd_offset)
+    out.push_u16_le(0u16)
+
+    out.into_vec()
+}
+
+/// Reads all entries from a PKZIP archive, verifying CRC-32 checksums.
+priv fn zip_read(bytes: [u8], format: str) -> Vec<ZipEntry> fails { IoError } {
+    let n = bytes.len()
+    if n < 22 {
+        fail io_err(format, "ZIP archive is too short")
+    }
+    // Locate EOCD signature scanning backward up to 65557 bytes
+    let max_back = if n > 65557 { n - 65557 } else { 0 }
+    let eocd_opt: Option<u64> = .None
+    let pos = n - 22
+    while true {
+        if std.bytes.load_u32_le(bytes, pos) == 0x0605_4b50u32 {
+            eocd_opt = .Some(pos)
+            break
+        }
+        if pos == max_back { break }
+        pos -= 1
+    }
+    let .Some(eocd) = eocd_opt else {
+        fail io_err(format, "Missing ZIP end-of-central-directory record")
+    }
+
+    let entry_count = std.bytes.load_u16_le(bytes, eocd + 10).to_u64()
+    let cd_size = std.bytes.load_u32_le(bytes, eocd + 12).to_u64()
+    let cd_off = std.bytes.load_u32_le(bytes, eocd + 16).to_u64()
+    if cd_off > n || cd_size > n - cd_off {
+        fail io_err(format, "ZIP central directory out of bounds")
+    }
+
+    let out = Vec.with_capacity<ZipEntry>(entry_count)
+    let cur = cd_off
+    let cd_end = cd_off + cd_size
+    let max_entry_bytes: u64 = 64 * 1024 * 1024
+
+    for _ in 0..entry_count {
+        if cur + 46 > cd_end {
+            fail io_err(format, "Truncated ZIP central directory entry")
+        }
+        if std.bytes.load_u32_le(bytes, cur) != 0x0201_4b50u32 {
+            fail io_err(format, "Invalid ZIP central directory signature")
+        }
+        let method = std.bytes.load_u16_le(bytes, cur + 10)
+        let crc = std.bytes.load_u32_le(bytes, cur + 16)
+        let comp_size = std.bytes.load_u32_le(bytes, cur + 20).to_u64()
+        let uncomp_size = std.bytes.load_u32_le(bytes, cur + 24).to_u64()
+        let name_len = std.bytes.load_u16_le(bytes, cur + 28).to_u64()
+        let extra_len = std.bytes.load_u16_le(bytes, cur + 30).to_u64()
+        let comment_len = std.bytes.load_u16_le(bytes, cur + 32).to_u64()
+        let local_off = std.bytes.load_u32_le(bytes, cur + 42).to_u64()
+        if cur + 46 + name_len + extra_len + comment_len > cd_end {
+            fail io_err(format, "ZIP central directory entry exceeds bounds")
+        }
+        let name = bytes_to_str_io(bytes[(cur + 46)..(cur + 46 + name_len)], format)?
+        cur = cur + 46 + name_len + extra_len + comment_len
+
+        if local_off + 30 > n {
+            fail io_err(format, "ZIP local header out of bounds")
+        }
+        if std.bytes.load_u32_le(bytes, local_off) != 0x0403_4b50u32 {
+            fail io_err(format, "Invalid ZIP local file header signature")
+        }
+        let l_name_len = std.bytes.load_u16_le(bytes, local_off + 26).to_u64()
+        let l_extra_len = std.bytes.load_u16_le(bytes, local_off + 28).to_u64()
+        let data_off = local_off + 30 + l_name_len + l_extra_len
+        if data_off > n || comp_size > n - data_off {
+            fail io_err(format, "ZIP entry payload out of bounds")
+        }
+        if l_name_len != name_len {
+            fail io_err(format, "ZIP local header filename length mismatch")
+        }
+        let l_name = bytes_to_str_io(bytes[(local_off + 30)..(local_off + 30 + l_name_len)], format)?
+        if l_name != name {
+            fail io_err(format, "ZIP local header filename mismatch")
+        }
+        if uncomp_size > max_entry_bytes {
+            fail io_err(format, "ZIP entry exceeds size limit")
+        }
+        let payload = bytes[data_off..(data_off + comp_size)]
+        let data: Vec<u8> = if method == 0u16 {
+            let v = Vec.with_capacity<u8>(comp_size)
+            for k in 0..comp_size { v.push(payload[k]) }
+            v
+        } else if method == 8u16 {
+            let cap = if uncomp_size > 0 { uncomp_size } else { max_entry_bytes }
+            try { std.compress.deflate.inflate_raw(payload, cap)? } catch {
+                _ => fail io_err(format, "Failed to inflate ZIP entry: $name")
+            }
+        } else {
+            fail io_err(format, "Unsupported ZIP compression method: $method")
+        }
+        if std.hash.crc32(data.view_of()) != crc {
+            fail io_err(format, "ZIP CRC-32 mismatch for entry: $name")
+        }
+        out.push(ZipEntry { path: move name, data: move data })
+    }
+    out
+}

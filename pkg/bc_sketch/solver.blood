@@ -1,0 +1,232 @@
+namespace bc_sketch
+
+/// Rank and residual refer to the final geometry without temporary drag rows.
+pub struct SolveReport {
+    pub converged: bool
+    pub iterations: u64
+    pub residual_norm: f64
+    pub dof: i64
+    pub free_vars: u64
+    pub rank: u64
+    pub redundant_count: u64
+    pub is_fully_constrained: bool
+    pub is_over_constrained: bool
+    pub status: str
+}
+
+priv fn invalid(reason: str) -> SolveReport {
+    SolveReport { converged: false, iterations: 0, residual_norm: std.f64.INFINITY,
+        dof: 0, free_vars: 0, rank: 0, redundant_count: 0, is_fully_constrained: false,
+        is_over_constrained: true, status: reason.clone() }
+}
+
+priv fn norm_sq(r: Vec<f64>) -> f64 {
+    let sum = 0.0
+    for x in r { sum += x * x }
+    sum
+}
+
+priv fn feasible(sk: Sketch, l: Layout, q: Vec<f64>) -> bool {
+    for x in q {
+        if !std.f64.is_finite(x) { return false }
+    }
+    for c in sk.curves {
+        if is_round(c.kind) && !positive(q[l.columns.get_cloned(c.id) ?? 0]) { return false }
+        if is_line(c.kind) {
+            let a = node(sk, l, q, c.p0)
+            let b = node(sk, l, q, c.p1)
+            if !positive(a.v.dist(b.v)) { return false }
+        }
+    }
+    true
+}
+
+priv fn apply_solution(mut sk: Sketch, l: Layout, q: Vec<f64>) {
+    for p in mut sk.points {
+        if l.columns.get_cloned(p.id) is .Some(i) {
+            p.x = q[i]
+            p.y = q[i + 1]
+            if l.spatial { p.z = q[i + 2] }
+        }
+    }
+    for c in mut sk.curves {
+        if l.columns.get_cloned(c.id) is .Some(i) { c.radius = q[i] }
+    }
+}
+
+/// Reduce damping on reliable linear predictions. Rejected steps leave q untouched.
+priv fn minimize(sk: Sketch, l: Layout, mut q: Vec<f64>, drag: Option<(u32, bc_math.Vec2)>, limit: u64) -> u64 {
+    let lambda = 0.0001
+    let e = objective(sk, l, q, drag)
+    let cost = norm_sq(e.r)
+    // At a diametrically opposite cursor, the tangential gradient can
+    // vanish. Also try the direct cursor position as an initial estimate.
+    if drag is .Some(pair) {
+        let (id, target) = pair
+        if l.columns.get_cloned(id) is .Some(col) {
+            let seed = q.clone()
+            seed[col] = target.x
+            seed[col + 1] = target.y
+            if feasible(sk, l, seed) {
+                let candidate = objective(sk, l, seed, drag)
+                let next = norm_sq(candidate.r)
+                if next < cost {
+                    q = move seed
+                    e = move candidate
+                    cost = next
+                }
+            }
+        }
+    }
+    let steps = 0u64
+    while steps < limit && cost >= 1.0e-18 && q.len() > 0 {
+        steps += 1
+        let rhs = Vec.with_capacity<f64>(e.r.len())
+        for r in e.r { rhs.push(-r) }
+        let solve = try bc_math.solve_least_squares(e.j, rhs.view_of(), lambda)
+        let .Ok(step) = solve else {
+            lambda *= 10.0
+            continue
+        }
+        if norm_sq(step) < 1.0e-28 { break }
+        let trial = Vec.with_capacity<f64>(q.len())
+        for i in 0..q.len() { trial.push(q[i] + step[i]) }
+        if !feasible(sk, l, trial) {
+            lambda *= 10.0
+            continue
+        }
+        let candidate = objective(sk, l, trial, drag)
+        let next = norm_sq(candidate.r)
+        if next < cost {
+            let model = e.j.mul_vec(step.view_of())
+            for i in 0..model.len() { model[i] = model[i] + e.r[i] }
+            let gain = (cost - next) / std.f64.max(cost - norm_sq(model), 1.0e-30)
+            if gain > 0.75 { lambda = std.f64.max(1.0e-12, lambda * 0.2) }
+            if gain < 0.25 { lambda *= 2.0 }
+            q = move trial
+            e = move candidate
+            cost = next
+        } else {
+            lambda *= 10.0
+            if lambda > 1.0e15 { break }
+        }
+    }
+    steps
+}
+
+priv fn solve_model(mut sk: Sketch, drag: Option<(u32, bc_math.Vec2)>) -> SolveReport fails { SketchError } {
+    let (l, q) = layout(sk)?
+    if !feasible(sk, l, q) { fail SketchError { message: "degenerate sketch geometry" } }
+    if drag is .Some(pair) {
+        let (id, target) = pair
+        if !l.points.contains(id) || !target.is_finite() { fail SketchError { message: "invalid drag target" } }
+    }
+    let n = q.len()
+    let rows = 0u64
+    for c in sk.curves {
+        if c.kind == .Arc { rows += 4 }
+    }
+    for c in sk.constraints {
+        if c.active && !c.driven { rows += 4 }
+    }
+    if drag is .Some(_) { rows += 2 }
+    // Bound both the dense Jacobian and the normal matrix before allocating.
+    if rows > 0 && (n > 4096 || rows * n > 16777216) {
+        fail SketchError { message: "dense sketch exceeds solver capacity" }
+    }
+    let steps = 0u64
+    if drag is .Some(_) { steps = minimize(sk, l, mut q, drag, 40) }
+    steps += minimize(sk, l, mut q, .None, 80 - steps)
+    let e = linearize(sk, l, q)
+    let residual_norm = std.f64.sqrt(norm_sq(e.r))
+    if !std.f64.is_finite(residual_norm) { fail SketchError { message: "undefined residual" } }
+    for d in e.j.data {
+        if !std.f64.is_finite(d) { fail SketchError { message: "undefined constraint derivative" } }
+    }
+    let rank = bc_math.qr_rank(e.j, 1.0e-7).rank
+    let dof = n.to_i64() - rank.to_i64()
+    let redundant_count = e.j.rows - rank
+    let converged = residual_norm < 1.0e-9
+    let status = if !converged { "not converged" }
+        else if redundant_count > 0 { "redundant" }
+        else if dof == 0 { "fully constrained" }
+        else { "under constrained" }
+    if converged || drag is .None { apply_solution(mut sk, l, q) }
+    SolveReport { converged, iterations: steps, residual_norm, dof, free_vars: n, rank, redundant_count,
+        is_fully_constrained: dof == 0 && converged, is_over_constrained: redundant_count > 0 || !converged, status }
+}
+
+/// Solve all active driving relations in place, retaining the best feasible iterate.
+pub fn solve_sketch(mut sk: Sketch) -> SolveReport {
+    try { solve_model(mut sk, .None)? } catch {
+        SketchError { message } => invalid(message)
+    }
+}
+
+/// Attract the point to the cursor, then project back onto the hard constraints.
+/// An infeasible drag leaves the original geometry unchanged.
+pub fn drag_point(mut sk: Sketch, point_id: u32, target: bc_math.Vec2) -> SolveReport {
+    try { solve_model(mut sk, .Some((point_id, target)))? } catch {
+        SketchError { message } => invalid(message)
+    }
+}
+
+priv fn evaluated(k: ConstraintKind, env: Map<str, bc_expr.Quantity>) -> ConstraintKind fails { bc_expr.ExprError } {
+    match k {
+        .Distance { p1, p2, expr, .. } => {
+            if expr.len() == 0 { return k.clone() }
+            let value = bc_expr.eval_length_mm(expr, env)?
+            .Distance { p1, p2, value, expr: expr.clone() }
+        }
+        .HorizontalDist { p1, p2, expr, .. } => {
+            if expr.len() == 0 { return k.clone() }
+            let value = bc_expr.eval_length_mm(expr, env)?
+            .HorizontalDist { p1, p2, value, expr: expr.clone() }
+        }
+        .VerticalDist { p1, p2, expr, .. } => {
+            if expr.len() == 0 { return k.clone() }
+            let value = bc_expr.eval_length_mm(expr, env)?
+            .VerticalDist { p1, p2, value, expr: expr.clone() }
+        }
+        .Angle { l1, l2, expr, .. } => {
+            if expr.len() == 0 { return k.clone() }
+            let rad = bc_expr.eval_angle_rad(expr, env)?
+            .Angle { l1, l2, rad, expr: expr.clone() }
+        }
+        .Radius { curve, expr, .. } => {
+            if expr.len() == 0 { return k.clone() }
+            let value = bc_expr.eval_length_mm(expr, env)?
+            .Radius { curve, value, expr: expr.clone() }
+        }
+        .Diameter { curve, expr, .. } => {
+            if expr.len() == 0 { return k.clone() }
+            let value = bc_expr.eval_length_mm(expr, env)?
+            .Diameter { curve, value, expr: expr.clone() }
+        }
+        _ => k.clone()
+    }
+}
+
+/// Resolve every expression against one parameter snapshot. A failed evaluation
+/// leaves both dimension values and geometry unchanged.
+pub fn evaluate_expressions_and_solve(mut sk: Sketch, params: bc_expr.ParamTable) -> SolveReport {
+    let env = params.to_env()
+    let kinds = Vec.with_capacity<ConstraintKind>(sk.constraints.len())
+    for c in sk.constraints {
+        let result = try evaluated(c.kind, env)
+        match result {
+            .Err(err) => return invalid("constraint ${c.id}: ${err.message}")
+            .Ok(k) => {
+                let check_kind = try validate_constraint(sk, k)
+                if check_kind is .Err(err) { return invalid(err.message) }
+                kinds.push(k)
+            }
+        }
+    }
+    let i = 0u64
+    for k in move kinds {
+        sk.constraints[i].kind = move k
+        i += 1
+    }
+    solve_sketch(mut sk)
+}

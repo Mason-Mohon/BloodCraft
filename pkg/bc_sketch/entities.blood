@@ -1,0 +1,431 @@
+namespace bc_sketch
+
+/// Invalid geometry or a missing or incompatible sketch reference.
+pub struct SketchError {
+    pub message: str
+}
+
+/// IDs allocated by an edit in creation order. Reused vertices are excluded.
+pub struct Created {
+    pub points: Vec<u32>
+    pub curves: Vec<u32>
+    pub constraints: Vec<u32>
+}
+
+/// Local coordinates in millimetres. Fixed points contribute no solver variables.
+@derive(Copy)
+pub struct SketchPoint {
+    pub id: u32
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub fixed: bool
+    pub construction: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum CurveKind {
+    Line
+    Circle
+    Arc
+    Ellipse
+    Spline
+    Centerline
+}
+
+/// Endpoints and controls are stable point IDs. Full conics use their center
+/// for both endpoints. Arcs run counterclockwise from p0 to p1.
+pub struct SketchCurve {
+    pub id: u32
+    pub kind: CurveKind
+    pub p0: u32
+    pub p1: u32
+    pub center: Option<u32>
+    pub radius: f64
+    pub radius_minor: f64
+    pub rotation: f64
+    pub ctrl_points: Vec<u32>
+    pub construction: bool
+    pub closed: bool
+}
+
+/// Projected distances are signed from p1 to p2. Angles are CCW radians.
+/// A nonempty expression supplies the target on parameter evaluation.
+pub enum ConstraintKind {
+    Coincident { p1: u32, p2: u32 }
+    Horizontal { line: u32 }
+    Vertical { line: u32 }
+    Fix { point: u32, x: f64, y: f64 }
+    Parallel { l1: u32, l2: u32 }
+    Perpendicular { l1: u32, l2: u32 }
+    Collinear { l1: u32, l2: u32 }
+    Equal { c1: u32, c2: u32 }
+    Concentric { c1: u32, c2: u32 }
+    Midpoint { point: u32, line: u32 }
+    Symmetry { p1: u32, p2: u32, axis_line: u32 }
+    Tangent { c1: u32, c2: u32 }
+    PointOnCurve { point: u32, curve: u32 }
+    Distance { p1: u32, p2: u32, value: f64, expr: str }
+    HorizontalDist { p1: u32, p2: u32, value: f64, expr: str }
+    VerticalDist { p1: u32, p2: u32, value: f64, expr: str }
+    Angle { l1: u32, l2: u32, rad: f64, expr: str }
+    Radius { curve: u32, value: f64, expr: str }
+    Diameter { curve: u32, value: f64, expr: str }
+    Driven
+}
+
+/// Only active driving constraints contribute equations.
+pub struct SketchConstraint {
+    pub id: u32
+    pub kind: ConstraintKind
+    pub driven: bool
+    pub active: bool
+}
+
+/// One shared ID space. Deletion preserves order and never recycles IDs.
+pub struct Sketch {
+    pub id: u64
+    pub name: str
+    pub plane: bc_math.Plane
+    pub is_3d: bool
+    pub next_id: u32
+    pub points: Vec<SketchPoint>
+    pub curves: Vec<SketchCurve>
+    pub constraints: Vec<SketchConstraint>
+}
+
+/// Start a planar sketch in the supplied local frame.
+pub fn Sketch.new(id: u64, name: str, plane: bc_math.Plane) -> Sketch {
+    Sketch { id, name: name.clone(), plane, is_3d: false, next_id: 1, points: [], curves: [], constraints: [] }
+}
+
+/// Spatial wires use XYZ coordinates and the XY plane for projected dimensions.
+pub fn Sketch.new_3d(id: u64, name: str) -> Sketch {
+    let sk = Sketch.new(id, name, bc_math.Plane.xy())
+    sk.is_3d = true
+    sk
+}
+
+priv fn created() -> Created {
+    Created { points: [], curves: [], constraints: [] }
+}
+
+priv fn reserve_ids(sk: Sketch, count: u64) fails { SketchError } {
+    if sk.next_id == 0 || count > 4294967295u64 - sk.next_id.to_u64() {
+        fail SketchError { message: "sketch ID space exhausted" }
+    }
+}
+
+priv fn point_index(sk: Sketch, id: u32) -> u64 fails { SketchError } {
+    let lo = 0u64
+    let hi = sk.points.len()
+    while lo < hi {
+        let i = lo + (hi - lo) / 2
+        let key = sk.points[i].id
+        if key == id { return i }
+        if key < id { lo = i + 1 } else { hi = i }
+    }
+    fail SketchError { message: "missing point $id" }
+}
+
+priv fn curve_index(sk: Sketch, id: u32) -> u64 fails { SketchError } {
+    let lo = 0u64
+    let hi = sk.curves.len()
+    while lo < hi {
+        let i = lo + (hi - lo) / 2
+        let key = sk.curves[i].id
+        if key == id { return i }
+        if key < id { lo = i + 1 } else { hi = i }
+    }
+    fail SketchError { message: "missing curve $id" }
+}
+
+/// Look up a point in the sketch plane.
+pub fn Sketch.xy(sk: Sketch, id: u32) -> bc_math.Vec2 fails { SketchError } {
+    let p = sk.points[point_index(sk, id)?]
+    bc_math.Vec2.new(p.x, p.y)
+}
+
+priv fn is_line(k: CurveKind) -> bool {
+    k == .Line || k == .Centerline
+}
+
+priv fn is_round(k: CurveKind) -> bool {
+    k == .Circle || k == .Arc
+}
+
+priv fn positive(v: f64) -> bool {
+    std.f64.is_finite(v) && v > bc_math.EPS
+}
+
+priv fn insert_xyz(mut sk: Sketch, mut ids: Created, p: bc_math.Vec3) -> u32 {
+    let id = sk.next_id
+    sk.next_id += 1
+    sk.points.push(SketchPoint { id, x: p.x, y: p.y, z: p.z, fixed: false, construction: false })
+    ids.points.push(id)
+    id
+}
+
+priv fn vertex(mut sk: Sketch, mut ids: Created, p: bc_math.Vec2) -> u32 {
+    insert_xyz(mut sk, mut ids, bc_math.Vec3.new(p.x, p.y, 0.0))
+}
+
+priv fn edge(kind: CurveKind, p0: u32, p1: u32) -> SketchCurve {
+    SketchCurve { id: 0, kind, p0, p1, center: .None, radius: 0.0, radius_minor: 0.0,
+        rotation: 0.0, ctrl_points: [], construction: kind == .Centerline, closed: false }
+}
+
+priv fn insert_curve(mut sk: Sketch, mut ids: Created, move c: SketchCurve) {
+    c.id = sk.next_id
+    sk.next_id += 1
+    ids.curves.push(c.id)
+    sk.curves.push(move c)
+}
+
+priv fn segment(mut sk: Sketch, mut ids: Created, a: u32, b: u32) {
+    let c = edge(.Line, a, b)
+    insert_curve(mut sk, mut ids, move c)
+}
+
+priv fn constrain(mut sk: Sketch, mut ids: Created, kind: ConstraintKind) {
+    let id = sk.next_id
+    sk.next_id += 1
+    let driven = kind is .Driven
+    sk.constraints.push(SketchConstraint { id, kind: kind.clone(), driven, active: true })
+    ids.constraints.push(id)
+}
+
+/// Spatial coordinates, including the sketch frame transform for planar points.
+pub fn Sketch.world_point(sk: Sketch, id: u32) -> bc_math.Vec3 fails { SketchError } {
+    let p = sk.points[point_index(sk, id)?]
+    if sk.is_3d { return bc_math.Vec3.new(p.x, p.y, p.z) }
+    sk.plane.unproject_2d(bc_math.Vec2.new(p.x, p.y))
+}
+
+/// Allocate a planar point without merging coincident positions.
+pub fn Sketch.add_point(mut sk: Sketch, p: bc_math.Vec2) -> Created fails { SketchError } {
+    if !p.is_finite() { fail SketchError { message: "invalid point" } }
+    reserve_ids(sk, 1)?
+    let ids = created()
+    vertex(mut sk, mut ids, p)
+    ids
+}
+
+/// Allocate a spatial point in a 3D sketch.
+pub fn Sketch.add_point_3d(mut sk: Sketch, p: bc_math.Vec3) -> Created fails { SketchError } {
+    if !sk.is_3d || !p.is_finite() { fail SketchError { message: "expected a finite 3D point" } }
+    reserve_ids(sk, 1)?
+    let ids = created()
+    insert_xyz(mut sk, mut ids, p)
+    ids
+}
+
+/// Connect two existing vertices, preserving their shared topology.
+pub fn Sketch.add_line_pts(mut sk: Sketch, a: u32, b: u32) -> Created fails { SketchError } {
+    let p = sk.points[point_index(sk, a)?]
+    let q = sk.points[point_index(sk, b)?]
+    if !positive(bc_math.Vec3.new(p.x - q.x, p.y - q.y, p.z - q.z).len()) {
+        fail SketchError { message: "zero length line" }
+    }
+    reserve_ids(sk, 1)?
+    let ids = created()
+    segment(mut sk, mut ids, a, b)
+    ids
+}
+
+/// Create a spatial segment and its endpoints.
+pub fn Sketch.add_line_3d(mut sk: Sketch, a: bc_math.Vec3, b: bc_math.Vec3) -> Created fails { SketchError } {
+    if !sk.is_3d || !a.is_finite() || !b.is_finite() || !positive(a.dist(b)) {
+        fail SketchError { message: "invalid spatial segment" }
+    }
+    reserve_ids(sk, 3)?
+    let ids = created()
+    let p = insert_xyz(mut sk, mut ids, a)
+    let q = insert_xyz(mut sk, mut ids, b)
+    segment(mut sk, mut ids, p, q)
+    ids
+}
+
+/// Create a construction axis which can also drive symmetry and mirror edits.
+pub fn Sketch.add_centerline(mut sk: Sketch, a: bc_math.Vec2, b: bc_math.Vec2) -> Created fails { SketchError } {
+    let ids = sk.add_line(a, b)?
+    let i = sk.curves.len() - 1
+    sk.curves[i].kind = .Centerline
+    sk.curves[i].construction = true
+    ids
+}
+
+/// Create a segment and both endpoints.
+pub fn Sketch.add_line(mut sk: Sketch, a: bc_math.Vec2, b: bc_math.Vec2) -> Created fails { SketchError } {
+    sk.add_polyline([a, b], false)?
+}
+
+priv fn validate_path(pts: Vec<bc_math.Vec2>, closed: bool) fails { SketchError } {
+    if pts.len() < 2 || (closed && pts.len() < 3) { fail SketchError { message: "too few vertices" } }
+    for i in 0..pts.len() {
+        if !pts[i].is_finite() || ((closed || i > 0) && !positive(pts[i].dist(pts[(i + pts.len() - 1) % pts.len()]))) {
+            fail SketchError { message: "invalid or repeated vertex" }
+        }
+    }
+}
+
+/// Adjacent segments share vertices. Omit the duplicated end of a closed path.
+pub fn Sketch.add_polyline(mut sk: Sketch, pts: Vec<bc_math.Vec2>, closed: bool) -> Created fails { SketchError } {
+    validate_path(pts, closed)?
+    reserve_ids(sk, pts.len() * 2)?
+    let ids = created()
+    for p in pts { vertex(mut sk, mut ids, p) }
+    let count = if closed { pts.len() } else { pts.len() - 1 }
+    for i in 0..count {
+        let a = ids.points[i]
+        let b = ids.points[(i + 1) % pts.len()]
+        segment(mut sk, mut ids, a, b)
+    }
+    ids
+}
+
+/// Opposite corners define an axis-aligned rectangle, starting horizontally.
+pub fn Sketch.add_rectangle_two_point(mut sk: Sketch, p0: bc_math.Vec2, p1: bc_math.Vec2) -> Created fails { SketchError } {
+    reserve_ids(sk, 12)?
+    let ids = sk.add_polyline([p0, bc_math.Vec2.new(p1.x, p0.y), p1, bc_math.Vec2.new(p0.x, p1.y)], true)?
+    for i in 0..4u64 {
+        let line = ids.curves[i]
+        if i % 2 == 0 {
+            constrain(mut sk, mut ids, .Horizontal { line })
+        } else {
+            constrain(mut sk, mut ids, .Vertical { line })
+        }
+    }
+    ids
+}
+
+/// Width and height are full extents.
+pub fn Sketch.add_rectangle_center(mut sk: Sketch, center: bc_math.Vec2, width: f64, height: f64) -> Created fails { SketchError } {
+    if !positive(width) || !positive(height) { fail SketchError { message: "invalid rectangle size" } }
+    let half = bc_math.Vec2.new(width, height).scale(0.5)
+    sk.add_rectangle_two_point(center.sub(half), center.add(half))?
+}
+
+/// An inscribed polygon uses a circumradius, a circumscribed one an apothem.
+pub fn Sketch.add_polygon(mut sk: Sketch, center: bc_math.Vec2, radius: f64, sides: u32, inscribed: bool) -> Created fails { SketchError } {
+    if sides < 3 || sides > 100000 || !positive(radius) { fail SketchError { message: "invalid regular polygon" } }
+    let step = std.f64.TAU / sides.to_f64()
+    let r = if inscribed { radius } else { radius / std.f64.cos(0.5 * step) }
+    let pts = Vec.with_capacity<bc_math.Vec2>(sides.to_u64())
+    for i in 0..sides {
+        pts.push(center.add(bc_math.Vec2.new(r, 0.0).rotate(step * i.to_f64())))
+    }
+    sk.add_polyline(pts, true)?
+}
+
+/// Interpolating cubic spline through the supplied fit points.
+pub fn Sketch.add_spline(mut sk: Sketch, pts: Vec<bc_math.Vec2>, closed: bool) -> Created fails { SketchError } {
+    validate_path(pts, closed)?
+    reserve_ids(sk, pts.len() + 1)?
+    let ids = created()
+    for p in pts { vertex(mut sk, mut ids, p) }
+    let c = edge(.Spline, ids.points[0], ids.points[pts.len() - 1])
+    c.ctrl_points = ids.points.clone()
+    c.closed = closed
+    insert_curve(mut sk, mut ids, move c)
+    ids
+}
+
+/// Store a complete ellipse with local radii and axis rotation in radians.
+pub fn Sketch.add_ellipse(mut sk: Sketch, center: bc_math.Vec2, major: f64, minor: f64, rotation: f64) -> Created fails { SketchError } {
+    if !positive(major) || !positive(minor) || !std.f64.is_finite(rotation) {
+        fail SketchError { message: "invalid ellipse" }
+    }
+    reserve_ids(sk, 2)?
+    let ids = sk.add_point(center)?
+    let o = ids.points[0]
+    let c = edge(.Ellipse, o, o)
+    c.center = .Some(o)
+    c.closed = true
+    c.radius = major
+    c.radius_minor = minor
+    c.rotation = rotation
+    insert_curve(mut sk, mut ids, move c)
+    ids
+}
+
+/// A circle has one center point and one independent radius.
+pub fn Sketch.add_circle_center(mut sk: Sketch, center: bc_math.Vec2, radius: f64) -> Created fails { SketchError } {
+    let ids = sk.add_ellipse(center, radius, radius, 0.0)?
+    let i = sk.curves.len() - 1
+    sk.curves[i].kind = .Circle
+    sk.curves[i].radius_minor = 0.0
+    ids
+}
+
+/// The supplied points span a diameter.
+pub fn Sketch.add_circle_two_point(mut sk: Sketch, a: bc_math.Vec2, b: bc_math.Vec2) -> Created fails { SketchError } {
+    sk.add_circle_center(a.lerp(b, 0.5), 0.5 * a.dist(b))?
+}
+
+priv fn circumcenter(a: bc_math.Vec2, b: bc_math.Vec2, c: bc_math.Vec2) -> bc_math.Vec2 fails { SketchError } {
+    let u = b.sub(a)
+    let v = c.sub(a)
+    let det = u.cross(v)
+    if !std.f64.is_finite(det) || std.f64.abs(det) <= bc_math.EPS * u.len() * v.len() {
+        fail SketchError { message: "collinear circle points" }
+    }
+    a.add(u.perp().scale(v.len_sq()).sub(v.perp().scale(u.len_sq())).scale(0.5 / det))
+}
+
+/// Circumcircle through three distinct noncollinear points.
+pub fn Sketch.add_circle_three_point(mut sk: Sketch, a: bc_math.Vec2, b: bc_math.Vec2, c: bc_math.Vec2) -> Created fails { SketchError } {
+    let o = circumcenter(a, b, c)?
+    sk.add_circle_center(o, o.dist(a))?
+}
+
+priv fn arc_edge(mut sk: Sketch, mut ids: Created, center: u32, a: u32, b: u32, radius: f64) {
+    let c = edge(.Arc, a, b)
+    c.center = .Some(center)
+    c.radius = radius
+    insert_curve(mut sk, mut ids, move c)
+}
+
+/// CCW arc with endpoints on the same circle. The solver retains both incidences.
+pub fn Sketch.add_arc_center_point(mut sk: Sketch, center: bc_math.Vec2, start: bc_math.Vec2, end: bc_math.Vec2) -> Created fails { SketchError } {
+    let r = center.dist(start)
+    if !positive(r) || !positive(center.dist(end)) || !positive(start.dist(end)) || !end.is_finite() || std.f64.abs(center.dist(end) - r) > bc_math.DIST_TOL {
+        fail SketchError { message: "invalid arc endpoints" }
+    }
+    reserve_ids(sk, 4)?
+    let ids = created()
+    let o = vertex(mut sk, mut ids, center)
+    let a = vertex(mut sk, mut ids, start)
+    let b = vertex(mut sk, mut ids, end)
+    arc_edge(mut sk, mut ids, o, a, b, r)
+    ids
+}
+
+/// Choose the arc passing through the middle point, including major arcs.
+pub fn Sketch.add_arc_three_point(mut sk: Sketch, start: bc_math.Vec2, mid: bc_math.Vec2, end: bc_math.Vec2) -> Created fails { SketchError } {
+    let o = circumcenter(start, mid, end)?
+    if mid.sub(start).cross(end.sub(start)) < 0.0 { return sk.add_arc_center_point(o, end, start)? }
+    sk.add_arc_center_point(o, start, end)?
+}
+
+/// Rounded slot between cap centers. The sides share vertices with the caps.
+pub fn Sketch.add_slot(mut sk: Sketch, p0: bc_math.Vec2, p1: bc_math.Vec2, width: f64) -> Created fails { SketchError } {
+    let r = width * 0.5
+    if !positive(r) || !positive(p0.dist(p1)) { fail SketchError { message: "invalid slot" } }
+    let n = p1.sub(p0).normalize().perp().scale(r)
+    let pts: Vec<bc_math.Vec2> = [p0.sub(n), p1.sub(n), p1.add(n), p0.add(n)]
+    validate_path(pts, true)?
+    reserve_ids(sk, 10)?
+    let ids = created()
+    let a = vertex(mut sk, mut ids, pts[0])
+    let b = vertex(mut sk, mut ids, pts[1])
+    let c = vertex(mut sk, mut ids, pts[2])
+    let d = vertex(mut sk, mut ids, pts[3])
+    let left = vertex(mut sk, mut ids, p0)
+    let right = vertex(mut sk, mut ids, p1)
+    segment(mut sk, mut ids, a, b)
+    arc_edge(mut sk, mut ids, right, b, c, r)
+    segment(mut sk, mut ids, c, d)
+    arc_edge(mut sk, mut ids, left, d, a, r)
+    ids
+}

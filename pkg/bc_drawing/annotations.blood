@@ -1,0 +1,652 @@
+/// Technical drawing annotations (dimensions, notes, balloons, GD&T feature control frames,
+/// datum symbols, BOM/revision/hole/bend tables) and polygon cross-hatching.
+namespace bc_drawing
+
+/// Kind of 2D engineering dimension callout.
+@derive(Copy, Eq, Show)
+pub enum DimKind {
+    Linear,
+    Aligned,
+    Horizontal,
+    Vertical,
+    Angular,
+    Radial,
+    Diameter,
+    Ordinate,
+    ArcLength,
+}
+
+/// Associative 2D engineering dimension on a drawing sheet (sheet-space mm).
+pub struct Dimension2D {
+    pub id: u32
+    pub kind: DimKind
+    pub view_id: u32
+    pub p1: bc_math.Vec2
+    pub p2: bc_math.Vec2
+    pub text_pos: bc_math.Vec2
+    pub value: f64
+    pub override_text: str
+    pub tol_plus: f64
+    pub tol_minus: f64
+    pub fit_code: str
+    pub prefix: str
+    pub suffix: str
+    pub dangling: bool
+}
+
+/// Free or leader-anchored drawing note (sheet-space mm).
+pub struct Note2D {
+    pub id: u32
+    pub text: str
+    pub pos: bc_math.Vec2
+    pub leader_target: Option<bc_math.Vec2>
+    pub font_mm: f64
+}
+
+/// Circular BOM item callout balloon with leader line (sheet-space mm).
+pub struct Balloon2D {
+    pub id: u32
+    pub item_number: u32
+    pub label: str
+    pub pos: bc_math.Vec2
+    pub leader_target: bc_math.Vec2
+    pub radius_mm: f64
+}
+
+/// ASME Y14.5 / ISO 1101 Geometric Dimensioning & Tolerancing feature control frame.
+pub struct GdtFrame {
+    pub id: u32
+    pub symbol: bc_standards.GdtSymbol
+    pub tolerance_mm: f64
+    pub diameter_zone: bool
+    pub datum_a: str
+    pub datum_b: str
+    pub datum_c: str
+    pub pos: bc_math.Vec2
+    pub leader_target: Option<bc_math.Vec2>
+}
+
+/// Datum feature triangle and boxed datum letter symbol (sheet-space mm).
+pub struct DatumSymbol {
+    pub id: u32
+    pub letter: str
+    pub pos: bc_math.Vec2
+    pub anchor: bc_math.Vec2
+}
+
+/// Tabular schedule on a drawing sheet (BOM / Parts List, Revision, Hole, or Bend table).
+pub struct DrawingTable {
+    pub id: u32
+    pub kind: str
+    pub title: str
+    pub origin: bc_math.Vec2
+    pub headers: Vec<str>
+    pub rows: Vec<Vec<str>>
+    pub col_widths_mm: Vec<f64>
+}
+
+// ---------------------------------------------------------------------------
+// Formatting helpers
+// ---------------------------------------------------------------------------
+
+/// Formats a numeric dimension value cleanly (up to 2 decimals, stripping trailing zeros).
+priv fn format_compact_f64(val: f64, decimals: u64) -> str {
+    let raw = std.text.fmt_f64_fixed(val, decimals)
+    if decimals == 0 { return raw }
+    // Trim trailing '0's after '.', and trailing '.' if whole number
+    let end = raw.len()
+    let has_dot = for i in 0..raw.len() {
+        if raw.byte(i) == '.' {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_dot { return raw }
+    while end > 0 && raw.byte(end - 1) == '0' {
+        end -= 1
+    }
+    if end > 0 && raw.byte(end - 1) == '.' {
+        end -= 1
+    }
+    let slice: view str = raw[0..end]
+    slice.to_owned()
+}
+
+/// Formats the rendered text string for a `Dimension2D`, including prefix, value,
+/// fit code, bilateral/unilateral tolerances, and suffix.
+pub fn Dimension2D.display_text(dim: Dimension2D) -> str {
+    if !dim.override_text.is_empty() {
+        return dim.override_text.clone()
+    }
+    let out: str = ""
+    if !dim.prefix.is_empty() {
+        out.push(dim.prefix)
+    } else if dim.kind == .Radial {
+        out.push("R")
+    } else if dim.kind == .Diameter {
+        out.push("Ø")
+    }
+
+    out.push(format_compact_f64(dim.value, 2))
+
+    if dim.kind == .Angular && dim.suffix.is_empty() {
+        out.push("°")
+    }
+    if !dim.fit_code.is_empty() {
+        out.push(" ")
+        out.push(dim.fit_code)
+    }
+    let has_tp = std.f64.abs(dim.tol_plus) > 1.0e-9
+    let has_tm = std.f64.abs(dim.tol_minus) > 1.0e-9
+    if has_tp || has_tm {
+        if bc_math.approx_f64(dim.tol_plus, dim.tol_minus, 1.0e-9) {
+            out.push(" ±")
+            out.push(format_compact_f64(std.f64.abs(dim.tol_plus), 3))
+        } else {
+            out.push(" +")
+            out.push(format_compact_f64(dim.tol_plus, 3))
+            out.push("/-")
+            out.push(format_compact_f64(std.f64.abs(dim.tol_minus), 3))
+        }
+    }
+    if !dim.suffix.is_empty() {
+        out.push(dim.suffix)
+    }
+    out
+}
+
+/// Short ASCII abbreviation for a `bc_standards.GdtSymbol` (safe for DXF & PDF Type1 fonts).
+pub fn gdt_symbol_code(sym: bc_standards.GdtSymbol) -> str {
+    match sym {
+        .Flatness => "FLAT",
+        .Straightness => "STR",
+        .Circularity => "CIRC",
+        .Cylindricity => "CYL",
+        .ProfileLine => "PROF-L",
+        .ProfileSurface => "PROF-S",
+        .Perpendicularity => "PERP",
+        .Angularity => "ANG",
+        .Parallelism => "PAR",
+        .Position => "POS",
+        .Concentricity => "CONC",
+        .Symmetry => "SYM",
+        .CircularRunout => "RUN",
+        .TotalRunout => "TRUN",
+    }
+}
+
+/// Unicode geometric characteristic symbol for SVG display of `bc_standards.GdtSymbol`.
+pub fn gdt_symbol_unicode(sym: bc_standards.GdtSymbol) -> str {
+    match sym {
+        .Flatness => "⏥",
+        .Straightness => "⏤",
+        .Circularity => "○",
+        .Cylindricity => "⌭",
+        .ProfileLine => "⌒",
+        .ProfileSurface => "⌓",
+        .Perpendicularity => "⊥",
+        .Angularity => "∠",
+        .Parallelism => "∥",
+        .Position => "⌖",
+        .Concentricity => "◎",
+        .Symmetry => "⌯",
+        .CircularRunout => "↗",
+        .TotalRunout => "⌰",
+    }
+}
+
+/// Computes total width of a `DrawingTable` in mm.
+pub fn DrawingTable.total_width_mm(tbl: DrawingTable) -> f64 {
+    let w: f64 = 0.0
+    for i in 0..tbl.col_widths_mm.len() {
+        w += tbl.col_widths_mm[i]
+    }
+    if w > 0.0 { w } else { (tbl.headers.len().to_f64()) * 25.0 }
+}
+
+// ---------------------------------------------------------------------------
+// 2D Polygon Hatching Engine (Even-Odd Scanline Clipping)
+// ---------------------------------------------------------------------------
+
+priv fn sort_f64_asc(mut xs: Vec<f64>) {
+    let n = xs.len()
+    for i in 1..n {
+        let key = xs[i]
+        let j = i
+        while j > 0 && xs[j - 1] > key {
+            xs[j] = xs[j - 1]
+            j -= 1
+        }
+        xs[j] = key
+    }
+}
+
+/// Clips parallel hatch lines at `angle_rad` and spacing `spacing_mm` against a single
+/// closed 2D polygon `outer`. Uses half-open even-odd scanline intersection so vertex
+/// crossings never double-count or leak outside concave polygons.
+pub fn generate_hatch_lines(
+    outer: [bc_math.Vec2],
+    angle_rad: f64,
+    spacing_mm: f64,
+) -> Vec<DrawLine2D> {
+    let out: Vec<DrawLine2D> = []
+    let n = outer.len()
+    if n < 3 || !std.f64.is_finite(angle_rad) || !std.f64.is_finite(spacing_mm) || spacing_mm <= 1.0e-6 {
+        return out
+    }
+
+    let (sin_a, cos_a) = std.f64.sin_cos(angle_rad)
+    let dir = bc_math.Vec2.new(cos_a, sin_a)
+    let nrm = bc_math.Vec2.new(-sin_a, cos_a)
+
+    let u_pts = Vec.with_capacity<f64>(n)
+    let v_pts = Vec.with_capacity<f64>(n)
+    let v_min = std.f64.INFINITY
+    let v_max = std.f64.NEG_INFINITY
+
+    for i in 0..n {
+        let p = outer[i]
+        let u = p.dot(dir)
+        let v = p.dot(nrm)
+        u_pts.push(u)
+        v_pts.push(v)
+        v_min = std.f64.min(v_min, v)
+        v_max = std.f64.max(v_max, v)
+    }
+
+    if v_max - v_min <= 1.0e-9 {
+        return out
+    }
+
+    let k_start = std.f64.floor(v_min / spacing_mm).to_i64() + 1
+    let k_end = std.f64.ceil(v_max / spacing_mm).to_i64() - 1
+    if k_end < k_start {
+        // Polygon thinner than one hatch step: place a single centered hatch line
+        let v_mid = 0.5 * (v_min + v_max)
+        emit_scanline_single(mut out, u_pts.view_of(), v_pts.view_of(), dir, nrm, v_mid)
+        return out
+    }
+
+    let max_lines: i64 = 50000
+    let count = k_end - k_start + 1
+    let step_k: i64 = if count > max_lines { (count / max_lines) + 1 } else { 1 }
+    let k = k_start
+    while k <= k_end {
+        let v_line = k.to_f64() * spacing_mm
+        emit_scanline_single(mut out, u_pts.view_of(), v_pts.view_of(), dir, nrm, v_line)
+        k += step_k
+    }
+    out
+}
+
+priv fn emit_scanline_single(
+    mut out: Vec<DrawLine2D>,
+    u_pts: [f64],
+    v_pts: [f64],
+    dir: bc_math.Vec2,
+    nrm: bc_math.Vec2,
+    v_line: f64,
+) {
+    let n = u_pts.len()
+    let hits: Vec<f64> = []
+    for i in 0..n {
+        let j = if i + 1 < n { i + 1 } else { 0 }
+        let va = v_pts[i]
+        let vb = v_pts[j]
+        if (va <= v_line && vb > v_line) || (vb <= v_line && va > v_line) {
+            let t = (v_line - va) / (vb - va)
+            hits.push(u_pts[i] + t * (u_pts[j] - u_pts[i]))
+        }
+    }
+    sort_f64_asc(mut hits)
+    let weight = LineStyle.Hatch.default_weight_mm()
+    let idx: u64 = 0
+    while idx + 1 < hits.len() {
+        let u0 = hits[idx]
+        let u1 = hits[idx + 1]
+        if u1 - u0 > 1.0e-6 {
+            let a = dir.scale(u0).add(nrm.scale(v_line))
+            let b = dir.scale(u1).add(nrm.scale(v_line))
+            out.push(DrawLine2D { a, b, style: .Hatch, weight_mm: weight })
+        }
+        idx += 2
+    }
+}
+
+priv fn emit_scanline_multi(
+    mut out: Vec<DrawLine2D>,
+    u_loops: Vec<Vec<f64>>,
+    v_loops: Vec<Vec<f64>>,
+    dir: bc_math.Vec2,
+    nrm: bc_math.Vec2,
+    v_line: f64,
+) {
+    let hits: Vec<f64> = []
+    for l in 0..u_loops.len() {
+        let us = u_loops[l]
+        let vs = v_loops[l]
+        let n = us.len()
+        for i in 0..n {
+            let j = if i + 1 < n { i + 1 } else { 0 }
+            let va = vs[i]
+            let vb = vs[j]
+            if (va <= v_line && vb > v_line) || (vb <= v_line && va > v_line) {
+                let t = (v_line - va) / (vb - va)
+                hits.push(us[i] + t * (us[j] - us[i]))
+            }
+        }
+    }
+    sort_f64_asc(mut hits)
+    let weight = LineStyle.Hatch.default_weight_mm()
+    let idx: u64 = 0
+    while idx + 1 < hits.len() {
+        let u0 = hits[idx]
+        let u1 = hits[idx + 1]
+        if u1 - u0 > 1.0e-6 {
+            let a = dir.scale(u0).add(nrm.scale(v_line))
+            let b = dir.scale(u1).add(nrm.scale(v_line))
+            out.push(DrawLine2D { a, b, style: .Hatch, weight_mm: weight })
+        }
+        idx += 2
+    }
+}
+
+/// Clips parallel hatch lines against multiple closed 2D polygon loops (supporting both
+/// multiple disconnected islands and interior holes via even-odd parity).
+pub fn generate_hatch_lines_multi(
+    loops: Vec<Vec<bc_math.Vec2>>,
+    angle_rad: f64,
+    spacing_mm: f64,
+) -> Vec<DrawLine2D> {
+    let out: Vec<DrawLine2D> = []
+    if loops.is_empty() || !std.f64.is_finite(angle_rad) || !std.f64.is_finite(spacing_mm) || spacing_mm <= 1.0e-6 {
+        return out
+    }
+    if loops.len() == 1 {
+        return generate_hatch_lines(loops[0].view_of(), angle_rad, spacing_mm)
+    }
+
+    let (sin_a, cos_a) = std.f64.sin_cos(angle_rad)
+    let dir = bc_math.Vec2.new(cos_a, sin_a)
+    let nrm = bc_math.Vec2.new(-sin_a, cos_a)
+
+    let v_min = std.f64.INFINITY
+    let v_max = std.f64.NEG_INFINITY
+    let u_loops: Vec<Vec<f64>> = []
+    let v_loops: Vec<Vec<f64>> = []
+
+    for l in 0..loops.len() {
+        let poly = loops[l]
+        if poly.len() < 3 { continue }
+        let us = Vec.with_capacity<f64>(poly.len())
+        let vs = Vec.with_capacity<f64>(poly.len())
+        for i in 0..poly.len() {
+            let p = poly[i]
+            let u = p.dot(dir)
+            let v = p.dot(nrm)
+            us.push(u)
+            vs.push(v)
+            v_min = std.f64.min(v_min, v)
+            v_max = std.f64.max(v_max, v)
+        }
+        u_loops.push(move us)
+        v_loops.push(move vs)
+    }
+
+    if u_loops.is_empty() || v_max - v_min <= 1.0e-9 {
+        return out
+    }
+
+    let k_start = std.f64.floor(v_min / spacing_mm).to_i64() + 1
+    let k_end = std.f64.ceil(v_max / spacing_mm).to_i64() - 1
+    let max_lines: i64 = 50000
+    let count = if k_end >= k_start { k_end - k_start + 1 } else { 0 }
+    let step_k: i64 = if count > max_lines { (count / max_lines) + 1 } else { 1 }
+
+    if k_end < k_start {
+        emit_scanline_multi(mut out, u_loops, v_loops, dir, nrm, 0.5 * (v_min + v_max))
+    } else {
+        let k = k_start
+        while k <= k_end {
+            emit_scanline_multi(mut out, u_loops, v_loops, dir, nrm, k.to_f64() * spacing_mm)
+            k += step_k
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// DrawingDoc annotation & table builders
+// ---------------------------------------------------------------------------
+
+/// Adds a 2D dimension to `sheet_id`. Automatically marks the dimension `dangling`
+/// if `view_id != 0` and no matching view exists on the target sheet.
+pub fn DrawingDoc.add_dimension(
+    mut doc: DrawingDoc,
+    sheet_id: u32,
+    kind: DimKind,
+    view_id: u32,
+    p1: bc_math.Vec2,
+    p2: bc_math.Vec2,
+    text_pos: bc_math.Vec2,
+    value: f64,
+) -> u32 {
+    let .Some(si) = doc.find_sheet_index(sheet_id) else { return 0u32 }
+    let id = alloc_doc_id(mut doc)
+    let is_dangling = view_id != 0u32 && (doc.sheets[si].find_view_index(view_id) is .None)
+    let dim = Dimension2D {
+        id,
+        kind,
+        view_id,
+        p1,
+        p2,
+        text_pos,
+        value,
+        override_text: "",
+        tol_plus: 0.0,
+        tol_minus: 0.0,
+        fit_code: "",
+        prefix: "",
+        suffix: "",
+        dangling: is_dangling,
+    }
+    doc.sheets[si].dimensions.push(move dim)
+    id
+}
+
+/// Adds a text note (with optional leader line target) to `sheet_id`.
+pub fn DrawingDoc.add_note(
+    mut doc: DrawingDoc,
+    sheet_id: u32,
+    text: str,
+    pos: bc_math.Vec2,
+    leader_target: Option<bc_math.Vec2>,
+    font_mm: f64,
+) -> u32 {
+    let .Some(si) = doc.find_sheet_index(sheet_id) else { return 0u32 }
+    let id = alloc_doc_id(mut doc)
+    let sz = if font_mm > 0.5 && std.f64.is_finite(font_mm) { font_mm } else { 3.5 }
+    let note = Note2D {
+        id,
+        text: text.clone(),
+        pos,
+        leader_target,
+        font_mm: sz,
+    }
+    doc.sheets[si].notes.push(move note)
+    id
+}
+
+/// Adds a BOM item callout balloon to `sheet_id`.
+pub fn DrawingDoc.add_balloon(
+    mut doc: DrawingDoc,
+    sheet_id: u32,
+    item_number: u32,
+    label: str,
+    pos: bc_math.Vec2,
+    leader_target: bc_math.Vec2,
+    radius_mm: f64,
+) -> u32 {
+    let .Some(si) = doc.find_sheet_index(sheet_id) else { return 0u32 }
+    let id = alloc_doc_id(mut doc)
+    let r = if radius_mm > 1.0 && std.f64.is_finite(radius_mm) { radius_mm } else { 4.5 }
+    let balloon = Balloon2D {
+        id,
+        item_number,
+        label: label.clone(),
+        pos,
+        leader_target,
+        radius_mm: r,
+    }
+    doc.sheets[si].balloons.push(move balloon)
+    id
+}
+
+/// Adds a GD&T feature control frame to `sheet_id`.
+pub fn DrawingDoc.add_gdt(
+    mut doc: DrawingDoc,
+    sheet_id: u32,
+    symbol: bc_standards.GdtSymbol,
+    tolerance_mm: f64,
+    diameter_zone: bool,
+    datum_a: str,
+    datum_b: str,
+    datum_c: str,
+    pos: bc_math.Vec2,
+    leader_target: Option<bc_math.Vec2>,
+) -> u32 {
+    let .Some(si) = doc.find_sheet_index(sheet_id) else { return 0u32 }
+    let id = alloc_doc_id(mut doc)
+    let frame = GdtFrame {
+        id,
+        symbol,
+        tolerance_mm,
+        diameter_zone,
+        datum_a: datum_a.clone(),
+        datum_b: datum_b.clone(),
+        datum_c: datum_c.clone(),
+        pos,
+        leader_target,
+    }
+    doc.sheets[si].gdt_frames.push(move frame)
+    id
+}
+
+/// Adds a datum feature symbol (triangle anchor + boxed capital letter) to `sheet_id`.
+pub fn DrawingDoc.add_datum(
+    mut doc: DrawingDoc,
+    sheet_id: u32,
+    letter: str,
+    pos: bc_math.Vec2,
+    anchor: bc_math.Vec2,
+) -> u32 {
+    let .Some(si) = doc.find_sheet_index(sheet_id) else { return 0u32 }
+    let id = alloc_doc_id(mut doc)
+    let datum = DatumSymbol {
+        id,
+        letter: letter.clone(),
+        pos,
+        anchor,
+    }
+    doc.sheets[si].datums.push(move datum)
+    id
+}
+
+/// Adds a custom table to `sheet_id`.
+pub fn DrawingDoc.add_table(
+    mut doc: DrawingDoc,
+    sheet_id: u32,
+    kind: str,
+    title: str,
+    origin: bc_math.Vec2,
+    headers: Vec<str>,
+    rows: Vec<Vec<str>>,
+    col_widths_mm: Vec<f64>,
+) -> u32 {
+    let .Some(si) = doc.find_sheet_index(sheet_id) else { return 0u32 }
+    let id = alloc_doc_id(mut doc)
+    let tbl = DrawingTable {
+        id,
+        kind: kind.clone(),
+        title: title.clone(),
+        origin,
+        headers: headers.clone(),
+        rows: rows.clone(),
+        col_widths_mm: col_widths_mm.clone(),
+    }
+    doc.sheets[si].tables.push(move tbl)
+    id
+}
+
+/// Adds a standard Parts List / Bill of Materials (BOM) table to `sheet_id`.
+pub fn DrawingDoc.add_bom_table(
+    mut doc: DrawingDoc,
+    sheet_id: u32,
+    origin: bc_math.Vec2,
+    rows: Vec<Vec<str>>,
+) -> u32 {
+    doc.add_table(
+        sheet_id,
+        "bom",
+        "PARTS LIST",
+        origin,
+        ["ITEM", "PART NO.", "DESCRIPTION", "MATERIAL", "QTY"],
+        rows,
+        [14.0, 34.0, 56.0, 32.0, 14.0],
+    )
+}
+
+/// Adds a standard Revision History table to `sheet_id`.
+pub fn DrawingDoc.add_revision_table(
+    mut doc: DrawingDoc,
+    sheet_id: u32,
+    origin: bc_math.Vec2,
+    rows: Vec<Vec<str>>,
+) -> u32 {
+    doc.add_table(
+        sheet_id,
+        "revision",
+        "REVISION HISTORY",
+        origin,
+        ["REV", "DESCRIPTION", "DATE", "APPROVED"],
+        rows,
+        [14.0, 68.0, 26.0, 26.0],
+    )
+}
+
+/// Adds a standard Hole Schedule table to `sheet_id`.
+pub fn DrawingDoc.add_hole_table(
+    mut doc: DrawingDoc,
+    sheet_id: u32,
+    origin: bc_math.Vec2,
+    rows: Vec<Vec<str>>,
+) -> u32 {
+    doc.add_table(
+        sheet_id,
+        "hole",
+        "HOLE TABLE",
+        origin,
+        ["TAG", "X (mm)", "Y (mm)", "SIZE", "DEPTH"],
+        rows,
+        [14.0, 24.0, 24.0, 32.0, 24.0],
+    )
+}
+
+/// Adds a standard Sheet-Metal Bend table to `sheet_id`.
+pub fn DrawingDoc.add_bend_table(
+    mut doc: DrawingDoc,
+    sheet_id: u32,
+    origin: bc_math.Vec2,
+    rows: Vec<Vec<str>>,
+) -> u32 {
+    doc.add_table(
+        sheet_id,
+        "bend",
+        "BEND TABLE",
+        origin,
+        ["TAG", "DIR", "ANGLE", "RADIUS", "K-FACTOR"],
+        rows,
+        [14.0, 20.0, 24.0, 24.0, 24.0],
+    )
+}

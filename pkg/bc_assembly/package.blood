@@ -1,0 +1,9 @@
+Package {
+    name: "bc_assembly"
+    caps: []
+    deps: [
+        Dep { name: "bc_math", source: .Path { path: "../bc_math" } }
+        Dep { name: "bc_geom", source: .Path { path: "../bc_geom" } }
+        Dep { name: "bc_color", source: .Path { path: "../bc_color" } }
+    ]
+}

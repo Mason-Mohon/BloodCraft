@@ -1,0 +1,1018 @@
+/// Multibody rigid-body dynamics and RK4 motion study integrator.
+namespace bc_assembly
+
+/// Physical state of one rigid body in SI units (kg, m, s, rad).
+@derive(Copy, Eq, Show)
+pub struct RigidBodyState {
+    pub occ_id: u64
+    pub mass_kg: f64
+    pub inertia_diag: bc_math.Vec3
+    pub pos: bc_math.Vec3
+    pub vel: bc_math.Vec3
+    pub orient: bc_math.Quat
+    pub omega: bc_math.Vec3
+    pub grounded: bool
+}
+
+/// External force, torque, and viscous damping applied to one occurrence.
+@derive(Copy, Eq, Show)
+pub struct ForceLoad {
+    pub occ_id: u64
+    pub force_n: bc_math.Vec3
+    pub torque_nm: bc_math.Vec3
+    pub damping: f64
+}
+
+/// Optional linear or torsional spring-damper attached to one joint.
+@derive(Copy, Eq, Show)
+pub struct JointSpring {
+    pub joint_id: u64
+    pub stiffness: f64
+    pub damping: f64
+}
+
+/// Recorded state snapshot at one simulation time step.
+pub struct MotionKeyframe {
+    pub time_s: f64
+    pub joint_values: Vec<(u64, f64)>
+    pub positions: Vec<(u64, bc_math.Vec3)>
+}
+
+/// Output timeline, total mechanical energy trace, and contact event count.
+pub struct MotionStudyResult {
+    pub frames: Vec<MotionKeyframe>
+    pub energy_j: Vec<f64>
+    pub contact_events: u64
+}
+
+/// Converts a 3x3 proper rotation matrix into a unit quaternion (Shepperd method).
+pub fn mat3_to_quat(m: bc_math.Mat3) -> bc_math.Quat {
+    let tr = m.m00 + m.m11 + m.m22
+    if tr > 0.0 {
+        let s = std.f64.sqrt(tr + 1.0) * 2.0
+        bc_math.Quat {
+            x: (m.m21 - m.m12) / s
+            y: (m.m02 - m.m20) / s
+            z: (m.m10 - m.m01) / s
+            w: 0.25 * s
+        }.normalize()
+    } else if m.m00 > m.m11 && m.m00 > m.m22 {
+        let s = std.f64.sqrt(1.0 + m.m00 - m.m11 - m.m22) * 2.0
+        bc_math.Quat {
+            x: 0.25 * s
+            y: (m.m01 + m.m10) / s
+            z: (m.m02 + m.m20) / s
+            w: (m.m21 - m.m12) / s
+        }.normalize()
+    } else if m.m11 > m.m22 {
+        let s = std.f64.sqrt(1.0 + m.m11 - m.m00 - m.m22) * 2.0
+        bc_math.Quat {
+            x: (m.m01 + m.m10) / s
+            y: 0.25 * s
+            z: (m.m12 + m.m21) / s
+            w: (m.m02 - m.m20) / s
+        }.normalize()
+    } else {
+        let s = std.f64.sqrt(1.0 + m.m22 - m.m00 - m.m11) * 2.0
+        bc_math.Quat {
+            x: (m.m02 + m.m20) / s
+            y: (m.m12 + m.m21) / s
+            z: 0.25 * s
+            w: (m.m10 - m.m01) / s
+        }.normalize()
+    }
+}
+
+/// Computes diagonal box inertia tensor (kg*m^2) for a component AABB in millimetres.
+priv fn component_inertia_diag_si(mass_kg: f64, aabb: bc_math.Aabb3) -> bc_math.Vec3 {
+    let min_i = 1.0e-6
+    if aabb.is_empty() {
+        return bc_math.Vec3.new(min_i, min_i, min_i)
+    }
+    let sz = aabb.size().scale(1.0e-3)
+    let ix = std.f64.max((mass_kg / 12.0) * (sz.y * sz.y + sz.z * sz.z), min_i)
+    let iy = std.f64.max((mass_kg / 12.0) * (sz.x * sz.x + sz.z * sz.z), min_i)
+    let iz = std.f64.max((mass_kg / 12.0) * (sz.x * sz.x + sz.y * sz.y), min_i)
+    bc_math.Vec3.new(ix, iy, iz)
+}
+
+/// Builds initial SI `RigidBodyState` entries for all active occurrences in `asm`.
+pub fn build_rigid_body_states(asm: Assembly) -> Vec<RigidBodyState> {
+    let out: Vec<RigidBodyState> = []
+    for i in 0..asm.occurrences.len() {
+        if is_occ_effectively_suppressed(asm, i) { continue }
+        let occ = asm.occurrences[i]
+        let mass_kg = 1.0
+        let aabb = bc_math.Aabb3.empty()
+        if asm.component_index(occ.component_id) is .Some(cidx) {
+            let comp = asm.components[cidx]
+            let mg = resolve_component_mass_g(comp)
+            mass_kg = if mg > 0.0 { std.f64.max(mg * 1.0e-3, 1.0e-6) } else { 1.0 }
+            aabb = comp.aabb
+        }
+        let com_local = if aabb.is_empty() { bc_math.Vec3.zero() } else { aabb.center() }
+        let pos_m = occ.world_transform.transform_point(com_local).scale(1.0e-3)
+        let orient = mat3_to_quat(occ.world_transform.upper_mat3())
+        let inertia_diag = component_inertia_diag_si(mass_kg, aabb)
+        out.push(RigidBodyState {
+            occ_id: occ.id
+            mass_kg
+            inertia_diag
+            pos: pos_m
+            vel: bc_math.Vec3.zero()
+            orient
+            omega: bc_math.Vec3.zero()
+            grounded: occ.grounded
+        })
+    }
+    out
+}
+
+/// Computes world-space rotational kinetic energy `0.5 * omega . (I_world * omega)`.
+priv fn rigid_body_rot_energy(body: RigidBodyState) -> f64 {
+    let r = body.orient.to_mat3()
+    let omega_local = r.transpose().mul_vec(body.omega)
+    let iw_local = body.inertia_diag.mul_elem(omega_local)
+    0.5 * omega_local.dot(iw_local)
+}
+
+/// Computes total mechanical energy (kinetic plus gravitational potential) of one rigid body.
+pub fn rigid_body_energy(body: RigidBodyState, gravity: bc_math.Vec3) -> f64 {
+    if body.grounded { return 0.0 }
+    let t_lin = 0.5 * body.mass_kg * body.vel.len_sq()
+    let t_rot = rigid_body_rot_energy(body)
+    let v_grav = -body.mass_kg * gravity.dot(body.pos)
+    t_lin + t_rot + v_grav
+}
+
+/// Derivative of a 6-DOF rigid body state `(dpos, dvel, dorient, domega)`.
+priv struct RigidBodyDeriv {
+    priv dpos: bc_math.Vec3
+    priv dvel: bc_math.Vec3
+    priv dorient: bc_math.Quat
+    priv domega: bc_math.Vec3
+}
+
+/// Evaluates time derivatives for a free 6-DOF rigid body.
+priv fn eval_rigid_body_deriv(
+    body: RigidBodyState,
+    gravity: bc_math.Vec3,
+    load: ForceLoad,
+) -> RigidBodyDeriv {
+    let inv_m = 1.0 / std.f64.max(body.mass_kg, 1.0e-9)
+    let net_force = load.force_n.sub(body.vel.scale(load.damping))
+    let accel = gravity.add(net_force.scale(inv_m))
+
+    let r = body.orient.to_mat3()
+    let rt = r.transpose()
+    let omega_loc = rt.mul_vec(body.omega)
+    let torque_net = load.torque_nm.sub(body.omega.scale(load.damping))
+    let tau_loc = rt.mul_vec(torque_net)
+    let l_loc = body.inertia_diag.mul_elem(omega_loc)
+    let gyro_loc = omega_loc.cross(l_loc)
+    let rhs_loc = tau_loc.sub(gyro_loc)
+    let alpha_loc = bc_math.Vec3.new(
+        rhs_loc.x / std.f64.max(body.inertia_diag.x, 1.0e-9),
+        rhs_loc.y / std.f64.max(body.inertia_diag.y, 1.0e-9),
+        rhs_loc.z / std.f64.max(body.inertia_diag.z, 1.0e-9),
+    )
+    let alpha_world = r.mul_vec(alpha_loc)
+
+    let wq = bc_math.Quat { x: body.omega.x, y: body.omega.y, z: body.omega.z, w: 0.0 }
+    let dq_raw = wq.mul(body.orient)
+    let dorient = bc_math.Quat {
+        x: 0.5 * dq_raw.x
+        y: 0.5 * dq_raw.y
+        z: 0.5 * dq_raw.z
+        w: 0.5 * dq_raw.w
+    }
+
+    RigidBodyDeriv {
+        dpos: body.vel
+        dvel: accel
+        dorient
+        domega: alpha_world
+    }
+}
+
+/// Advances `body` by `scale * deriv` for intermediate RK4 stages.
+priv fn add_rigid_body_deriv(body: RigidBodyState, d: RigidBodyDeriv, scale: f64) -> RigidBodyState {
+    let q = bc_math.Quat {
+        x: body.orient.x + d.dorient.x * scale
+        y: body.orient.y + d.dorient.y * scale
+        z: body.orient.z + d.dorient.z * scale
+        w: body.orient.w + d.dorient.w * scale
+    }.normalize()
+    RigidBodyState {
+        occ_id: body.occ_id
+        mass_kg: body.mass_kg
+        inertia_diag: body.inertia_diag
+        pos: body.pos.add(d.dpos.scale(scale))
+        vel: body.vel.add(d.dvel.scale(scale))
+        orient: q
+        omega: body.omega.add(d.domega.scale(scale))
+        grounded: body.grounded
+    }
+}
+
+/// Integrates one free 6-DOF rigid body forward by `dt` seconds with 4th-order Runge-Kutta.
+pub fn rk4_step_rigid_body(
+    body: RigidBodyState,
+    gravity: bc_math.Vec3,
+    load: ForceLoad,
+    dt: f64,
+) -> RigidBodyState {
+    if body.grounded || dt <= 0.0 {
+        return body
+    }
+    let k1 = eval_rigid_body_deriv(body, gravity, load)
+    let k2 = eval_rigid_body_deriv(add_rigid_body_deriv(body, k1, 0.5 * dt), gravity, load)
+    let k3 = eval_rigid_body_deriv(add_rigid_body_deriv(body, k2, 0.5 * dt), gravity, load)
+    let k4 = eval_rigid_body_deriv(add_rigid_body_deriv(body, k3, dt), gravity, load)
+
+    let c = dt / 6.0
+    let dp = k1.dpos.add(k2.dpos.scale(2.0)).add(k3.dpos.scale(2.0)).add(k4.dpos).scale(c)
+    let dv = k1.dvel.add(k2.dvel.scale(2.0)).add(k3.dvel.scale(2.0)).add(k4.dvel).scale(c)
+    let dw = k1.domega.add(k2.domega.scale(2.0)).add(k3.domega.scale(2.0)).add(k4.domega).scale(c)
+    let q = bc_math.Quat {
+        x: body.orient.x + (k1.dorient.x + 2.0 * k2.dorient.x + 2.0 * k3.dorient.x + k4.dorient.x) * c
+        y: body.orient.y + (k1.dorient.y + 2.0 * k2.dorient.y + 2.0 * k3.dorient.y + k4.dorient.y) * c
+        z: body.orient.z + (k1.dorient.z + 2.0 * k2.dorient.z + 2.0 * k3.dorient.z + k4.dorient.z) * c
+        w: body.orient.w + (k1.dorient.w + 2.0 * k2.dorient.w + 2.0 * k3.dorient.w + k4.dorient.w) * c
+    }.normalize()
+
+    RigidBodyState {
+        occ_id: body.occ_id
+        mass_kg: body.mass_kg
+        inertia_diag: body.inertia_diag
+        pos: body.pos.add(dp)
+        vel: body.vel.add(dv)
+        orient: q
+        omega: body.omega.add(dw)
+        grounded: false
+    }
+}
+
+/// Internal generalized-coordinate state for one dynamic joint.
+@derive(Copy)
+priv struct JointDynEntry {
+    priv joint_idx: u64
+    priv base_occ_idx: u64
+    priv move_occ_idx: u64
+    priv forward: bool
+    priv mass_kg: f64
+    priv inertia_diag: bc_math.Vec3
+    priv com_local_mm: bc_math.Vec3
+    priv q1: f64
+    priv qd1: f64
+    priv q2: f64
+    priv qd2: f64
+    priv spring_k: f64
+    priv spring_c: f64
+}
+
+/// Sums all `ForceLoad` entries acting on `occ_id`.
+priv fn combined_load_for(loads: [ForceLoad], occ_id: u64) -> ForceLoad {
+    let f = bc_math.Vec3.zero()
+    let tau = bc_math.Vec3.zero()
+    let damp = 0.0
+    for i in 0..loads.len() {
+        if loads[i].occ_id == occ_id {
+            f = f.add(loads[i].force_n)
+            tau = tau.add(loads[i].torque_nm)
+            damp += loads[i].damping
+        }
+    }
+    ForceLoad { occ_id, force_n: f, torque_nm: tau, damping: damp }
+}
+
+/// Finds spring parameters for `joint_id`, or zero when absent.
+priv fn find_spring_for(springs: [JointSpring], joint_id: u64) -> (f64, f64) {
+    let k = 0.0
+    let c = 0.0
+    for i in 0..springs.len() {
+        if springs[i].joint_id == joint_id {
+            k += springs[i].stiffness
+            c += springs[i].damping
+        }
+    }
+    (k, c)
+}
+
+/// Computes world transform of the moving body at joint coordinates `(q1_si, q2_si)`.
+priv fn eval_joint_world_b(
+    j_orig: Joint,
+    w_base: bc_math.Mat4,
+    forward: bool,
+    q1_si: f64,
+    q2_si: f64,
+) -> bc_math.Mat4 {
+    let j_tmp = j_orig.clone()
+    // Disable limit clamping inside intermediate RK4 stages so derivatives stay smooth.
+    j_tmp.limits = JointLimits.unbounded()
+    match j_orig.kind {
+        .Slider => {
+            j_tmp.value = q1_si * 1000.0
+            j_tmp.secondary_value = 0.0
+        }
+        .Cylindrical => {
+            j_tmp.value = q1_si * 1000.0
+            j_tmp.secondary_value = q2_si
+        }
+        .PinSlot => {
+            j_tmp.value = q1_si * 1000.0
+            j_tmp.secondary_value = q2_si
+        }
+        .Planar => {
+            j_tmp.value = q1_si * 1000.0
+            j_tmp.secondary_value = q2_si * 1000.0
+        }
+        .Revolute => {
+            j_tmp.value = q1_si
+            j_tmp.secondary_value = 0.0
+        }
+        .Ball => {
+            j_tmp.value = q1_si
+            j_tmp.secondary_value = q2_si
+        }
+        .Rigid => {
+            j_tmp.value = 0.0
+            j_tmp.secondary_value = 0.0
+        }
+    }
+    let tab = joint_transform(j_tmp)
+    if forward {
+        w_base.mul(tab)
+    } else {
+        w_base.mul(se3_inverse(tab))
+    }
+}
+
+/// Evaluates effective inertia and generalized accelerations `(qdd1, qdd2)` for one joint.
+priv fn eval_joint_accel(
+    entry: JointDynEntry,
+    j: Joint,
+    w_base: bc_math.Mat4,
+    gravity: bc_math.Vec3,
+    load: ForceLoad,
+    q1: f64,
+    qd1: f64,
+    q2: f64,
+    qd2: f64,
+) -> (f64, f64) {
+    let m = entry.mass_kg
+    let damp_total = load.damping + entry.spring_c
+    let base_axis = if entry.forward { j.axis_a } else { j.axis_b }
+    let base_origin = if entry.forward { j.origin_a } else { j.origin_b }
+    let a_hat = w_base.transform_vector(base_axis).normalize()
+    let pivot_m = w_base.transform_point(base_origin).scale(1.0e-3)
+    let w_move = eval_joint_world_b(j, w_base, entry.forward, q1, q2)
+    let com_m = w_move.transform_point(entry.com_local_mm).scale(1.0e-3)
+    let r_m = com_m.sub(pivot_m)
+
+    match j.kind {
+        .Rigid => (0.0, 0.0)
+        .Revolute => {
+            let sign = if entry.forward { 1.0 } else { -1.0 }
+            let eff_axis = a_hat.scale(sign)
+            let a_loc = w_move.upper_mat3().transpose().mul_vec(eff_axis)
+            let i_com = entry.inertia_diag.x * a_loc.x * a_loc.x
+                + entry.inertia_diag.y * a_loc.y * a_loc.y
+                + entry.inertia_diag.z * a_loc.z * a_loc.z
+            let r_perp = r_m.reject_from(eff_axis)
+            let i_eff = std.f64.max(i_com + m * r_perp.len_sq(), 1.0e-6)
+            let tau_g = r_m.cross(gravity.scale(m)).dot(eff_axis)
+            let tau_ext = r_m.cross(load.force_n).dot(eff_axis) + load.torque_nm.dot(eff_axis)
+            let tau_sp = -entry.spring_k * (q1 - j.limits.rest_val)
+            let tau_d = -damp_total * qd1
+            ((tau_g + tau_ext + tau_sp + tau_d) / i_eff, 0.0)
+        }
+        .Slider => {
+            let sign = if entry.forward { 1.0 } else { -1.0 }
+            let eff_axis = a_hat.scale(sign)
+            let rest_m = j.limits.rest_val * 1.0e-3
+            let f_g = m * gravity.dot(eff_axis)
+            let f_ext = load.force_n.dot(eff_axis)
+            let f_sp = -entry.spring_k * (q1 - rest_m)
+            let f_d = -damp_total * qd1
+            ((f_g + f_ext + f_sp + f_d) / std.f64.max(m, 1.0e-6), 0.0)
+        }
+        .Cylindrical => {
+            let sign = if entry.forward { 1.0 } else { -1.0 }
+            let eff_axis = a_hat.scale(sign)
+            let rest_m = j.limits.rest_val * 1.0e-3
+            let f_g = m * gravity.dot(eff_axis)
+            let f_ext = load.force_n.dot(eff_axis)
+            let f_sp = -entry.spring_k * (q1 - rest_m)
+            let f_d = -damp_total * qd1
+            let qdd1 = (f_g + f_ext + f_sp + f_d) / std.f64.max(m, 1.0e-6)
+
+            let a_loc = w_move.upper_mat3().transpose().mul_vec(eff_axis)
+            let i_com = entry.inertia_diag.x * a_loc.x * a_loc.x
+                + entry.inertia_diag.y * a_loc.y * a_loc.y
+                + entry.inertia_diag.z * a_loc.z * a_loc.z
+            let r_perp = r_m.reject_from(eff_axis)
+            let i_eff = std.f64.max(i_com + m * r_perp.len_sq(), 1.0e-6)
+            let tau_g = r_m.cross(gravity.scale(m)).dot(eff_axis)
+            let tau_ext = r_m.cross(load.force_n).dot(eff_axis) + load.torque_nm.dot(eff_axis)
+            let tau_d = -damp_total * qd2
+            let qdd2 = (tau_g + tau_ext + tau_d) / i_eff
+            (qdd1, qdd2)
+        }
+        .PinSlot => {
+            let sign = if entry.forward { 1.0 } else { -1.0 }
+            let slot_axis = a_hat.scale(sign)
+            let (xa_loc, _) = base_axis.normalize().orthogonal_basis()
+            let pin_axis = w_base.transform_vector(xa_loc).normalize().scale(sign)
+            let rest_m = j.limits.rest_val * 1.0e-3
+            let f_g = m * gravity.dot(slot_axis)
+            let f_ext = load.force_n.dot(slot_axis)
+            let f_sp = -entry.spring_k * (q1 - rest_m)
+            let f_d = -damp_total * qd1
+            let qdd1 = (f_g + f_ext + f_sp + f_d) / std.f64.max(m, 1.0e-6)
+
+            let p_loc = w_move.upper_mat3().transpose().mul_vec(pin_axis)
+            let i_com = entry.inertia_diag.x * p_loc.x * p_loc.x
+                + entry.inertia_diag.y * p_loc.y * p_loc.y
+                + entry.inertia_diag.z * p_loc.z * p_loc.z
+            let r_perp = r_m.reject_from(pin_axis)
+            let i_eff = std.f64.max(i_com + m * r_perp.len_sq(), 1.0e-6)
+            let tau_g = r_m.cross(gravity.scale(m)).dot(pin_axis)
+            let tau_ext = r_m.cross(load.force_n).dot(pin_axis) + load.torque_nm.dot(pin_axis)
+            let tau_d = -damp_total * qd2
+            let qdd2 = (tau_g + tau_ext + tau_d) / i_eff
+            (qdd1, qdd2)
+        }
+        .Planar => {
+            let sign = if entry.forward { 1.0 } else { -1.0 }
+            let (u_loc, v_loc) = base_axis.normalize().orthogonal_basis()
+            let u_axis = w_base.transform_vector(u_loc).normalize().scale(sign)
+            let v_axis = w_base.transform_vector(v_loc).normalize().scale(sign)
+            let rest_m = j.limits.rest_val * 1.0e-3
+            let inv_m = 1.0 / std.f64.max(m, 1.0e-6)
+            let qdd1 = (m * gravity.dot(u_axis) + load.force_n.dot(u_axis)
+                - entry.spring_k * (q1 - rest_m) - damp_total * qd1) * inv_m
+            let qdd2 = (m * gravity.dot(v_axis) + load.force_n.dot(v_axis)
+                - entry.spring_k * q2 - damp_total * qd2) * inv_m
+            (qdd1, qdd2)
+        }
+        .Ball => {
+            let sign = if entry.forward { 1.0 } else { -1.0 }
+            let (u_loc, v_loc) = base_axis.normalize().orthogonal_basis()
+            let u_axis = w_base.transform_vector(u_loc).normalize().scale(sign)
+            let v_axis = w_base.transform_vector(v_loc).normalize().scale(sign)
+
+            let ul = w_move.upper_mat3().transpose().mul_vec(u_axis)
+            let i_u = std.f64.max(
+                entry.inertia_diag.x * ul.x * ul.x + entry.inertia_diag.y * ul.y * ul.y
+                    + entry.inertia_diag.z * ul.z * ul.z + m * r_m.reject_from(u_axis).len_sq(),
+                1.0e-6,
+            )
+            let vl = w_move.upper_mat3().transpose().mul_vec(v_axis)
+            let i_v = std.f64.max(
+                entry.inertia_diag.x * vl.x * vl.x + entry.inertia_diag.y * vl.y * vl.y
+                    + entry.inertia_diag.z * vl.z * vl.z + m * r_m.reject_from(v_axis).len_sq(),
+                1.0e-6,
+            )
+            let qdd1 = (r_m.cross(gravity.scale(m)).dot(u_axis)
+                + r_m.cross(load.force_n).dot(u_axis) + load.torque_nm.dot(u_axis)
+                - entry.spring_k * (q1 - j.limits.rest_val) - damp_total * qd1) / i_u
+            let qdd2 = (r_m.cross(gravity.scale(m)).dot(v_axis)
+                + r_m.cross(load.force_n).dot(v_axis) + load.torque_nm.dot(v_axis)
+                - entry.spring_k * q2 - damp_total * qd2) / i_v
+            (qdd1, qdd2)
+        }
+    }
+}
+
+/// Computes mechanical energy (kinetic + gravitational + spring) for one dynamic joint body.
+priv fn eval_joint_energy(
+    entry: JointDynEntry,
+    j: Joint,
+    w_base: bc_math.Mat4,
+    gravity: bc_math.Vec3,
+) -> f64 {
+    let m = entry.mass_kg
+    let base_axis = if entry.forward { j.axis_a } else { j.axis_b }
+    let base_origin = if entry.forward { j.origin_a } else { j.origin_b }
+    let a_hat = w_base.transform_vector(base_axis).normalize()
+    let pivot_m = w_base.transform_point(base_origin).scale(1.0e-3)
+    let w_move = eval_joint_world_b(j, w_base, entry.forward, entry.q1, entry.q2)
+    let com_m = w_move.transform_point(entry.com_local_mm).scale(1.0e-3)
+    let r_m = com_m.sub(pivot_m)
+    let v_grav = -m * gravity.dot(com_m)
+
+    match j.kind {
+        .Rigid => v_grav
+        .Revolute => {
+            let sign = if entry.forward { 1.0 } else { -1.0 }
+            let eff_axis = a_hat.scale(sign)
+            let a_loc = w_move.upper_mat3().transpose().mul_vec(eff_axis)
+            let i_com = entry.inertia_diag.x * a_loc.x * a_loc.x
+                + entry.inertia_diag.y * a_loc.y * a_loc.y
+                + entry.inertia_diag.z * a_loc.z * a_loc.z
+            let i_eff = std.f64.max(i_com + m * r_m.reject_from(eff_axis).len_sq(), 1.0e-6)
+            let t_kin = 0.5 * i_eff * entry.qd1 * entry.qd1
+            let dq = entry.q1 - j.limits.rest_val
+            let v_sp = 0.5 * entry.spring_k * dq * dq
+            t_kin + v_grav + v_sp
+        }
+        .Slider => {
+            let t_kin = 0.5 * m * entry.qd1 * entry.qd1
+            let dq = entry.q1 - j.limits.rest_val * 1.0e-3
+            let v_sp = 0.5 * entry.spring_k * dq * dq
+            t_kin + v_grav + v_sp
+        }
+        .Cylindrical => {
+            let sign = if entry.forward { 1.0 } else { -1.0 }
+            let eff_axis = a_hat.scale(sign)
+            let a_loc = w_move.upper_mat3().transpose().mul_vec(eff_axis)
+            let i_com = entry.inertia_diag.x * a_loc.x * a_loc.x
+                + entry.inertia_diag.y * a_loc.y * a_loc.y
+                + entry.inertia_diag.z * a_loc.z * a_loc.z
+            let i_eff = std.f64.max(i_com + m * r_m.reject_from(eff_axis).len_sq(), 1.0e-6)
+            let t_kin = 0.5 * m * entry.qd1 * entry.qd1 + 0.5 * i_eff * entry.qd2 * entry.qd2
+            let dq = entry.q1 - j.limits.rest_val * 1.0e-3
+            let v_sp = 0.5 * entry.spring_k * dq * dq
+            t_kin + v_grav + v_sp
+        }
+        .PinSlot => {
+            let sign = if entry.forward { 1.0 } else { -1.0 }
+            let (xa_loc, _) = base_axis.normalize().orthogonal_basis()
+            let pin_axis = w_base.transform_vector(xa_loc).normalize().scale(sign)
+            let p_loc = w_move.upper_mat3().transpose().mul_vec(pin_axis)
+            let i_com = entry.inertia_diag.x * p_loc.x * p_loc.x
+                + entry.inertia_diag.y * p_loc.y * p_loc.y
+                + entry.inertia_diag.z * p_loc.z * p_loc.z
+            let i_eff = std.f64.max(i_com + m * r_m.reject_from(pin_axis).len_sq(), 1.0e-6)
+            let t_kin = 0.5 * m * entry.qd1 * entry.qd1 + 0.5 * i_eff * entry.qd2 * entry.qd2
+            let dq = entry.q1 - j.limits.rest_val * 1.0e-3
+            let v_sp = 0.5 * entry.spring_k * dq * dq
+            t_kin + v_grav + v_sp
+        }
+        .Planar => {
+            let t_kin = 0.5 * m * (entry.qd1 * entry.qd1 + entry.qd2 * entry.qd2)
+            let dq1 = entry.q1 - j.limits.rest_val * 1.0e-3
+            let v_sp = 0.5 * entry.spring_k * (dq1 * dq1 + entry.q2 * entry.q2)
+            t_kin + v_grav + v_sp
+        }
+        .Ball => {
+            let sign = if entry.forward { 1.0 } else { -1.0 }
+            let (u_loc, v_loc) = base_axis.normalize().orthogonal_basis()
+            let u_axis = w_base.transform_vector(u_loc).normalize().scale(sign)
+            let v_axis = w_base.transform_vector(v_loc).normalize().scale(sign)
+            let ul = w_move.upper_mat3().transpose().mul_vec(u_axis)
+            let i_u = std.f64.max(
+                entry.inertia_diag.x * ul.x * ul.x + entry.inertia_diag.y * ul.y * ul.y
+                    + entry.inertia_diag.z * ul.z * ul.z + m * r_m.reject_from(u_axis).len_sq(),
+                1.0e-6,
+            )
+            let vl = w_move.upper_mat3().transpose().mul_vec(v_axis)
+            let i_v = std.f64.max(
+                entry.inertia_diag.x * vl.x * vl.x + entry.inertia_diag.y * vl.y * vl.y
+                    + entry.inertia_diag.z * vl.z * vl.z + m * r_m.reject_from(v_axis).len_sq(),
+                1.0e-6,
+            )
+            let t_kin = 0.5 * i_u * entry.qd1 * entry.qd1 + 0.5 * i_v * entry.qd2 * entry.qd2
+            let dq1 = entry.q1 - j.limits.rest_val
+            let v_sp = 0.5 * entry.spring_k * (dq1 * dq1 + entry.q2 * entry.q2)
+            t_kin + v_grav + v_sp
+        }
+    }
+}
+
+/// Integrates one joint generalized-coordinate entry by `dt` using RK4 and enforces limits.
+priv fn rk4_step_joint_entry(
+    mut entry: JointDynEntry,
+    j: Joint,
+    w_base: bc_math.Mat4,
+    gravity: bc_math.Vec3,
+    load: ForceLoad,
+    dt: f64,
+) -> u64 {
+    if j.kind == .Rigid || dt <= 0.0 {
+        return 0u64
+    }
+    let q1 = entry.q1
+    let v1 = entry.qd1
+    let q2 = entry.q2
+    let v2 = entry.qd2
+
+    let (a1_1, a2_1) = eval_joint_accel(entry, j, w_base, gravity, load, q1, v1, q2, v2)
+
+    let q1_2 = q1 + 0.5 * dt * v1
+    let v1_2 = v1 + 0.5 * dt * a1_1
+    let q2_2 = q2 + 0.5 * dt * v2
+    let v2_2 = v2 + 0.5 * dt * a2_1
+    let (a1_2, a2_2) = eval_joint_accel(entry, j, w_base, gravity, load, q1_2, v1_2, q2_2, v2_2)
+
+    let q1_3 = q1 + 0.5 * dt * v1_2
+    let v1_3 = v1 + 0.5 * dt * a1_2
+    let q2_3 = q2 + 0.5 * dt * v2_2
+    let v2_3 = v2 + 0.5 * dt * a2_2
+    let (a1_3, a2_3) = eval_joint_accel(entry, j, w_base, gravity, load, q1_3, v1_3, q2_3, v2_3)
+
+    let q1_4 = q1 + dt * v1_3
+    let v1_4 = v1 + dt * a1_3
+    let q2_4 = q2 + dt * v2_3
+    let v2_4 = v2 + dt * a2_3
+    let (a1_4, a2_4) = eval_joint_accel(entry, j, w_base, gravity, load, q1_4, v1_4, q2_4, v2_4)
+
+    let c = dt / 6.0
+    let nq1 = q1 + (v1 + 2.0 * v1_2 + 2.0 * v1_3 + v1_4) * c
+    let nv1 = v1 + (a1_1 + 2.0 * a1_2 + 2.0 * a1_3 + a1_4) * c
+    let nq2 = q2 + (v2 + 2.0 * v2_2 + 2.0 * v2_3 + v2_4) * c
+    let nv2 = v2 + (a2_1 + 2.0 * a2_2 + 2.0 * a2_3 + a2_4) * c
+
+    // Enforce joint limits with hard stop velocity zeroing.
+    let hits: u64 = 0
+    let lim = j.limits
+    match j.kind {
+        .Revolute => {
+            let (cq1, did1) = clamp_angle_bounds(lim, nq1)
+            if did1 {
+                if (cq1 > nq1 && nv1 < 0.0) || (cq1 < nq1 && nv1 > 0.0) { nv1 = 0.0 }
+                nq1 = cq1
+                hits += 1
+            }
+        }
+        .Slider => {
+            let (cq1_mm, did1) = clamp_linear_bounds(lim, nq1 * 1000.0)
+            if did1 {
+                let cq1 = cq1_mm * 1.0e-3
+                if (cq1 > nq1 && nv1 < 0.0) || (cq1 < nq1 && nv1 > 0.0) { nv1 = 0.0 }
+                nq1 = cq1
+                hits += 1
+            }
+        }
+        .Cylindrical | .PinSlot => {
+            let (cq1_mm, did1) = clamp_linear_bounds(lim, nq1 * 1000.0)
+            if did1 {
+                let cq1 = cq1_mm * 1.0e-3
+                if (cq1 > nq1 && nv1 < 0.0) || (cq1 < nq1 && nv1 > 0.0) { nv1 = 0.0 }
+                nq1 = cq1
+                hits += 1
+            }
+            let (cq2, did2) = clamp_rot_bounds(lim, nq2)
+            if did2 {
+                if (cq2 > nq2 && nv2 < 0.0) || (cq2 < nq2 && nv2 > 0.0) { nv2 = 0.0 }
+                nq2 = cq2
+                hits += 1
+            }
+        }
+        .Planar => {
+            let (cq1_mm, did1) = clamp_linear_bounds(lim, nq1 * 1000.0)
+            if did1 {
+                let cq1 = cq1_mm * 1.0e-3
+                if (cq1 > nq1 && nv1 < 0.0) || (cq1 < nq1 && nv1 > 0.0) { nv1 = 0.0 }
+                nq1 = cq1
+                hits += 1
+            }
+            let (cq2_mm, did2) = clamp_linear_bounds(lim, nq2 * 1000.0)
+            if did2 {
+                let cq2 = cq2_mm * 1.0e-3
+                if (cq2 > nq2 && nv2 < 0.0) || (cq2 < nq2 && nv2 > 0.0) { nv2 = 0.0 }
+                nq2 = cq2
+                hits += 1
+            }
+        }
+        .Ball => {
+            let (cq1, did1) = clamp_angle_bounds(lim, nq1)
+            if did1 {
+                if (cq1 > nq1 && nv1 < 0.0) || (cq1 < nq1 && nv1 > 0.0) { nv1 = 0.0 }
+                nq1 = cq1
+                hits += 1
+            }
+            let (cq2, did2) = clamp_angle_bounds(lim, nq2)
+            if did2 {
+                if (cq2 > nq2 && nv2 < 0.0) || (cq2 < nq2 && nv2 > 0.0) { nv2 = 0.0 }
+                nq2 = cq2
+                hits += 1
+            }
+        }
+        .Rigid => {}
+    }
+
+    entry.q1 = nq1
+    entry.qd1 = nv1
+    entry.q2 = nq2
+    entry.qd2 = nv2
+    hits
+}
+
+/// Captures a `MotionKeyframe` from the current `Assembly` state.
+priv fn capture_keyframe(asm: Assembly, time_s: f64) -> MotionKeyframe {
+    let jvals = Vec.with_capacity<(u64, f64)>(asm.joints.len())
+    for i in 0..asm.joints.len() {
+        let j = asm.joints[i]
+        if !j.suppressed {
+            jvals.push((j.id, j.value))
+        }
+    }
+    let positions = Vec.with_capacity<(u64, bc_math.Vec3)>(asm.occurrences.len())
+    for i in 0..asm.occurrences.len() {
+        if !is_occ_effectively_suppressed(asm, i) {
+            let occ = asm.occurrences[i]
+            let p = occ.world_transform.transform_point(bc_math.Vec3.zero())
+            positions.push((occ.id, p))
+        }
+    }
+    MotionKeyframe { time_s, joint_values: jvals, positions }
+}
+
+/// Checks AABB overlaps on `asm.contact_sets` and returns count of active overlaps.
+priv fn count_active_aabb_contacts(asm: Assembly) -> u64 {
+    let hits: u64 = 0
+    for i in 0..asm.contact_sets.len() {
+        let cp = asm.contact_sets[i]
+        let .Some(ia) = asm.occurrence_index(cp.occ_a) else { continue }
+        let .Some(ib) = asm.occurrence_index(cp.occ_b) else { continue }
+        if is_occ_effectively_suppressed(asm, ia) || is_occ_effectively_suppressed(asm, ib) {
+            continue
+        }
+        let .Some(ca) = asm.component_index(asm.occurrences[ia].component_id) else { continue }
+        let .Some(cb) = asm.component_index(asm.occurrences[ib].component_id) else { continue }
+        let ba = transform_aabb3(asm.components[ca].aabb, asm.occurrences[ia].world_transform)
+        let bb = transform_aabb3(asm.components[cb].aabb, asm.occurrences[ib].world_transform)
+        if ba.intersects(bb) {
+            hits += 1
+        }
+    }
+    hits
+}
+
+/// Converts initial joint coordinates to SI units `(q1_si, q2_si)`.
+priv fn init_joint_coords_si(j: Joint) -> (f64, f64) {
+    match j.kind {
+        .Slider => (j.value * 1.0e-3, 0.0)
+        .Cylindrical | .PinSlot => (j.value * 1.0e-3, j.secondary_value)
+        .Planar => (j.value * 1.0e-3, j.secondary_value * 1.0e-3)
+        .Revolute => (j.value, 0.0)
+        .Ball => (j.value, j.secondary_value)
+        .Rigid => (0.0, 0.0)
+    }
+}
+
+/// Simulates rigid-body and constrained-joint motion with optional joint springs via RK4.
+pub fn simulate_motion_study_springs(
+    mut asm: Assembly,
+    gravity: bc_math.Vec3,
+    loads: [ForceLoad],
+    springs: [JointSpring],
+    dt: f64,
+    steps: u64,
+) -> MotionStudyResult {
+    let _ = solve_kinematics(mut asm)
+
+    // Identify joints driven by motion links so they follow their driver kinematically.
+    let driven_joints: Set<u64> = Set.new()
+    for i in 0..asm.motion_links.len() {
+        let ml = asm.motion_links[i]
+        if ml.joint_a != ml.joint_b {
+            let _ = driven_joints.insert(ml.joint_b)
+        }
+    }
+
+    // Build dynamic joint entries in topological order from grounded occurrences.
+    let n_occ = asm.occurrences.len()
+    let anchored = Vec.filled<bool>(n_occ, false)
+    for i in 0..n_occ {
+        if !is_occ_effectively_suppressed(asm, i) && asm.occurrences[i].grounded {
+            anchored[i] = true
+        }
+    }
+
+    let dyn_joints: Vec<JointDynEntry> = []
+    let joint_used = Vec.filled<bool>(asm.joints.len(), false)
+    let joint_controlled_occ = Vec.filled<bool>(n_occ, false)
+
+    for _ in 0..asm.joints.len() {
+        let added = false
+        for ji in 0..asm.joints.len() {
+            if joint_used[ji] { continue }
+            let j = asm.joints[ji]
+            if j.suppressed { continue }
+            let .Some(ia) = asm.occurrence_index(j.occ_a) else { continue }
+            let .Some(ib) = asm.occurrence_index(j.occ_b) else { continue }
+            if is_occ_effectively_suppressed(asm, ia) || is_occ_effectively_suppressed(asm, ib) {
+                continue
+            }
+            if anchored[ia] && !anchored[ib] {
+                joint_used[ji] = true
+                anchored[ib] = true
+                joint_controlled_occ[ib] = true
+                added = true
+                if !driven_joints.contains(j.id) && j.kind != .Rigid {
+                    let mass_kg = 1.0
+                    let aabb = bc_math.Aabb3.empty()
+                    if asm.component_index(asm.occurrences[ib].component_id) is .Some(cidx) {
+                        let comp = asm.components[cidx]
+                        let mg = resolve_component_mass_g(comp)
+                        mass_kg = if mg > 0.0 { std.f64.max(mg * 1.0e-3, 1.0e-6) } else { 1.0 }
+                        aabb = comp.aabb
+                    }
+                    let com_local_mm = if aabb.is_empty() { bc_math.Vec3.zero() } else { aabb.center() }
+                    let inertia_diag = component_inertia_diag_si(mass_kg, aabb)
+                    let (q1_init, q2_init) = init_joint_coords_si(j)
+                    let (sk, sc) = find_spring_for(springs, j.id)
+                    dyn_joints.push(JointDynEntry {
+                        joint_idx: ji
+                        base_occ_idx: ia
+                        move_occ_idx: ib
+                        forward: true
+                        mass_kg
+                        inertia_diag
+                        com_local_mm
+                        q1: q1_init
+                        qd1: 0.0
+                        q2: q2_init
+                        qd2: 0.0
+                        spring_k: sk
+                        spring_c: sc
+                    })
+                }
+            } else if anchored[ib] && !anchored[ia] {
+                joint_used[ji] = true
+                anchored[ia] = true
+                joint_controlled_occ[ia] = true
+                added = true
+                if !driven_joints.contains(j.id) && j.kind != .Rigid {
+                    let mass_kg = 1.0
+                    let aabb = bc_math.Aabb3.empty()
+                    if asm.component_index(asm.occurrences[ia].component_id) is .Some(cidx) {
+                        let comp = asm.components[cidx]
+                        let mg = resolve_component_mass_g(comp)
+                        mass_kg = if mg > 0.0 { std.f64.max(mg * 1.0e-3, 1.0e-6) } else { 1.0 }
+                        aabb = comp.aabb
+                    }
+                    let com_local_mm = if aabb.is_empty() { bc_math.Vec3.zero() } else { aabb.center() }
+                    let inertia_diag = component_inertia_diag_si(mass_kg, aabb)
+                    let (q1_init, q2_init) = init_joint_coords_si(j)
+                    let (sk, sc) = find_spring_for(springs, j.id)
+                    dyn_joints.push(JointDynEntry {
+                        joint_idx: ji
+                        base_occ_idx: ib
+                        move_occ_idx: ia
+                        forward: false
+                        mass_kg
+                        inertia_diag
+                        com_local_mm
+                        q1: q1_init
+                        qd1: 0.0
+                        q2: q2_init
+                        qd2: 0.0
+                        spring_k: sk
+                        spring_c: sc
+                    })
+                }
+            }
+        }
+        if !added { break }
+    }
+
+    // Collect unconstrained, ungrounded free rigid bodies.
+    let free_bodies: Vec<RigidBodyState> = []
+    let free_occ_indices: Vec<u64> = []
+    let free_com_locals: Vec<bc_math.Vec3> = []
+    for i in 0..n_occ {
+        if is_occ_effectively_suppressed(asm, i) { continue }
+        let occ = asm.occurrences[i]
+        if occ.grounded || joint_controlled_occ[i] { continue }
+        let mass_kg = 1.0
+        let aabb = bc_math.Aabb3.empty()
+        if asm.component_index(occ.component_id) is .Some(cidx) {
+            let comp = asm.components[cidx]
+            let mg = resolve_component_mass_g(comp)
+            mass_kg = if mg > 0.0 { std.f64.max(mg * 1.0e-3, 1.0e-6) } else { 1.0 }
+            aabb = comp.aabb
+        }
+        let com_local = if aabb.is_empty() { bc_math.Vec3.zero() } else { aabb.center() }
+        let pos_m = occ.world_transform.transform_point(com_local).scale(1.0e-3)
+        let orient = mat3_to_quat(occ.world_transform.upper_mat3())
+        free_bodies.push(RigidBodyState {
+            occ_id: occ.id
+            mass_kg
+            inertia_diag: component_inertia_diag_si(mass_kg, aabb)
+            pos: pos_m
+            vel: bc_math.Vec3.zero()
+            orient
+            omega: bc_math.Vec3.zero()
+            grounded: false
+        })
+        free_occ_indices.push(i)
+        free_com_locals.push(com_local)
+    }
+
+    let frames = Vec.with_capacity<MotionKeyframe>(steps + 1)
+    let energy_j = Vec.with_capacity<f64>(steps + 1)
+    let contact_events: u64 = 0
+
+    // Record initial frame at t = 0.0.
+    let e0 = 0.0
+    for di in 0..dyn_joints.len() {
+        let ent = dyn_joints[di]
+        let j = asm.joints[ent.joint_idx]
+        let wb = asm.occurrences[ent.base_occ_idx].world_transform
+        e0 += eval_joint_energy(ent, j, wb, gravity)
+    }
+    for fi in 0..free_bodies.len() {
+        e0 += rigid_body_energy(free_bodies[fi], gravity)
+    }
+    frames.push(capture_keyframe(asm, 0.0))
+    energy_j.push(e0)
+
+    let prev_aabb_contacts = count_active_aabb_contacts(asm)
+
+    for step in 1..=steps {
+        // Step each dynamic joint via RK4.
+        for ent in mut dyn_joints {
+            let j = asm.joints[ent.joint_idx]
+            let wb = asm.occurrences[ent.base_occ_idx].world_transform
+            let occ_id = asm.occurrences[ent.move_occ_idx].id
+            let load = combined_load_for(loads, occ_id)
+            let hits = rk4_step_joint_entry(mut ent, j, wb, gravity, load, dt)
+            contact_events += hits
+
+            // Write integrated coordinates back to the assembly joint.
+            match j.kind {
+                .Slider => {
+                    asm.joints[ent.joint_idx].value = ent.q1 * 1000.0
+                }
+                .Cylindrical | .PinSlot => {
+                    asm.joints[ent.joint_idx].value = ent.q1 * 1000.0
+                    asm.joints[ent.joint_idx].secondary_value = ent.q2
+                }
+                .Planar => {
+                    asm.joints[ent.joint_idx].value = ent.q1 * 1000.0
+                    asm.joints[ent.joint_idx].secondary_value = ent.q2 * 1000.0
+                }
+                .Revolute => {
+                    asm.joints[ent.joint_idx].value = ent.q1
+                }
+                .Ball => {
+                    asm.joints[ent.joint_idx].value = ent.q1
+                    asm.joints[ent.joint_idx].secondary_value = ent.q2
+                }
+                .Rigid => {}
+            }
+        }
+
+        // Propagate kinematics for joints, rigid groups, and motion links.
+        if !dyn_joints.is_empty() || !asm.joints.is_empty() {
+            let _ = solve_kinematics(mut asm)
+        }
+
+        // Step free unconstrained rigid bodies via RK4 and write world transforms back.
+        for fi in 0..free_bodies.len() {
+            let body = free_bodies[fi]
+            let load = combined_load_for(loads, body.occ_id)
+            let next_body = rk4_step_rigid_body(body, gravity, load, dt)
+            free_bodies[fi] = next_body
+
+            let oidx = free_occ_indices[fi]
+            let r = next_body.orient.to_mat3()
+            let origin_mm = next_body.pos.scale(1000.0).sub(r.mul_vec(free_com_locals[fi]))
+            let world_tf = bc_math.Mat4.from_mat3_translation(r, origin_mm)
+            asm.occurrences[oidx].world_transform = world_tf
+            asm.occurrences[oidx].local_transform = world_tf
+        }
+
+        let cur_contacts = count_active_aabb_contacts(asm)
+        if cur_contacts > prev_aabb_contacts {
+            contact_events += cur_contacts - prev_aabb_contacts
+        }
+        prev_aabb_contacts = cur_contacts
+
+        let e_step = 0.0
+        for di in 0..dyn_joints.len() {
+            let ent = dyn_joints[di]
+            let j = asm.joints[ent.joint_idx]
+            let wb = asm.occurrences[ent.base_occ_idx].world_transform
+            e_step += eval_joint_energy(ent, j, wb, gravity)
+        }
+        for fi in 0..free_bodies.len() {
+            e_step += rigid_body_energy(free_bodies[fi], gravity)
+        }
+
+        frames.push(capture_keyframe(asm, step.to_f64() * dt))
+        energy_j.push(e_step)
+    }
+
+    MotionStudyResult {
+        frames
+        energy_j
+        contact_events
+    }
+}
+
+/// Runs an RK4 multibody motion study under `gravity` and external `loads`.
+pub fn simulate_motion_study(
+    mut asm: Assembly,
+    gravity: bc_math.Vec3,
+    loads: [ForceLoad],
+    dt: f64,
+    steps: u64,
+) -> MotionStudyResult {
+    let empty_springs: Vec<JointSpring> = []
+    simulate_motion_study_springs(mut asm, gravity, loads, empty_springs.view_of(), dt, steps)
+}

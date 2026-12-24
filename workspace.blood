@@ -10,5 +10,10 @@ Workspace {
         "pkg/bc_cam"
         "pkg/bc_standards"
         "pkg/bc_geom"
+        "pkg/bc_render"
+        "pkg/bc_assembly"
+        "pkg/bc_drawing"
+        "pkg/bc_sketch"
+        "pkg/bc_io_mesh"
     ]
 }

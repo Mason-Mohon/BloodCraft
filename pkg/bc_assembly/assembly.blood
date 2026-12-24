@@ -1,0 +1,916 @@
+/// Assembly component definitions, occurrence hierarchy, rigid groups, and exploded views.
+namespace bc_assembly
+
+/// Error value returned when an assembly operation fails.
+@derive(Eq, Show)
+pub struct AssemblyError {
+    pub message: str
+}
+
+/// Creates a new `AssemblyError` with the given message.
+pub fn AssemblyError.new(message: str) -> AssemblyError {
+    AssemblyError { message: message.clone() }
+}
+
+/// Reusable part definition shared by one or more occurrences.
+pub struct ComponentDef {
+    pub id: u64
+    pub name: str
+    pub part_number: str
+    pub description: str
+    pub material_id: str
+    pub mass_g: f64
+    pub volume_mm3: f64
+    pub aabb: bc_math.Aabb3
+    pub body_names: Vec<str>
+}
+
+/// Computes `mass_g` from `def.material_id` density and `def.volume_mm3`.
+pub fn ComponentDef.from_material_volume(def: ComponentDef) -> ComponentDef {
+    let mass_g = match bc_color.find_material(def.material_id) {
+        .Some(mat) => mat.density_kg_m3 * def.volume_mm3 * 1.0e-6
+        .None => 0.0
+    }
+    ComponentDef {
+        id: def.id
+        name: def.name.clone()
+        part_number: def.part_number.clone()
+        description: def.description.clone()
+        material_id: def.material_id.clone()
+        mass_g
+        volume_mm3: def.volume_mm3
+        aabb: def.aabb
+        body_names: def.body_names.clone()
+    }
+}
+
+/// Placed instance of a `ComponentDef` inside an assembly tree.
+pub struct Occurrence {
+    pub id: u64
+    pub name: str
+    pub component_id: u64
+    pub parent_id: Option<u64>
+    pub local_transform: bc_math.Mat4
+    pub world_transform: bc_math.Mat4
+    pub grounded: bool
+    pub suppressed: bool
+    pub visible: bool
+}
+
+/// Group of occurrences locked together as one rigid body.
+pub struct RigidGroup {
+    pub id: u64
+    pub name: str
+    pub occurrence_ids: Vec<u64>
+}
+
+/// Single translation offset applied to one occurrence in an exploded view.
+@derive(Copy, Eq, Show)
+pub struct ExplodeStep {
+    pub occurrence_id: u64
+    pub translation: bc_math.Vec3
+    pub order: u32
+}
+
+/// Named exploded view containing ordered translation steps.
+pub struct ExplodedView {
+    pub name: str
+    pub steps: Vec<ExplodeStep>
+    pub active_factor: f64
+}
+
+/// Root assembly container for components, occurrences, joints, links, contacts, and views.
+pub struct Assembly {
+    pub components: Vec<ComponentDef>
+    pub occurrences: Vec<Occurrence>
+    pub joints: Vec<Joint>
+    pub motion_links: Vec<MotionLink>
+    pub rigid_groups: Vec<RigidGroup>
+    pub contact_sets: Vec<ContactPair>
+    pub exploded_views: Vec<ExplodedView>
+    pub next_id: u64
+}
+
+/// Creates an empty `Assembly`.
+pub fn Assembly.new() -> Assembly {
+    Assembly {
+        components: []
+        occurrences: []
+        joints: []
+        motion_links: []
+        rigid_groups: []
+        contact_sets: []
+        exploded_views: []
+        next_id: 1u64
+    }
+}
+
+/// Allocates the next unique identifier in `asm`.
+priv fn alloc_assembly_id(mut asm: Assembly) -> u64 {
+    let id = if asm.next_id == 0 { 1u64 } else { asm.next_id }
+    asm.next_id = id + 1
+    id
+}
+
+/// Returns the index of component `comp_id` in `asm.components`.
+pub fn Assembly.component_index(asm: Assembly, comp_id: u64) -> Option<u64> {
+    for i in 0..asm.components.len() {
+        if asm.components[i].id == comp_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Returns a copy of component `comp_id` when found.
+pub fn Assembly.find_component(asm: Assembly, comp_id: u64) -> Option<ComponentDef> {
+    if asm.component_index(comp_id) is .Some(idx) {
+        .Some(asm.components[idx].clone())
+    } else {
+        .None
+    }
+}
+
+/// Adds a new component definition, assigns a fresh identifier, and returns it.
+pub fn Assembly.add_component(mut asm: Assembly, def: ComponentDef) -> u64 {
+    let id = alloc_assembly_id(mut asm)
+    asm.components.push(ComponentDef {
+        id
+        name: def.name.clone()
+        part_number: def.part_number.clone()
+        description: def.description.clone()
+        material_id: def.material_id.clone()
+        mass_g: def.mass_g
+        volume_mm3: def.volume_mm3
+        aabb: def.aabb
+        body_names: def.body_names.clone()
+    })
+    id
+}
+
+/// Updates an existing component definition matching `comp.id`.
+pub fn Assembly.update_component(mut asm: Assembly, comp: ComponentDef) fails { AssemblyError } {
+    let .Some(idx) = asm.component_index(comp.id) else {
+        fail AssemblyError.new("component not found")
+    }
+    asm.components[idx] = comp.clone()
+}
+
+/// Removes component `comp_id` when no occurrence references it.
+pub fn Assembly.remove_component(mut asm: Assembly, comp_id: u64) fails { AssemblyError } {
+    let .Some(idx) = asm.component_index(comp_id) else {
+        fail AssemblyError.new("component not found")
+    }
+    for i in 0..asm.occurrences.len() {
+        if asm.occurrences[i].component_id == comp_id {
+            fail AssemblyError.new("component is referenced by an occurrence")
+        }
+    }
+    let next: Vec<ComponentDef> = Vec.with_capacity<ComponentDef>(asm.components.len() - 1)
+    for i in 0..asm.components.len() {
+        if i != idx {
+            next.push(asm.components[i].clone())
+        }
+    }
+    asm.components = next
+}
+
+/// Returns the index of occurrence `occ_id` in `asm.occurrences`.
+pub fn Assembly.occurrence_index(asm: Assembly, occ_id: u64) -> Option<u64> {
+    for i in 0..asm.occurrences.len() {
+        if asm.occurrences[i].id == occ_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Returns a copy of occurrence `occ_id` when found.
+pub fn Assembly.find_occurrence(asm: Assembly, occ_id: u64) -> Option<Occurrence> {
+    if asm.occurrence_index(occ_id) is .Some(idx) {
+        .Some(asm.occurrences[idx].clone())
+    } else {
+        .None
+    }
+}
+
+/// Adds a new occurrence and updates world transforms.
+pub fn Assembly.add_occurrence(
+    mut asm: Assembly,
+    name: str,
+    component_id: u64,
+    parent_id: Option<u64>,
+    local_transform: bc_math.Mat4,
+    grounded: bool,
+) -> u64 fails { AssemblyError } {
+    if asm.component_index(component_id) is .None {
+        fail AssemblyError.new("component does not exist")
+    }
+    if parent_id is .Some(pid) {
+        if asm.occurrence_index(pid) is .None {
+            fail AssemblyError.new("parent occurrence does not exist")
+        }
+    }
+    let id = alloc_assembly_id(mut asm)
+    asm.occurrences.push(Occurrence {
+        id
+        name: name.clone()
+        component_id
+        parent_id
+        local_transform
+        world_transform: local_transform
+        grounded
+        suppressed: false
+        visible: true
+    })
+    update_world_transforms(mut asm)
+    id
+}
+
+/// Sets the local transform of `occ_id` and updates world transforms.
+pub fn Assembly.set_occurrence_transform(
+    mut asm: Assembly,
+    occ_id: u64,
+    local_transform: bc_math.Mat4,
+) fails { AssemblyError } {
+    let .Some(idx) = asm.occurrence_index(occ_id) else {
+        fail AssemblyError.new("occurrence not found")
+    }
+    asm.occurrences[idx].local_transform = local_transform
+    update_world_transforms(mut asm)
+}
+
+/// Sets the grounded state of `occ_id`.
+pub fn Assembly.set_occurrence_grounded(
+    mut asm: Assembly,
+    occ_id: u64,
+    grounded: bool,
+) fails { AssemblyError } {
+    let .Some(idx) = asm.occurrence_index(occ_id) else {
+        fail AssemblyError.new("occurrence not found")
+    }
+    asm.occurrences[idx].grounded = grounded
+}
+
+/// Sets the suppressed state of `occ_id`.
+pub fn Assembly.set_occurrence_suppressed(
+    mut asm: Assembly,
+    occ_id: u64,
+    suppressed: bool,
+) fails { AssemblyError } {
+    let .Some(idx) = asm.occurrence_index(occ_id) else {
+        fail AssemblyError.new("occurrence not found")
+    }
+    asm.occurrences[idx].suppressed = suppressed
+}
+
+/// Sets the visible state of `occ_id`.
+pub fn Assembly.set_occurrence_visible(
+    mut asm: Assembly,
+    occ_id: u64,
+    visible: bool,
+) fails { AssemblyError } {
+    let .Some(idx) = asm.occurrence_index(occ_id) else {
+        fail AssemblyError.new("occurrence not found")
+    }
+    asm.occurrences[idx].visible = visible
+}
+
+/// Checks if `candidate_ancestor` is `occ_id` or an ancestor of `occ_id`.
+priv fn is_ancestor_or_self(asm: Assembly, occ_id: u64, candidate_ancestor: u64) -> bool {
+    let cur: Option<u64> = .Some(occ_id)
+    let guard = asm.occurrences.len() + 1
+    let steps: u64 = 0
+    while cur is .Some(cid) && steps < guard {
+        if cid == candidate_ancestor {
+            return true
+        }
+        steps += 1
+        match asm.occurrence_index(cid) {
+            .Some(idx) => cur = asm.occurrences[idx].parent_id
+            .None => break
+        }
+    }
+    false
+}
+
+/// Reparents `occ_id` to `new_parent` after checking for cycles.
+pub fn Assembly.reparent_occurrence(
+    mut asm: Assembly,
+    occ_id: u64,
+    new_parent: Option<u64>,
+) fails { AssemblyError } {
+    let .Some(idx) = asm.occurrence_index(occ_id) else {
+        fail AssemblyError.new("occurrence not found")
+    }
+    if new_parent is .Some(pid) {
+        if asm.occurrence_index(pid) is .None {
+            fail AssemblyError.new("new parent occurrence not found")
+        }
+        if is_ancestor_or_self(asm, pid, occ_id) {
+            fail AssemblyError.new("reparenting creates a cycle")
+        }
+    }
+    asm.occurrences[idx].parent_id = new_parent
+    update_world_transforms(mut asm)
+}
+
+/// Removes `occ_id`, its descendants, and all references to removed occurrences.
+pub fn Assembly.remove_occurrence(mut asm: Assembly, occ_id: u64) fails { AssemblyError } {
+    if asm.occurrence_index(occ_id) is .None {
+        fail AssemblyError.new("occurrence not found")
+    }
+    let removed: Set<u64> = Set.new()
+    for i in 0..asm.occurrences.len() {
+        let oid = asm.occurrences[i].id
+        if is_ancestor_or_self(asm, oid, occ_id) {
+            let _ = removed.insert(oid)
+        }
+    }
+
+    let kept_occ: Vec<Occurrence> = []
+    for i in 0..asm.occurrences.len() {
+        if !removed.contains(asm.occurrences[i].id) {
+            kept_occ.push(asm.occurrences[i].clone())
+        }
+    }
+    asm.occurrences = kept_occ
+
+    let removed_joints: Set<u64> = Set.new()
+    let kept_joints: Vec<Joint> = []
+    for i in 0..asm.joints.len() {
+        let j = asm.joints[i]
+        if removed.contains(j.occ_a) || removed.contains(j.occ_b) {
+            let _ = removed_joints.insert(j.id)
+        } else {
+            kept_joints.push(j.clone())
+        }
+    }
+    asm.joints = kept_joints
+
+    let kept_links: Vec<MotionLink> = []
+    for i in 0..asm.motion_links.len() {
+        let ml = asm.motion_links[i]
+        if !removed_joints.contains(ml.joint_a) && !removed_joints.contains(ml.joint_b) {
+            kept_links.push(ml.clone())
+        }
+    }
+    asm.motion_links = kept_links
+
+    let kept_groups: Vec<RigidGroup> = []
+    for i in 0..asm.rigid_groups.len() {
+        let grp = asm.rigid_groups[i]
+        let members: Vec<u64> = []
+        for k in 0..grp.occurrence_ids.len() {
+            if !removed.contains(grp.occurrence_ids[k]) {
+                members.push(grp.occurrence_ids[k])
+            }
+        }
+        if members.len() >= 2 {
+            kept_groups.push(RigidGroup {
+                id: grp.id
+                name: grp.name.clone()
+                occurrence_ids: members
+            })
+        }
+    }
+    asm.rigid_groups = kept_groups
+
+    let kept_contacts: Vec<ContactPair> = []
+    for i in 0..asm.contact_sets.len() {
+        let cp = asm.contact_sets[i]
+        if !removed.contains(cp.occ_a) && !removed.contains(cp.occ_b) {
+            kept_contacts.push(cp)
+        }
+    }
+    asm.contact_sets = kept_contacts
+
+    for v in mut asm.exploded_views {
+        let kept_steps: Vec<ExplodeStep> = []
+        for k in 0..v.steps.len() {
+            if !removed.contains(v.steps[k].occurrence_id) {
+                kept_steps.push(v.steps[k])
+            }
+        }
+        v.steps = kept_steps
+    }
+
+    update_world_transforms(mut asm)
+}
+
+/// Adds a rigid group containing at least two valid occurrences.
+pub fn Assembly.add_rigid_group(
+    mut asm: Assembly,
+    name: str,
+    occurrence_ids: Vec<u64>,
+) -> u64 fails { AssemblyError } {
+    if occurrence_ids.len() < 2 {
+        fail AssemblyError.new("rigid group requires at least two occurrences")
+    }
+    let unique: Vec<u64> = []
+    let seen: Set<u64> = Set.new()
+    for i in 0..occurrence_ids.len() {
+        let oid = occurrence_ids[i]
+        if asm.occurrence_index(oid) is .None {
+            fail AssemblyError.new("rigid group references unknown occurrence")
+        }
+        if !seen.contains(oid) {
+            let _ = seen.insert(oid)
+            unique.push(oid)
+        }
+    }
+    if unique.len() < 2 {
+        fail AssemblyError.new("rigid group requires at least two distinct occurrences")
+    }
+    let id = alloc_assembly_id(mut asm)
+    asm.rigid_groups.push(RigidGroup {
+        id
+        name: name.clone()
+        occurrence_ids: unique
+    })
+    id
+}
+
+/// Removes rigid group `group_id`.
+pub fn Assembly.remove_rigid_group(mut asm: Assembly, group_id: u64) fails { AssemblyError } {
+    let found_idx: Option<u64> = .None
+    for i in 0..asm.rigid_groups.len() {
+        if asm.rigid_groups[i].id == group_id {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found_idx else {
+        fail AssemblyError.new("rigid group not found")
+    }
+    let next: Vec<RigidGroup> = Vec.with_capacity<RigidGroup>(asm.rigid_groups.len() - 1)
+    for i in 0..asm.rigid_groups.len() {
+        if i != idx {
+            next.push(asm.rigid_groups[i].clone())
+        }
+    }
+    asm.rigid_groups = next
+}
+
+/// Adds a contact pair between two distinct valid occurrences.
+pub fn Assembly.add_contact_pair(
+    mut asm: Assembly,
+    occ_a: u64,
+    occ_b: u64,
+) fails { AssemblyError } {
+    if occ_a == occ_b {
+        fail AssemblyError.new("contact pair requires two distinct occurrences")
+    }
+    if asm.occurrence_index(occ_a) is .None || asm.occurrence_index(occ_b) is .None {
+        fail AssemblyError.new("contact pair references unknown occurrence")
+    }
+    for i in 0..asm.contact_sets.len() {
+        let cp = asm.contact_sets[i]
+        if (cp.occ_a == occ_a && cp.occ_b == occ_b) || (cp.occ_a == occ_b && cp.occ_b == occ_a) {
+            return
+        }
+    }
+    asm.contact_sets.push(ContactPair { occ_a, occ_b })
+}
+
+/// Removes the contact pair between `occ_a` and `occ_b` and returns true when removed.
+pub fn Assembly.remove_contact_pair(mut asm: Assembly, occ_a: u64, occ_b: u64) -> bool {
+    let kept: Vec<ContactPair> = []
+    let removed = false
+    for i in 0..asm.contact_sets.len() {
+        let cp = asm.contact_sets[i]
+        if (cp.occ_a == occ_a && cp.occ_b == occ_b) || (cp.occ_a == occ_b && cp.occ_b == occ_a) {
+            removed = true
+        } else {
+            kept.push(cp)
+        }
+    }
+    asm.contact_sets = kept
+    removed
+}
+
+/// Adds or replaces an exploded view by name.
+pub fn Assembly.add_exploded_view(mut asm: Assembly, view: ExplodedView) fails { AssemblyError } {
+    if view.name.is_empty() {
+        fail AssemblyError.new("exploded view name must not be empty")
+    }
+    for i in 0..view.steps.len() {
+        if asm.occurrence_index(view.steps[i].occurrence_id) is .None {
+            fail AssemblyError.new("explode step references unknown occurrence")
+        }
+    }
+    for i in 0..asm.exploded_views.len() {
+        if asm.exploded_views[i].name == view.name {
+            asm.exploded_views[i] = view.clone()
+            return
+        }
+    }
+    asm.exploded_views.push(view.clone())
+}
+
+/// Removes an exploded view by name and returns true when found.
+pub fn Assembly.remove_exploded_view(mut asm: Assembly, name: str) -> bool {
+    let kept: Vec<ExplodedView> = []
+    let removed = false
+    for i in 0..asm.exploded_views.len() {
+        if asm.exploded_views[i].name == name {
+            removed = true
+        } else {
+            kept.push(asm.exploded_views[i].clone())
+        }
+    }
+    asm.exploded_views = kept
+    removed
+}
+
+/// Adds a joint between `occ_a` and `occ_b` and returns its identifier.
+pub fn Assembly.add_joint(
+    mut asm: Assembly,
+    name: str,
+    kind: JointKind,
+    occ_a: u64,
+    occ_b: u64,
+    origin_a: bc_math.Vec3,
+    axis_a: bc_math.Vec3,
+    origin_b: bc_math.Vec3,
+    axis_b: bc_math.Vec3,
+    limits: JointLimits,
+) -> u64 fails { AssemblyError } {
+    if occ_a == occ_b {
+        fail AssemblyError.new("joint requires two distinct occurrences")
+    }
+    if asm.occurrence_index(occ_a) is .None || asm.occurrence_index(occ_b) is .None {
+        fail AssemblyError.new("joint references unknown occurrence")
+    }
+    let id = alloc_assembly_id(mut asm)
+    asm.joints.push(Joint {
+        id
+        name: name.clone()
+        kind
+        occ_a
+        occ_b
+        origin_a
+        axis_a: axis_a.try_normalize() ?? bc_math.Vec3.unit_z()
+        origin_b
+        axis_b: axis_b.try_normalize() ?? bc_math.Vec3.unit_z()
+        value: limits.rest_val
+        secondary_value: 0.0
+        limits
+        suppressed: false
+    })
+    id
+}
+
+/// Returns the index of joint `joint_id` in `asm.joints`.
+pub fn Assembly.joint_index(asm: Assembly, joint_id: u64) -> Option<u64> {
+    for i in 0..asm.joints.len() {
+        if asm.joints[i].id == joint_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Sets the primary and secondary coordinate values on `joint_id`.
+pub fn Assembly.set_joint_value(
+    mut asm: Assembly,
+    joint_id: u64,
+    value: f64,
+    secondary_value: f64,
+) fails { AssemblyError } {
+    let .Some(idx) = asm.joint_index(joint_id) else {
+        fail AssemblyError.new("joint not found")
+    }
+    asm.joints[idx].value = value
+    asm.joints[idx].secondary_value = secondary_value
+}
+
+/// Removes `joint_id` and any motion links that reference it.
+pub fn Assembly.remove_joint(mut asm: Assembly, joint_id: u64) fails { AssemblyError } {
+    let .Some(idx) = asm.joint_index(joint_id) else {
+        fail AssemblyError.new("joint not found")
+    }
+    let kept_joints: Vec<Joint> = Vec.with_capacity<Joint>(asm.joints.len() - 1)
+    for i in 0..asm.joints.len() {
+        if i != idx {
+            kept_joints.push(asm.joints[i].clone())
+        }
+    }
+    asm.joints = kept_joints
+
+    let kept_links: Vec<MotionLink> = []
+    for i in 0..asm.motion_links.len() {
+        let ml = asm.motion_links[i]
+        if ml.joint_a != joint_id && ml.joint_b != joint_id {
+            kept_links.push(ml.clone())
+        }
+    }
+    asm.motion_links = kept_links
+}
+
+/// Adds a motion link coupling `joint_a` to `joint_b` and returns its identifier.
+pub fn Assembly.add_motion_link(
+    mut asm: Assembly,
+    name: str,
+    kind: MotionLinkKind,
+    joint_a: u64,
+    joint_b: u64,
+    ratio: f64,
+    reverse: bool,
+    cam_lift_mm: f64,
+) -> u64 fails { AssemblyError } {
+    if asm.joint_index(joint_a) is .None || asm.joint_index(joint_b) is .None {
+        fail AssemblyError.new("motion link references unknown joint")
+    }
+    if joint_a == joint_b && kind != .Screw {
+        fail AssemblyError.new("only screw motion links can couple a joint to itself")
+    }
+    let id = alloc_assembly_id(mut asm)
+    asm.motion_links.push(MotionLink {
+        id
+        name: name.clone()
+        kind
+        joint_a
+        joint_b
+        ratio
+        reverse
+        cam_lift_mm
+    })
+    id
+}
+
+/// Removes motion link `link_id`.
+pub fn Assembly.remove_motion_link(mut asm: Assembly, link_id: u64) fails { AssemblyError } {
+    let found_idx: Option<u64> = .None
+    for i in 0..asm.motion_links.len() {
+        if asm.motion_links[i].id == link_id {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found_idx else {
+        fail AssemblyError.new("motion link not found")
+    }
+    let kept: Vec<MotionLink> = Vec.with_capacity<MotionLink>(asm.motion_links.len() - 1)
+    for i in 0..asm.motion_links.len() {
+        if i != idx {
+            kept.push(asm.motion_links[i].clone())
+        }
+    }
+    asm.motion_links = kept
+}
+
+/// Returns true when occurrence at `occ_idx` or any ancestor is suppressed.
+priv fn is_occ_effectively_suppressed(asm: Assembly, occ_idx: u64) -> bool {
+    let n = asm.occurrences.len()
+    if occ_idx >= n { return true }
+    if asm.occurrences[occ_idx].suppressed { return true }
+    let cur = asm.occurrences[occ_idx].parent_id
+    let steps: u64 = 0
+    while cur is .Some(pid) && steps < n {
+        steps += 1
+        match asm.occurrence_index(pid) {
+            .Some(pidx) => {
+                if asm.occurrences[pidx].suppressed {
+                    return true
+                }
+                cur = asm.occurrences[pidx].parent_id
+            }
+            .None => break
+        }
+    }
+    false
+}
+
+/// Resolves component mass in grams from explicit mass or material density and volume.
+priv fn resolve_component_mass_g(comp: ComponentDef) -> f64 {
+    if comp.mass_g > 0.0 {
+        return comp.mass_g
+    }
+    if comp.volume_mm3 > 0.0 {
+        if bc_color.find_material(comp.material_id) is .Some(mat) {
+            return mat.density_kg_m3 * comp.volume_mm3 * 1.0e-6
+        }
+    }
+    0.0
+}
+
+/// Transforms the eight corners of `aabb` by `tf` and returns the enclosing world `Aabb3`.
+pub fn transform_aabb3(aabb: bc_math.Aabb3, tf: bc_math.Mat4) -> bc_math.Aabb3 {
+    if aabb.is_empty() {
+        return bc_math.Aabb3.empty()
+    }
+    let xs: [f64; 2] = [aabb.min.x, aabb.max.x]
+    let ys: [f64; 2] = [aabb.min.y, aabb.max.y]
+    let zs: [f64; 2] = [aabb.min.z, aabb.max.z]
+    let out = bc_math.Aabb3.empty()
+    for ix in 0..2u64 {
+        for iy in 0..2u64 {
+            for iz in 0..2u64 {
+                let p = bc_math.Vec3.new(xs[ix], ys[iy], zs[iz])
+                out = out.include_point(tf.transform_point(p))
+            }
+        }
+    }
+    out
+}
+
+/// Propagates parent-child `local_transform` chains into `world_transform` for all occurrences.
+pub fn update_world_transforms(mut asm: Assembly) {
+    let n = asm.occurrences.len()
+    if n == 0 { return }
+
+    let id_to_idx: Map<u64, u64> = Map.new()
+    for i in 0..n {
+        let _ = id_to_idx.insert(asm.occurrences[i].id, i)
+    }
+
+    let computed = Vec.filled<bool>(n, false)
+    let remaining = n
+    let pass: u64 = 0
+    while remaining > 0 && pass < n {
+        pass += 1
+        let progressed = false
+        for i in 0..n {
+            if computed[i] { continue }
+            match asm.occurrences[i].parent_id {
+                .None => {
+                    asm.occurrences[i].world_transform = asm.occurrences[i].local_transform
+                    computed[i] = true
+                    remaining -= 1
+                    progressed = true
+                }
+                .Some(pid) => {
+                    match id_to_idx.get_cloned(pid) {
+                        .None => {
+                            asm.occurrences[i].world_transform = asm.occurrences[i].local_transform
+                            computed[i] = true
+                            remaining -= 1
+                            progressed = true
+                        }
+                        .Some(pidx) => {
+                            if computed[pidx] {
+                                asm.occurrences[i].world_transform =
+                                    asm.occurrences[pidx].world_transform.mul(asm.occurrences[i].local_transform)
+                                computed[i] = true
+                                remaining -= 1
+                                progressed = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !progressed { break }
+    }
+
+    // Fallback for any disconnected cycle nodes.
+    for i in 0..n {
+        if !computed[i] {
+            asm.occurrences[i].world_transform = asm.occurrences[i].local_transform
+        }
+    }
+}
+
+/// Method alias that calls `update_world_transforms`.
+pub fn Assembly.update_world_transforms(mut asm: Assembly) {
+    update_world_transforms(mut asm)
+}
+
+/// Computes the combined world bounding box of all visible, active occurrences.
+pub fn assembly_world_aabb(asm: Assembly) -> bc_math.Aabb3 {
+    let total = bc_math.Aabb3.empty()
+    for i in 0..asm.occurrences.len() {
+        let occ = asm.occurrences[i]
+        if !occ.visible || is_occ_effectively_suppressed(asm, i) {
+            continue
+        }
+        if asm.component_index(occ.component_id) is .Some(cidx) {
+            let wb = transform_aabb3(asm.components[cidx].aabb, occ.world_transform)
+            total = total.union(wb)
+        }
+    }
+    total
+}
+
+/// Evaluates world transforms for all occurrences at explosion progress `factor` in `[0, 1]`.
+pub fn eval_exploded_transforms(
+    asm: Assembly,
+    view_name: str,
+    factor: f64,
+) -> Vec<(u64, bc_math.Mat4)> fails { AssemblyError } {
+    let view_idx: Option<u64> = .None
+    for i in 0..asm.exploded_views.len() {
+        if asm.exploded_views[i].name == view_name {
+            view_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(vidx) = view_idx else {
+        fail AssemblyError.new("exploded view not found")
+    }
+
+    let t = bc_math.clamp_f64(factor, 0.0, 1.0)
+    let view = asm.exploded_views[vidx]
+
+    // Collect distinct step orders in ascending sequence.
+    let orders: Vec<u32> = []
+    for i in 0..view.steps.len() {
+        let ord = view.steps[i].order
+        let exists = for k in 0..orders.len() {
+            if orders[k] == ord { break true }
+        } else {
+            false
+        }
+        if !exists {
+            orders.push(ord)
+        }
+    }
+    // Insertion sort distinct orders.
+    for i in 1..orders.len() {
+        let key = orders[i]
+        let j = i
+        while j > 0 && orders[j - 1] > key {
+            orders[j] = orders[j - 1]
+            j -= 1
+        }
+        orders[j] = key
+    }
+
+    let stage_count = orders.len()
+    let direct_offsets: Map<u64, bc_math.Vec3> = Map.new()
+    if stage_count > 0 && t > 0.0 {
+        let stages_f = stage_count.to_f64()
+        for i in 0..view.steps.len() {
+            let st = view.steps[i]
+            let stage_idx: u64 = 0
+            for k in 0..stage_count {
+                if orders[k] == st.order {
+                    stage_idx = k
+                    break
+                }
+            }
+            let local_t = bc_math.clamp_f64(t * stages_f - stage_idx.to_f64(), 0.0, 1.0)
+            let delta = st.translation.scale(local_t)
+            let prev = direct_offsets.get_cloned(st.occurrence_id) ?? bc_math.Vec3.zero()
+            let _ = direct_offsets.insert(st.occurrence_id, prev.add(delta))
+        }
+    }
+
+    let n = asm.occurrences.len()
+    let id_to_idx: Map<u64, u64> = Map.new()
+    for i in 0..n {
+        let _ = id_to_idx.insert(asm.occurrences[i].id, i)
+    }
+
+    // Propagate parent explosion translations down the occurrence hierarchy.
+    let total_offsets = Vec.filled<bc_math.Vec3>(n, bc_math.Vec3.zero())
+    let resolved = Vec.filled<bool>(n, false)
+    let rem = n
+    let pass: u64 = 0
+    while rem > 0 && pass < n {
+        pass += 1
+        let progressed = false
+        for i in 0..n {
+            if resolved[i] { continue }
+            let oid = asm.occurrences[i].id
+            let own = direct_offsets.get_cloned(oid) ?? bc_math.Vec3.zero()
+            match asm.occurrences[i].parent_id {
+                .None => {
+                    total_offsets[i] = own
+                    resolved[i] = true
+                    rem -= 1
+                    progressed = true
+                }
+                .Some(pid) => {
+                    match id_to_idx.get_cloned(pid) {
+                        .None => {
+                            total_offsets[i] = own
+                            resolved[i] = true
+                            rem -= 1
+                            progressed = true
+                        }
+                        .Some(pidx) => {
+                            if resolved[pidx] {
+                                total_offsets[i] = total_offsets[pidx].add(own)
+                                resolved[i] = true
+                                rem -= 1
+                                progressed = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !progressed { break }
+    }
+
+    let out = Vec.with_capacity<(u64, bc_math.Mat4)>(n)
+    for i in 0..n {
+        let occ = asm.occurrences[i]
+        let off = total_offsets[i]
+        let exploded = bc_math.Mat4.translation(off).mul(occ.world_transform)
+        out.push((occ.id, exploded))
+    }
+    out
+}

@@ -1,0 +1,2279 @@
+/// 3D mesh and visualization file formats: STL, OBJ/MTL, PLY, glTF 2.0 GLB, OpenUSD `.usda`, 3MF, and VRML 2.0.
+namespace bc_io_mesh
+
+/// Typed error returned by format importers and parsers.
+@derive(Eq, Show)
+pub struct IoError {
+    pub format: str
+    pub message: str
+}
+
+/// Named triangle mesh paired with its visual appearance.
+pub struct NamedMesh {
+    pub name: str
+    pub mesh: bc_geom.TriMesh
+    pub appearance: bc_color.Appearance
+}
+
+// ---------------------------------------------------------------------------
+// 1. STL (Binary & ASCII)
+// ---------------------------------------------------------------------------
+
+/// Exports `mesh` to a binary STL byte buffer with an 80-byte `header`.
+pub fn export_stl_binary(mesh: bc_geom.TriMesh, header: str) -> Vec<u8> {
+    let nt = mesh.tri_count()
+    let nv = mesh.positions.len()
+    let valid_tris: u64 = 0
+    for t in 0..nt {
+        let i0 = mesh.indices[t * 3].to_u64()
+        let i1 = mesh.indices[t * 3 + 1].to_u64()
+        let i2 = mesh.indices[t * 3 + 2].to_u64()
+        if i0 < nv && i1 < nv && i2 < nv {
+            valid_tris += 1
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(84 + valid_tris * 50)
+    let hdr_src = if header.is_empty() { "BloodCraft Binary STL" } else { header }
+    let hdr_len = if hdr_src.len() > 80 { 80 } else { hdr_src.len() }
+    for i in 0..hdr_len {
+        out.push_byte(hdr_src.byte(i))
+    }
+    for _ in hdr_len..80 {
+        out.push_byte(0u8)
+    }
+    out.push_u32_le(valid_tris.to_u32())
+
+    for t in 0..nt {
+        let i0 = mesh.indices[t * 3].to_u64()
+        let i1 = mesh.indices[t * 3 + 1].to_u64()
+        let i2 = mesh.indices[t * 3 + 2].to_u64()
+        if i0 >= nv || i1 >= nv || i2 >= nv { continue }
+        let p0 = mesh.positions[i0]
+        let p1 = mesh.positions[i1]
+        let p2 = mesh.positions[i2]
+        let n = p1.sub(p0).cross(p2.sub(p0)).try_normalize() ?? bc_math.Vec3.unit_z()
+        push_f32_le(mut out, n.x)
+        push_f32_le(mut out, n.y)
+        push_f32_le(mut out, n.z)
+        push_f32_le(mut out, p0.x)
+        push_f32_le(mut out, p0.y)
+        push_f32_le(mut out, p0.z)
+        push_f32_le(mut out, p1.x)
+        push_f32_le(mut out, p1.y)
+        push_f32_le(mut out, p1.z)
+        push_f32_le(mut out, p2.x)
+        push_f32_le(mut out, p2.y)
+        push_f32_le(mut out, p2.z)
+        out.push_u16_le(0u16)
+    }
+    out.into_vec()
+}
+
+/// Exports `mesh` to an ASCII STL string.
+pub fn export_stl_ascii(mesh: bc_geom.TriMesh, name: str) -> str {
+    let solid_name = if name.is_empty() { "model" } else { name }
+    let out = std.bytes.Bytes.new()
+    out.push_str("solid ")
+    out.push_str(solid_name)
+    out.push_byte('\n')
+
+    let nt = mesh.tri_count()
+    let nv = mesh.positions.len()
+    for t in 0..nt {
+        let i0 = mesh.indices[t * 3].to_u64()
+        let i1 = mesh.indices[t * 3 + 1].to_u64()
+        let i2 = mesh.indices[t * 3 + 2].to_u64()
+        if i0 >= nv || i1 >= nv || i2 >= nv { continue }
+        let p0 = mesh.positions[i0]
+        let p1 = mesh.positions[i1]
+        let p2 = mesh.positions[i2]
+        let n = p1.sub(p0).cross(p2.sub(p0)).try_normalize() ?? bc_math.Vec3.unit_z()
+
+        out.push_str("  facet normal ")
+        bytes_push_f64(mut out, n.x)
+        out.push_byte(' ')
+        bytes_push_f64(mut out, n.y)
+        out.push_byte(' ')
+        bytes_push_f64(mut out, n.z)
+        out.push_str("\n    outer loop\n")
+
+        let pts: [bc_math.Vec3; 3] = [p0, p1, p2]
+        for k in 0..3u64 {
+            out.push_str("      vertex ")
+            bytes_push_f64(mut out, pts[k].x)
+            out.push_byte(' ')
+            bytes_push_f64(mut out, pts[k].y)
+            out.push_byte(' ')
+            bytes_push_f64(mut out, pts[k].z)
+            out.push_byte('\n')
+        }
+        out.push_str("    endloop\n  endfacet\n")
+    }
+    out.push_str("endsolid ")
+    out.push_str(solid_name)
+    out.push_byte('\n')
+    bytes_into_string(move out)
+}
+
+/// Imports a binary STL buffer.
+priv fn import_stl_binary_bytes(bytes: [u8]) -> bc_geom.TriMesh fails { IoError } {
+    if bytes.len() < 84 {
+        fail io_err("STL", "Binary STL is shorter than 84 bytes")
+    }
+    let tri_count = std.bytes.load_u32_le(bytes, 80).to_u64()
+    let expected = 84 + tri_count * 50
+    if bytes.len() < expected {
+        fail io_err("STL", "Binary STL is truncated")
+    }
+    let m = bc_geom.TriMesh.new()
+    for t in 0..tri_count {
+        let base = 84 + t * 50
+        let nx = load_f32_le(bytes, base)
+        let ny = load_f32_le(bytes, base + 4)
+        let nz = load_f32_le(bytes, base + 8)
+        let p0 = bc_math.Vec3.new(
+            load_f32_le(bytes, base + 12),
+            load_f32_le(bytes, base + 16),
+            load_f32_le(bytes, base + 20),
+        )
+        let p1 = bc_math.Vec3.new(
+            load_f32_le(bytes, base + 24),
+            load_f32_le(bytes, base + 28),
+            load_f32_le(bytes, base + 32),
+        )
+        let p2 = bc_math.Vec3.new(
+            load_f32_le(bytes, base + 36),
+            load_f32_le(bytes, base + 40),
+            load_f32_le(bytes, base + 44),
+        )
+        let stored_n = bc_math.Vec3.new(nx, ny, nz)
+        let n = stored_n.try_normalize() ?? (p1.sub(p0).cross(p2.sub(p0)).try_normalize() ?? bc_math.Vec3.unit_z())
+        let vbase = m.positions.len().to_u32()
+        m.positions.push(p0)
+        m.positions.push(p1)
+        m.positions.push(p2)
+        m.normals.push(n)
+        m.normals.push(n)
+        m.normals.push(n)
+        m.uvs.push(bc_math.Vec2.zero())
+        m.uvs.push(bc_math.Vec2.zero())
+        m.uvs.push(bc_math.Vec2.zero())
+        m.indices.push(vbase)
+        m.indices.push(vbase + 1)
+        m.indices.push(vbase + 2)
+        m.face_ids.push(0u32)
+    }
+    m
+}
+
+/// Imports an ASCII STL string.
+priv fn import_stl_ascii_str(text: str) -> bc_geom.TriMesh fails { IoError } {
+    let spans = split_line_spans(text)
+    let m = bc_geom.TriMesh.new()
+    let cur_normal = bc_math.Vec3.zero()
+    let verts: Vec<bc_math.Vec3> = []
+    let saw_solid = false
+    let saw_endsolid = false
+
+    for s_idx in 0..spans.len() {
+        let (a, b) = spans[s_idx]
+        let line_v: view str = text[a..b]
+        let trimmed: view str = line_v.trim_view()
+        if trimmed.is_empty() { continue }
+        let toks = split_ws(trimmed.to_owned())
+        if toks.is_empty() { continue }
+        let kw = std.text.ascii_lower_str(toks[0])
+        if kw == "solid" {
+            saw_solid = true
+        } else if kw == "endsolid" {
+            saw_endsolid = true
+        } else if kw == "facet" && toks.len() >= 5 && std.text.eq_ignore_ascii_case(toks[1], "normal") {
+            let nx = parse_f64_io(toks[2], "STL")?
+            let ny = parse_f64_io(toks[3], "STL")?
+            let nz = parse_f64_io(toks[4], "STL")?
+            cur_normal = bc_math.Vec3.new(nx, ny, nz)
+            verts.clear()
+        } else if kw == "vertex" && toks.len() >= 4 {
+            let vx = parse_f64_io(toks[1], "STL")?
+            let vy = parse_f64_io(toks[2], "STL")?
+            let vz = parse_f64_io(toks[3], "STL")?
+            verts.push(bc_math.Vec3.new(vx, vy, vz))
+        } else if kw == "endfacet" {
+            if verts.len() >= 3 {
+                let p0 = verts[0]
+                let p1 = verts[1]
+                let p2 = verts[2]
+                let n = cur_normal.try_normalize() ?? (p1.sub(p0).cross(p2.sub(p0)).try_normalize() ?? bc_math.Vec3.unit_z())
+                let vbase = m.positions.len().to_u32()
+                m.positions.push(p0)
+                m.positions.push(p1)
+                m.positions.push(p2)
+                m.normals.push(n)
+                m.normals.push(n)
+                m.normals.push(n)
+                m.uvs.push(bc_math.Vec2.zero())
+                m.uvs.push(bc_math.Vec2.zero())
+                m.uvs.push(bc_math.Vec2.zero())
+                m.indices.push(vbase)
+                m.indices.push(vbase + 1)
+                m.indices.push(vbase + 2)
+                m.face_ids.push(0u32)
+            }
+            verts.clear()
+        }
+    }
+    if !saw_solid || (!saw_endsolid && m.tri_count() == 0) {
+        fail io_err("STL", "Malformed ASCII STL content")
+    }
+    m
+}
+
+/// Imports an STL byte slice, auto-detecting ASCII vs binary format.
+pub fn import_stl(bytes: [u8]) -> bc_geom.TriMesh fails { IoError } {
+    if bytes.is_empty() {
+        fail io_err("STL", "STL input is empty")
+    }
+    // Check whether the length matches an exact binary STL payload
+    let matches_binary = if bytes.len() >= 84 {
+        let tc = std.bytes.load_u32_le(bytes, 80).to_u64()
+        84 + tc * 50 == bytes.len()
+    } else {
+        false
+    }
+
+    // Attempt ASCII detection when bytes are UTF-8 and start with "solid"
+    if std.bytes.is_valid_utf8(bytes) {
+        let text = bytes_to_str_io(bytes, "STL")?
+        let trimmed: view str = text.trim_view()
+        let starts_solid = if trimmed.len() >= 5 {
+            let head: view str = trimmed[0..5]
+            std.text.eq_ignore_ascii_case(head.to_owned(), "solid")
+        } else {
+            false
+        }
+        if starts_solid {
+            let has_facet = find_substr_from(text, "facet", 0) is .Some(_)
+                || find_substr_from(text, "FACET", 0) is .Some(_)
+            let has_end = find_substr_from(text, "endsolid", 0) is .Some(_)
+                || find_substr_from(text, "ENDSOLID", 0) is .Some(_)
+            if has_facet || (has_end && !matches_binary) {
+                return import_stl_ascii_str(text)?
+            }
+        }
+    }
+
+    if bytes.len() >= 84 {
+        return import_stl_binary_bytes(bytes)?
+    }
+    fail io_err("STL", "Input is neither valid ASCII STL nor valid binary STL")
+}
+
+// ---------------------------------------------------------------------------
+// 2. OBJ + MTL
+// ---------------------------------------------------------------------------
+
+/// Exports named meshes to `(obj_text, mtl_text)`.
+pub fn export_obj(meshes: [NamedMesh]) -> (str, str) {
+    let obj = std.bytes.Bytes.new()
+    let mtl = std.bytes.Bytes.new()
+    obj.push_str("# BloodCraft Wavefront OBJ\nmtllib material.mtl\n")
+    mtl.push_str("# BloodCraft Wavefront MTL\n")
+
+    let v_offset: u64 = 1
+    let vn_offset: u64 = 1
+    let vt_offset: u64 = 1
+
+    for mi in 0..meshes.len() {
+        let nm = meshes[mi]
+        let obj_name = if nm.name.is_empty() { "mesh_$mi" } else { nm.name }
+        let mat_name = sanitize_ident(
+            if nm.appearance.name.is_empty() { "mat_$mi" } else { nm.appearance.name },
+            "mat_$mi",
+        )
+
+        // Material entry
+        mtl.push_str("\nnewmtl ")
+        mtl.push_str(mat_name)
+        mtl.push_str("\nKd ")
+        bytes_push_f64(mut mtl, nm.appearance.color.r.to_f64())
+        mtl.push_byte(' ')
+        bytes_push_f64(mut mtl, nm.appearance.color.g.to_f64())
+        mtl.push_byte(' ')
+        bytes_push_f64(mut mtl, nm.appearance.color.b.to_f64())
+        mtl.push_str("\nd ")
+        bytes_push_f64(mut mtl, nm.appearance.opacity)
+        mtl.push_str("\nPr ")
+        bytes_push_f64(mut mtl, nm.appearance.pbr.roughness)
+        mtl.push_str("\nPm ")
+        bytes_push_f64(mut mtl, nm.appearance.pbr.metallic)
+        mtl.push_str("\nNi ")
+        bytes_push_f64(mut mtl, nm.appearance.pbr.dielectric_ior)
+        mtl.push_str("\nillum 2\n")
+
+        // Object geometry
+        obj.push_str("\no ")
+        obj.push_str(obj_name)
+        obj.push_str("\nusemtl ")
+        obj.push_str(mat_name)
+        obj.push_byte('\n')
+
+        let m = nm.mesh
+        let nv = m.positions.len()
+        let has_uvs = m.uvs.len() == nv && nv > 0
+        let has_nrms = m.normals.len() == nv && nv > 0
+
+        for i in 0..nv {
+            let p = m.positions[i]
+            obj.push_str("v ")
+            bytes_push_f64(mut obj, p.x)
+            obj.push_byte(' ')
+            bytes_push_f64(mut obj, p.y)
+            obj.push_byte(' ')
+            bytes_push_f64(mut obj, p.z)
+            obj.push_byte('\n')
+        }
+        if has_uvs {
+            for i in 0..nv {
+                let uv = m.uvs[i]
+                obj.push_str("vt ")
+                bytes_push_f64(mut obj, uv.x)
+                obj.push_byte(' ')
+                bytes_push_f64(mut obj, uv.y)
+                obj.push_byte('\n')
+            }
+        }
+        if has_nrms {
+            for i in 0..nv {
+                let n = m.normals[i]
+                obj.push_str("vn ")
+                bytes_push_f64(mut obj, n.x)
+                obj.push_byte(' ')
+                bytes_push_f64(mut obj, n.y)
+                obj.push_byte(' ')
+                bytes_push_f64(mut obj, n.z)
+                obj.push_byte('\n')
+            }
+        }
+
+        let nt = m.tri_count()
+        for t in 0..nt {
+            let i0 = m.indices[t * 3].to_u64()
+            let i1 = m.indices[t * 3 + 1].to_u64()
+            let i2 = m.indices[t * 3 + 2].to_u64()
+            if i0 >= nv || i1 >= nv || i2 >= nv { continue }
+            let idxs: [u64; 3] = [i0, i1, i2]
+            obj.push_byte('f')
+            for k in 0..3u64 {
+                obj.push_byte(' ')
+                bytes_push_u64(mut obj, v_offset + idxs[k])
+                if has_uvs && has_nrms {
+                    obj.push_byte('/')
+                    bytes_push_u64(mut obj, vt_offset + idxs[k])
+                    obj.push_byte('/')
+                    bytes_push_u64(mut obj, vn_offset + idxs[k])
+                } else if has_uvs {
+                    obj.push_byte('/')
+                    bytes_push_u64(mut obj, vt_offset + idxs[k])
+                } else if has_nrms {
+                    obj.push_str("//")
+                    bytes_push_u64(mut obj, vn_offset + idxs[k])
+                }
+            }
+            obj.push_byte('\n')
+        }
+
+        v_offset += nv
+        if has_uvs { vt_offset += nv }
+        if has_nrms { vn_offset += nv }
+    }
+
+    (bytes_into_string(move obj), bytes_into_string(move mtl))
+}
+
+/// Resolves a 1-based or negative OBJ index against `pool_len`.
+priv fn resolve_obj_index(raw: i64, pool_len: u64) -> u64 fails { IoError } {
+    if raw > 0 {
+        let idx = (raw - 1).to_u64()
+        if idx >= pool_len {
+            fail io_err("OBJ", "Face index out of range: $raw")
+        }
+        idx
+    } else if raw < 0 {
+        let back = (-raw).to_u64()
+        if back > pool_len {
+            fail io_err("OBJ", "Negative face index out of range: $raw")
+        }
+        pool_len - back
+    } else {
+        fail io_err("OBJ", "OBJ indices cannot be zero")
+    }
+}
+
+/// Parses one OBJ face vertex token (`v`, `v/vt`, `v//vn`, `v/vt/vn`).
+priv fn parse_obj_face_corner(
+    tok: str,
+    n_pos: u64,
+    n_uv: u64,
+    n_nrm: u64,
+) -> (u64, Option<u64>, Option<u64>) fails { IoError } {
+    let slashes: Vec<u64> = []
+    for i in 0..tok.len() {
+        if tok.byte(i) == '/' { slashes.push(i) }
+    }
+    if slashes.is_empty() {
+        let vi = resolve_obj_index(parse_i64_io(tok, "OBJ")?, n_pos)?
+        return (vi, .None, .None)
+    }
+    let s0 = slashes[0]
+    let p0: view str = tok[0..s0]
+    let vi = resolve_obj_index(parse_i64_io(p0.to_owned(), "OBJ")?, n_pos)?
+
+    if slashes.len() == 1 {
+        let p1: view str = tok[(s0 + 1)..tok.len()]
+        let uvi: Option<u64> = if p1.is_empty() {
+            .None
+        } else {
+            .Some(resolve_obj_index(parse_i64_io(p1.to_owned(), "OBJ")?, n_uv)?)
+        }
+        return (vi, uvi, .None)
+    }
+
+    let s1 = slashes[1]
+    let p1: view str = tok[(s0 + 1)..s1]
+    let p2: view str = tok[(s1 + 1)..tok.len()]
+    let uvi: Option<u64> = if p1.is_empty() {
+        .None
+    } else {
+        .Some(resolve_obj_index(parse_i64_io(p1.to_owned(), "OBJ")?, n_uv)?)
+    }
+    let ni: Option<u64> = if p2.is_empty() {
+        .None
+    } else {
+        .Some(resolve_obj_index(parse_i64_io(p2.to_owned(), "OBJ")?, n_nrm)?)
+    }
+    (vi, uvi, ni)
+}
+
+/// Imports Wavefront OBJ text into named meshes.
+pub fn import_obj(text: str) -> Vec<NamedMesh> fails { IoError } {
+    let positions: Vec<bc_math.Vec3> = []
+    let normals: Vec<bc_math.Vec3> = []
+    let uvs: Vec<bc_math.Vec2> = []
+    let out: Vec<NamedMesh> = []
+
+    let cur_name = "default"
+    let cur_app = bc_color.default_body_appearance()
+    let cur_mesh = bc_geom.TriMesh.new()
+
+    let spans = split_line_spans(text)
+    for si in 0..spans.len() {
+        let (a, b) = spans[si]
+        let raw_v: view str = text[a..b]
+        // Strip '#' comment
+        let line_end = raw_v.len()
+        for k in 0..raw_v.len() {
+            if raw_v.byte(k) == '#' {
+                line_end = k
+                break
+            }
+        }
+        let body_v: view str = raw_v[0..line_end]
+        let trimmed: view str = body_v.trim_view()
+        if trimmed.is_empty() { continue }
+        let toks = split_ws(trimmed.to_owned())
+        if toks.is_empty() { continue }
+        let cmd = toks[0]
+
+        if cmd == "v" {
+            if toks.len() < 4 { fail io_err("OBJ", "Vertex line needs 3 coordinates") }
+            positions.push(bc_math.Vec3.new(
+                parse_f64_io(toks[1], "OBJ")?,
+                parse_f64_io(toks[2], "OBJ")?,
+                parse_f64_io(toks[3], "OBJ")?,
+            ))
+        } else if cmd == "vn" {
+            if toks.len() < 4 { fail io_err("OBJ", "Normal line needs 3 coordinates") }
+            normals.push(bc_math.Vec3.new(
+                parse_f64_io(toks[1], "OBJ")?,
+                parse_f64_io(toks[2], "OBJ")?,
+                parse_f64_io(toks[3], "OBJ")?,
+            ))
+        } else if cmd == "vt" {
+            if toks.len() < 3 { fail io_err("OBJ", "Texcoord line needs 2 coordinates") }
+            uvs.push(bc_math.Vec2.new(
+                parse_f64_io(toks[1], "OBJ")?,
+                parse_f64_io(toks[2], "OBJ")?,
+            ))
+        } else if cmd == "o" || cmd == "g" {
+            if cur_mesh.tri_count() > 0 {
+                out.push(NamedMesh {
+                    name: cur_name.clone()
+                    mesh: cur_mesh
+                    appearance: cur_app.clone()
+                })
+                cur_mesh = bc_geom.TriMesh.new()
+            }
+            cur_name = if toks.len() >= 2 { toks[1].clone() } else { "default" }
+        } else if cmd == "usemtl" {
+            if toks.len() >= 2 {
+                cur_app = bc_color.find_appearance_preset(toks[1]) ?? bc_color.default_body_appearance()
+                cur_app.name = toks[1].clone()
+            }
+        } else if cmd == "f" {
+            if toks.len() < 4 { fail io_err("OBJ", "Face requires at least 3 vertices") }
+            let corners: Vec<(u64, Option<u64>, Option<u64>)> = []
+            for k in 1..toks.len() {
+                corners.push(parse_obj_face_corner(
+                    toks[k],
+                    positions.len(),
+                    uvs.len(),
+                    normals.len(),
+                )?)
+            }
+            // Fan triangulation for n-gons
+            let (v0, uv0, n0) = corners[0]
+            for k in 1..(corners.len() - 1) {
+                let (v1, uv1, n1) = corners[k]
+                let (v2, uv2, n2) = corners[k + 1]
+                let p0 = positions[v0]
+                let p1 = positions[v1]
+                let p2 = positions[v2]
+                let flat_n = p1.sub(p0).cross(p2.sub(p0)).try_normalize() ?? bc_math.Vec3.unit_z()
+                let fn0 = match n0 { .Some(idx) => normals[idx], .None => flat_n }
+                let fn1 = match n1 { .Some(idx) => normals[idx], .None => flat_n }
+                let fn2 = match n2 { .Some(idx) => normals[idx], .None => flat_n }
+                let t0 = match uv0 { .Some(idx) => uvs[idx], .None => bc_math.Vec2.zero() }
+                let t1 = match uv1 { .Some(idx) => uvs[idx], .None => bc_math.Vec2.zero() }
+                let t2 = match uv2 { .Some(idx) => uvs[idx], .None => bc_math.Vec2.zero() }
+
+                let base = cur_mesh.positions.len().to_u32()
+                cur_mesh.positions.push(p0)
+                cur_mesh.positions.push(p1)
+                cur_mesh.positions.push(p2)
+                cur_mesh.normals.push(fn0)
+                cur_mesh.normals.push(fn1)
+                cur_mesh.normals.push(fn2)
+                cur_mesh.uvs.push(t0)
+                cur_mesh.uvs.push(t1)
+                cur_mesh.uvs.push(t2)
+                cur_mesh.indices.push(base)
+                cur_mesh.indices.push(base + 1)
+                cur_mesh.indices.push(base + 2)
+                cur_mesh.face_ids.push(0u32)
+            }
+        }
+    }
+
+    if cur_mesh.tri_count() > 0 {
+        out.push(NamedMesh {
+            name: cur_name
+            mesh: cur_mesh
+            appearance: cur_app
+        })
+    }
+    if out.is_empty() {
+        fail io_err("OBJ", "OBJ input contains no faces")
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 3. PLY (ASCII & Binary Little/Big Endian)
+// ---------------------------------------------------------------------------
+
+/// Exports `mesh` to ASCII PLY text.
+pub fn export_ply_ascii(mesh: bc_geom.TriMesh) -> str {
+    let nv = mesh.positions.len()
+    let nt = mesh.tri_count()
+    let out = std.bytes.Bytes.new()
+    out.push_str("ply\nformat ascii 1.0\ncomment BloodCraft PLY\nelement vertex ")
+    bytes_push_u64(mut out, nv)
+    out.push_str("\nproperty float x\nproperty float y\nproperty float z\nproperty float nx\nproperty float ny\nproperty float nz\nelement face ")
+    bytes_push_u64(mut out, nt)
+    out.push_str("\nproperty list uchar int vertex_indices\nend_header\n")
+
+    for i in 0..nv {
+        let p = mesh.positions[i]
+        let n = if i < mesh.normals.len() { mesh.normals[i] } else { bc_math.Vec3.unit_z() }
+        bytes_push_f64(mut out, p.x)
+        out.push_byte(' ')
+        bytes_push_f64(mut out, p.y)
+        out.push_byte(' ')
+        bytes_push_f64(mut out, p.z)
+        out.push_byte(' ')
+        bytes_push_f64(mut out, n.x)
+        out.push_byte(' ')
+        bytes_push_f64(mut out, n.y)
+        out.push_byte(' ')
+        bytes_push_f64(mut out, n.z)
+        out.push_byte('\n')
+    }
+    for t in 0..nt {
+        out.push_str("3 ")
+        bytes_push_u64(mut out, mesh.indices[t * 3].to_u64())
+        out.push_byte(' ')
+        bytes_push_u64(mut out, mesh.indices[t * 3 + 1].to_u64())
+        out.push_byte(' ')
+        bytes_push_u64(mut out, mesh.indices[t * 3 + 2].to_u64())
+        out.push_byte('\n')
+    }
+    bytes_into_string(move out)
+}
+
+/// Exports `mesh` to binary little-endian PLY bytes.
+pub fn export_ply_binary(mesh: bc_geom.TriMesh) -> Vec<u8> {
+    let nv = mesh.positions.len()
+    let nt = mesh.tri_count()
+    let out = std.bytes.Bytes.with_capacity(256 + nv * 24 + nt * 13)
+    out.push_str("ply\nformat binary_little_endian 1.0\ncomment BloodCraft PLY\nelement vertex ")
+    bytes_push_u64(mut out, nv)
+    out.push_str("\nproperty float x\nproperty float y\nproperty float z\nproperty float nx\nproperty float ny\nproperty float nz\nelement face ")
+    bytes_push_u64(mut out, nt)
+    out.push_str("\nproperty list uchar uint vertex_indices\nend_header\n")
+
+    for i in 0..nv {
+        let p = mesh.positions[i]
+        let n = if i < mesh.normals.len() { mesh.normals[i] } else { bc_math.Vec3.unit_z() }
+        push_f32_le(mut out, p.x)
+        push_f32_le(mut out, p.y)
+        push_f32_le(mut out, p.z)
+        push_f32_le(mut out, n.x)
+        push_f32_le(mut out, n.y)
+        push_f32_le(mut out, n.z)
+    }
+    for t in 0..nt {
+        out.push_byte(3u8)
+        out.push_u32_le(mesh.indices[t * 3])
+        out.push_u32_le(mesh.indices[t * 3 + 1])
+        out.push_u32_le(mesh.indices[t * 3 + 2])
+    }
+    out.into_vec()
+}
+
+/// PLY scalar property types.
+@derive(Copy, Eq)
+priv enum PlyType {
+    I8, U8, I16, U16, I32, U32, F32, F64
+}
+
+/// Parses a PLY type name.
+priv fn parse_ply_type(name: str) -> PlyType fails { IoError } {
+    match name {
+        "char" | "int8" => .I8
+        "uchar" | "uint8" => .U8
+        "short" | "int16" => .I16
+        "ushort" | "uint16" => .U16
+        "int" | "int32" => .I32
+        "uint" | "uint32" => .U32
+        "float" | "float32" => .F32
+        "double" | "float64" => .F64
+        _ => fail io_err("PLY", "Unsupported PLY scalar type: $name")
+    }
+}
+
+/// Reads one binary PLY scalar value as `f64` and advances `pos`.
+priv fn read_ply_scalar(bytes: [u8], mut pos: u64, ty: PlyType, big_endian: bool) -> f64 fails { IoError } {
+    let n = bytes.len()
+    match ty {
+        .I8 => {
+            if pos + 1 > n { fail io_err("PLY", "Unexpected EOF reading int8") }
+            let v = bytes[pos].to_i8().to_f64()
+            pos += 1
+            v
+        }
+        .U8 => {
+            if pos + 1 > n { fail io_err("PLY", "Unexpected EOF reading uint8") }
+            let v = bytes[pos].to_f64()
+            pos += 1
+            v
+        }
+        .I16 => {
+            if pos + 2 > n { fail io_err("PLY", "Unexpected EOF reading int16") }
+            let v = if big_endian { std.bytes.load_i16_be(bytes, pos) } else { std.bytes.load_i16_le(bytes, pos) }
+            pos += 2
+            v.to_f64()
+        }
+        .U16 => {
+            if pos + 2 > n { fail io_err("PLY", "Unexpected EOF reading uint16") }
+            let v = if big_endian { std.bytes.load_u16_be(bytes, pos) } else { std.bytes.load_u16_le(bytes, pos) }
+            pos += 2
+            v.to_f64()
+        }
+        .I32 => {
+            if pos + 4 > n { fail io_err("PLY", "Unexpected EOF reading int32") }
+            let v = if big_endian { std.bytes.load_i32_be(bytes, pos) } else { std.bytes.load_i32_le(bytes, pos) }
+            pos += 4
+            v.to_f64()
+        }
+        .U32 => {
+            if pos + 4 > n { fail io_err("PLY", "Unexpected EOF reading uint32") }
+            let v = if big_endian { std.bytes.load_u32_be(bytes, pos) } else { std.bytes.load_u32_le(bytes, pos) }
+            pos += 4
+            v.to_f64()
+        }
+        .F32 => {
+            if pos + 4 > n { fail io_err("PLY", "Unexpected EOF reading float32") }
+            let v = if big_endian { load_f32_be(bytes, pos) } else { load_f32_le(bytes, pos) }
+            pos += 4
+            v
+        }
+        .F64 => {
+            if pos + 8 > n { fail io_err("PLY", "Unexpected EOF reading float64") }
+            let v = if big_endian { load_f64_be(bytes, pos) } else { load_f64_le(bytes, pos) }
+            pos += 8
+            v
+        }
+    }
+}
+
+/// Reads one binary PLY integer value as `u64` and advances `pos`.
+priv fn read_ply_uint(bytes: [u8], mut pos: u64, ty: PlyType, big_endian: bool) -> u64 fails { IoError } {
+    let f = read_ply_scalar(bytes, mut pos, ty, big_endian)?
+    if f < 0.0 {
+        fail io_err("PLY", "Negative index or count in binary PLY")
+    }
+    f.to_u64()
+}
+
+/// One PLY property descriptor.
+priv struct PlyProp {
+    priv name: str
+    priv is_list: bool
+    priv count_ty: PlyType
+    priv val_ty: PlyType
+}
+
+/// One PLY element descriptor.
+priv struct PlyElem {
+    priv name: str
+    priv count: u64
+    priv props: Vec<PlyProp>
+}
+
+/// Imports ASCII or binary PLY bytes into a `TriMesh`.
+pub fn import_ply(bytes: [u8]) -> bc_geom.TriMesh fails { IoError } {
+    // Locate "end_header\n" or "end_header\r\n" in the byte stream
+    let n = bytes.len()
+    if n < 14 { fail io_err("PLY", "PLY input is too short") }
+
+    let header_end: Option<u64> = .None
+    let line_start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if bytes[i] == '\n' {
+            let line_end = if i > line_start && bytes[i - 1] == '\r' { i - 1 } else { i }
+            let line_s = bytes_to_str_io(bytes[line_start..line_end], "PLY")?
+            let trimmed: view str = line_s.trim_view()
+            if trimmed == "end_header" {
+                header_end = .Some(i + 1)
+                break
+            }
+            line_start = i + 1
+        }
+        i += 1
+    }
+    let .Some(data_start) = header_end else {
+        fail io_err("PLY", "Missing PLY end_header line")
+    }
+
+    let header_text = bytes_to_str_io(bytes[0..data_start], "PLY")?
+    let spans = split_line_spans(header_text)
+    if spans.is_empty() { fail io_err("PLY", "Empty PLY header") }
+
+    let is_ascii = false
+    let is_be = false
+    let saw_format = false
+    let saw_ply = false
+    let elems: Vec<PlyElem> = []
+
+    for si in 0..spans.len() {
+        let (a, b) = spans[si]
+        let lv: view str = header_text[a..b]
+        let trimmed: view str = lv.trim_view()
+        if trimmed.is_empty() { continue }
+        let toks = split_ws(trimmed.to_owned())
+        if toks.is_empty() { continue }
+        let kw = toks[0]
+        if kw == "ply" {
+            saw_ply = true
+        } else if kw == "format" && toks.len() >= 2 {
+            saw_format = true
+            if toks[1] == "ascii" {
+                is_ascii = true
+            } else if toks[1] == "binary_little_endian" {
+                is_ascii = false
+                is_be = false
+            } else if toks[1] == "binary_big_endian" {
+                is_ascii = false
+                is_be = true
+            } else {
+                fail io_err("PLY", "Unsupported PLY format: ${toks[1]}")
+            }
+        } else if kw == "element" && toks.len() >= 3 {
+            let cnt = parse_u64_io(toks[2], "PLY")?
+            elems.push(PlyElem { name: toks[1].clone(), count: cnt, props: [] })
+        } else if kw == "property" && !elems.is_empty() {
+            let last = elems.len() - 1
+            if toks.len() >= 5 && toks[1] == "list" {
+                let cty = parse_ply_type(toks[2])?
+                let vty = parse_ply_type(toks[3])?
+                elems[last].props.push(PlyProp {
+                    name: toks[4].clone()
+                    is_list: true
+                    count_ty: cty
+                    val_ty: vty
+                })
+            } else if toks.len() >= 3 {
+                let vty = parse_ply_type(toks[1])?
+                elems[last].props.push(PlyProp {
+                    name: toks[2].clone()
+                    is_list: false
+                    count_ty: .U8
+                    val_ty: vty
+                })
+            }
+        }
+    }
+
+    if !saw_ply || !saw_format {
+        fail io_err("PLY", "Invalid PLY header")
+    }
+
+    let mesh = bc_geom.TriMesh.new()
+    let has_normals = false
+
+    if is_ascii {
+        let body = bytes_to_str_io(bytes[data_start..n], "PLY")?
+        let lspans = split_line_spans(body)
+        let cursor: u64 = 0
+        for ei in 0..elems.len() {
+            let elem = elems[ei]
+            let is_vert = elem.name == "vertex"
+            let is_face = elem.name == "face"
+            for _ in 0..elem.count {
+                while cursor < lspans.len() {
+                    let (la, lb) = lspans[cursor]
+                    let lv: view str = body[la..lb]
+                    if !lv.trim_view().is_empty() { break }
+                    cursor += 1
+                }
+                if cursor >= lspans.len() {
+                    fail io_err("PLY", "Unexpected EOF in ASCII PLY body")
+                }
+                let (la, lb) = lspans[cursor]
+                cursor += 1
+                let lv: view str = body[la..lb]
+                let toks = split_ws(lv.to_owned())
+
+                if is_vert {
+                    let px = 0.0
+                    let py = 0.0
+                    let pz = 0.0
+                    let nx = 0.0
+                    let ny = 0.0
+                    let nz = 0.0
+                    let u = 0.0
+                    let v = 0.0
+                    let ti: u64 = 0
+                    for pi in 0..elem.props.len() {
+                        let prop = elem.props[pi]
+                        if prop.is_list {
+                            if ti >= toks.len() { fail io_err("PLY", "Truncated PLY list property") }
+                            let lcnt = parse_u64_io(toks[ti], "PLY")?
+                            ti += 1 + lcnt
+                        } else {
+                            if ti >= toks.len() { fail io_err("PLY", "Truncated PLY vertex row") }
+                            let val = parse_f64_io(toks[ti], "PLY")?
+                            ti += 1
+                            if prop.name == "x" { px = val }
+                            else if prop.name == "y" { py = val }
+                            else if prop.name == "z" { pz = val }
+                            else if prop.name == "nx" { nx = val; has_normals = true }
+                            else if prop.name == "ny" { ny = val; has_normals = true }
+                            else if prop.name == "nz" { nz = val; has_normals = true }
+                            else if prop.name == "u" || prop.name == "s" { u = val }
+                            else if prop.name == "v" || prop.name == "t" { v = val }
+                        }
+                    }
+                    mesh.positions.push(bc_math.Vec3.new(px, py, pz))
+                    mesh.normals.push(bc_math.Vec3.new(nx, ny, nz))
+                    mesh.uvs.push(bc_math.Vec2.new(u, v))
+                } else if is_face {
+                    let ti: u64 = 0
+                    for pi in 0..elem.props.len() {
+                        let prop = elem.props[pi]
+                        if prop.is_list {
+                            if ti >= toks.len() { fail io_err("PLY", "Truncated PLY face row") }
+                            let lcnt = parse_u64_io(toks[ti], "PLY")?
+                            ti += 1
+                            if ti + lcnt > toks.len() { fail io_err("PLY", "Truncated PLY face indices") }
+                            if (prop.name == "vertex_indices" || prop.name == "vertex_index") && lcnt >= 3 {
+                                let i0 = parse_u64_io(toks[ti], "PLY")?
+                                for k in 1..(lcnt - 1) {
+                                    let i1 = parse_u64_io(toks[ti + k], "PLY")?
+                                    let i2 = parse_u64_io(toks[ti + k + 1], "PLY")?
+                                    if i0 >= mesh.positions.len() || i1 >= mesh.positions.len() || i2 >= mesh.positions.len() {
+                                        fail io_err("PLY", "PLY face index out of range")
+                                    }
+                                    mesh.indices.push(i0.to_u32())
+                                    mesh.indices.push(i1.to_u32())
+                                    mesh.indices.push(i2.to_u32())
+                                    mesh.face_ids.push(0u32)
+                                }
+                            }
+                            ti += lcnt
+                        } else {
+                            ti += 1
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        let pos = data_start
+        for ei in 0..elems.len() {
+            let elem = elems[ei]
+            let is_vert = elem.name == "vertex"
+            let is_face = elem.name == "face"
+            for _ in 0..elem.count {
+                if is_vert {
+                    let px = 0.0
+                    let py = 0.0
+                    let pz = 0.0
+                    let nx = 0.0
+                    let ny = 0.0
+                    let nz = 0.0
+                    let u = 0.0
+                    let v = 0.0
+                    for pi in 0..elem.props.len() {
+                        let prop = elem.props[pi]
+                        if prop.is_list {
+                            let lcnt = read_ply_uint(bytes, mut pos, prop.count_ty, is_be)?
+                            for _ in 0..lcnt {
+                                let _ = read_ply_scalar(bytes, mut pos, prop.val_ty, is_be)?
+                            }
+                        } else {
+                            let val = read_ply_scalar(bytes, mut pos, prop.val_ty, is_be)?
+                            if prop.name == "x" { px = val }
+                            else if prop.name == "y" { py = val }
+                            else if prop.name == "z" { pz = val }
+                            else if prop.name == "nx" { nx = val; has_normals = true }
+                            else if prop.name == "ny" { ny = val; has_normals = true }
+                            else if prop.name == "nz" { nz = val; has_normals = true }
+                            else if prop.name == "u" || prop.name == "s" { u = val }
+                            else if prop.name == "v" || prop.name == "t" { v = val }
+                        }
+                    }
+                    mesh.positions.push(bc_math.Vec3.new(px, py, pz))
+                    mesh.normals.push(bc_math.Vec3.new(nx, ny, nz))
+                    mesh.uvs.push(bc_math.Vec2.new(u, v))
+                } else if is_face {
+                    for pi in 0..elem.props.len() {
+                        let prop = elem.props[pi]
+                        if prop.is_list {
+                            let lcnt = read_ply_uint(bytes, mut pos, prop.count_ty, is_be)?
+                            let face_idxs = Vec.with_capacity<u64>(lcnt)
+                            for _ in 0..lcnt {
+                                face_idxs.push(read_ply_uint(bytes, mut pos, prop.val_ty, is_be)?)
+                            }
+                            if (prop.name == "vertex_indices" || prop.name == "vertex_index") && lcnt >= 3 {
+                                let i0 = face_idxs[0]
+                                for k in 1..(lcnt - 1) {
+                                    let i1 = face_idxs[k]
+                                    let i2 = face_idxs[k + 1]
+                                    if i0 >= mesh.positions.len() || i1 >= mesh.positions.len() || i2 >= mesh.positions.len() {
+                                        fail io_err("PLY", "PLY face index out of range")
+                                    }
+                                    mesh.indices.push(i0.to_u32())
+                                    mesh.indices.push(i1.to_u32())
+                                    mesh.indices.push(i2.to_u32())
+                                    mesh.face_ids.push(0u32)
+                                }
+                            }
+                        } else {
+                            let _ = read_ply_scalar(bytes, mut pos, prop.val_ty, is_be)?
+                        }
+                    }
+                } else {
+                    for pi in 0..elem.props.len() {
+                        let prop = elem.props[pi]
+                        if prop.is_list {
+                            let lcnt = read_ply_uint(bytes, mut pos, prop.count_ty, is_be)?
+                            for _ in 0..lcnt {
+                                let _ = read_ply_scalar(bytes, mut pos, prop.val_ty, is_be)?
+                            }
+                        } else {
+                            let _ = read_ply_scalar(bytes, mut pos, prop.val_ty, is_be)?
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !has_normals && !mesh.positions.is_empty() {
+        mesh.compute_smooth_normals()
+    }
+    mesh
+}
+
+// ---------------------------------------------------------------------------
+// 4. glTF 2.0 / GLB
+// ---------------------------------------------------------------------------
+
+/// Appends a JSON-escaped string literal (including quotes) to `b`.
+priv fn push_json_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_byte('"')
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '"' { b.push_str("\\\"") }
+        else if c == '\\' { b.push_str("\\\\") }
+        else if c == '\n' { b.push_str("\\n") }
+        else if c == '\r' { b.push_str("\\r") }
+        else if c == '\t' { b.push_str("\\t") }
+        else if c < 0x20u8 { b.push_byte(' ') }
+        else { b.push_byte(c) }
+    }
+    b.push_byte('"')
+}
+
+/// Pads `b` to a 4-byte boundary with `pad_byte`.
+priv fn pad_to_4(mut b: std.bytes.Bytes, pad_byte: u8) {
+    let rem = b.len() % 4
+    if rem != 0 {
+        for _ in 0..(4 - rem) {
+            b.push_byte(pad_byte)
+        }
+    }
+}
+
+/// Exports named meshes as a valid binary glTF 2.0 (`.glb`) byte buffer.
+pub fn export_glb(meshes: [NamedMesh]) -> Vec<u8> {
+    let bin = std.bytes.Bytes.new()
+    let bv_json = std.bytes.Bytes.new()
+    let acc_json = std.bytes.Bytes.new()
+    let mat_json = std.bytes.Bytes.new()
+    let mesh_json = std.bytes.Bytes.new()
+    let node_json = std.bytes.Bytes.new()
+    let scene_nodes = std.bytes.Bytes.new()
+
+    let bv_count: u64 = 0
+    let acc_count: u64 = 0
+
+    for mi in 0..meshes.len() {
+        let nm = meshes[mi]
+        let m = nm.mesh
+        let nv = m.positions.len()
+        let ni = m.indices.len()
+        let name = if nm.name.is_empty() { "mesh_$mi" } else { nm.name }
+
+        // Positions bufferView + accessor
+        pad_to_4(mut bin, 0u8)
+        let pos_off = bin.len()
+        let min_x = std.f64.INFINITY
+        let min_y = std.f64.INFINITY
+        let min_z = std.f64.INFINITY
+        let max_x = std.f64.NEG_INFINITY
+        let max_y = std.f64.NEG_INFINITY
+        let max_z = std.f64.NEG_INFINITY
+        for i in 0..nv {
+            let p = m.positions[i]
+            push_f32_le(mut bin, p.x)
+            push_f32_le(mut bin, p.y)
+            push_f32_le(mut bin, p.z)
+            min_x = std.f64.min(min_x, p.x)
+            min_y = std.f64.min(min_y, p.y)
+            min_z = std.f64.min(min_z, p.z)
+            max_x = std.f64.max(max_x, p.x)
+            max_y = std.f64.max(max_y, p.y)
+            max_z = std.f64.max(max_z, p.z)
+        }
+        if nv == 0 {
+            min_x = 0.0; min_y = 0.0; min_z = 0.0
+            max_x = 0.0; max_y = 0.0; max_z = 0.0
+        }
+        let pos_len = bin.len() - pos_off
+        let pos_bv = bv_count
+        bv_count += 1
+        if pos_bv > 0 { bv_json.push_byte(',') }
+        bv_json.push_str("{\"buffer\":0,\"byteOffset\":")
+        bytes_push_u64(mut bv_json, pos_off)
+        bv_json.push_str(",\"byteLength\":")
+        bytes_push_u64(mut bv_json, pos_len)
+        bv_json.push_str(",\"target\":34962}")
+
+        let pos_acc = acc_count
+        acc_count += 1
+        if pos_acc > 0 { acc_json.push_byte(',') }
+        acc_json.push_str("{\"bufferView\":")
+        bytes_push_u64(mut acc_json, pos_bv)
+        acc_json.push_str(",\"componentType\":5126,\"count\":")
+        bytes_push_u64(mut acc_json, nv)
+        acc_json.push_str(",\"type\":\"VEC3\",\"min\":[")
+        bytes_push_f64(mut acc_json, min_x)
+        acc_json.push_byte(',')
+        bytes_push_f64(mut acc_json, min_y)
+        acc_json.push_byte(',')
+        bytes_push_f64(mut acc_json, min_z)
+        acc_json.push_str("],\"max\":[")
+        bytes_push_f64(mut acc_json, max_x)
+        acc_json.push_byte(',')
+        bytes_push_f64(mut acc_json, max_y)
+        acc_json.push_byte(',')
+        bytes_push_f64(mut acc_json, max_z)
+        acc_json.push_str("]}")
+
+        // Normals bufferView + accessor
+        pad_to_4(mut bin, 0u8)
+        let nrm_off = bin.len()
+        for i in 0..nv {
+            let n = if i < m.normals.len() { m.normals[i] } else { bc_math.Vec3.unit_z() }
+            push_f32_le(mut bin, n.x)
+            push_f32_le(mut bin, n.y)
+            push_f32_le(mut bin, n.z)
+        }
+        let nrm_len = bin.len() - nrm_off
+        let nrm_bv = bv_count
+        bv_count += 1
+        bv_json.push_str(",{\"buffer\":0,\"byteOffset\":")
+        bytes_push_u64(mut bv_json, nrm_off)
+        bv_json.push_str(",\"byteLength\":")
+        bytes_push_u64(mut bv_json, nrm_len)
+        bv_json.push_str(",\"target\":34962}")
+
+        let nrm_acc = acc_count
+        acc_count += 1
+        acc_json.push_str(",{\"bufferView\":")
+        bytes_push_u64(mut acc_json, nrm_bv)
+        acc_json.push_str(",\"componentType\":5126,\"count\":")
+        bytes_push_u64(mut acc_json, nv)
+        acc_json.push_str(",\"type\":\"VEC3\"}")
+
+        // Indices bufferView + accessor
+        pad_to_4(mut bin, 0u8)
+        let idx_off = bin.len()
+        for i in 0..ni {
+            bin.push_u32_le(m.indices[i])
+        }
+        let idx_len = bin.len() - idx_off
+        let idx_bv = bv_count
+        bv_count += 1
+        bv_json.push_str(",{\"buffer\":0,\"byteOffset\":")
+        bytes_push_u64(mut bv_json, idx_off)
+        bv_json.push_str(",\"byteLength\":")
+        bytes_push_u64(mut bv_json, idx_len)
+        bv_json.push_str(",\"target\":34963}")
+
+        let idx_acc = acc_count
+        acc_count += 1
+        acc_json.push_str(",{\"bufferView\":")
+        bytes_push_u64(mut acc_json, idx_bv)
+        acc_json.push_str(",\"componentType\":5125,\"count\":")
+        bytes_push_u64(mut acc_json, ni)
+        acc_json.push_str(",\"type\":\"SCALAR\"}")
+
+        // PBR material
+        if mi > 0 { mat_json.push_byte(',') }
+        mat_json.push_str("{\"name\":")
+        push_json_str(mut mat_json, nm.appearance.name)
+        mat_json.push_str(",\"pbrMetallicRoughness\":{\"baseColorFactor\":[")
+        bytes_push_f64(mut mat_json, nm.appearance.color.r.to_f64())
+        mat_json.push_byte(',')
+        bytes_push_f64(mut mat_json, nm.appearance.color.g.to_f64())
+        mat_json.push_byte(',')
+        bytes_push_f64(mut mat_json, nm.appearance.color.b.to_f64())
+        mat_json.push_byte(',')
+        bytes_push_f64(mut mat_json, nm.appearance.opacity)
+        mat_json.push_str("],\"metallicFactor\":")
+        bytes_push_f64(mut mat_json, nm.appearance.pbr.metallic)
+        mat_json.push_str(",\"roughnessFactor\":")
+        bytes_push_f64(mut mat_json, nm.appearance.pbr.roughness)
+        mat_json.push_byte('}')
+        if nm.appearance.opacity < 0.999 {
+            mat_json.push_str(",\"alphaMode\":\"BLEND\"")
+        }
+        mat_json.push_byte('}')
+
+        // Mesh entry
+        if mi > 0 { mesh_json.push_byte(',') }
+        mesh_json.push_str("{\"name\":")
+        push_json_str(mut mesh_json, name)
+        mesh_json.push_str(",\"primitives\":[{\"attributes\":{\"POSITION\":")
+        bytes_push_u64(mut mesh_json, pos_acc)
+        mesh_json.push_str(",\"NORMAL\":")
+        bytes_push_u64(mut mesh_json, nrm_acc)
+        mesh_json.push_str("},\"indices\":")
+        bytes_push_u64(mut mesh_json, idx_acc)
+        mesh_json.push_str(",\"material\":")
+        bytes_push_u64(mut mesh_json, mi)
+        mesh_json.push_str("}]}")
+
+        // Node entry
+        if mi > 0 {
+            node_json.push_byte(',')
+            scene_nodes.push_byte(',')
+        }
+        node_json.push_str("{\"name\":")
+        push_json_str(mut node_json, name)
+        node_json.push_str(",\"mesh\":")
+        bytes_push_u64(mut node_json, mi)
+        node_json.push_byte('}')
+        bytes_push_u64(mut scene_nodes, mi)
+    }
+
+    pad_to_4(mut bin, 0u8)
+
+    let json = std.bytes.Bytes.new()
+    json.push_str("{\"asset\":{\"version\":\"2.0\",\"generator\":\"BloodCraft\"},\"scene\":0,\"scenes\":[{\"nodes\":[")
+    json.push_bytes(scene_nodes.view_of())
+    json.push_str("]}],\"nodes\":[")
+    json.push_bytes(node_json.view_of())
+    json.push_str("],\"meshes\":[")
+    json.push_bytes(mesh_json.view_of())
+    json.push_str("],\"materials\":[")
+    json.push_bytes(mat_json.view_of())
+    json.push_str("],\"accessors\":[")
+    json.push_bytes(acc_json.view_of())
+    json.push_str("],\"bufferViews\":[")
+    json.push_bytes(bv_json.view_of())
+    json.push_str("],\"buffers\":[{\"byteLength\":")
+    bytes_push_u64(mut json, bin.len())
+    json.push_str("}]}")
+    pad_to_4(mut json, ' ')
+
+    let total_len = 12 + 8 + json.len() + 8 + bin.len()
+    let out = std.bytes.Bytes.with_capacity(total_len)
+    // 12-byte GLB header
+    out.push_u32_le(0x4654_6c67u32)
+    out.push_u32_le(2u32)
+    out.push_u32_le(total_len.to_u32())
+    // JSON chunk
+    out.push_u32_le(json.len().to_u32())
+    out.push_u32_le(0x4e4f_534au32)
+    out.push_bytes(json.view_of())
+    // BIN chunk
+    out.push_u32_le(bin.len().to_u32())
+    out.push_u32_le(0x004e_4942u32)
+    out.push_bytes(bin.view_of())
+    out.into_vec()
+}
+
+/// Extracts an `f64` from a JSON number value.
+priv fn json_as_f64(v: std.json.Value) -> Option<f64> {
+    match v {
+        .Number { value } => {
+            if (try std.num.parse_f64(value.text)) is .Ok(f) { .Some(f) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+/// Extracts a `u64` from a JSON number value.
+priv fn json_as_u64(v: std.json.Value) -> Option<u64> {
+    match v {
+        .Number { value } => {
+            let u_opt: Option<u64> = try std.num.parse_u64(value.text)
+            if u_opt is .Some(u) { return .Some(u) }
+            let f_opt: Option<f64> = try std.num.parse_f64(value.text)
+            match f_opt {
+                .Some(f) => if f >= 0.0 { .Some(f.to_u64()) } else { .None }
+                .None => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+/// Extracts a `str` from a JSON string value.
+priv fn json_as_str(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some(value.clone())
+        _ => .None
+    }
+}
+
+/// Returns the length of a JSON array value, or 0 for non-arrays.
+priv fn json_list_len(v: std.json.Value) -> u64 {
+    match v {
+        .List { items } => items.len()
+        _ => 0
+    }
+}
+
+/// Optional field lookup on a JSON object.
+priv fn json_get_opt(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if (try v.get(key)) is .Ok(val) { .Some(val) } else { .None }
+}
+
+/// Optional index lookup on a JSON array.
+priv fn json_at_opt(v: std.json.Value, idx: u64) -> Option<std.json.Value> {
+    if (try v.at(idx)) is .Ok(val) { .Some(val) } else { .None }
+}
+
+/// Parsed glTF bufferView entry.
+@derive(Copy)
+priv struct GltfBufferView {
+    priv byte_offset: u64
+    priv byte_length: u64
+    priv byte_stride: u64
+}
+
+/// Parsed glTF accessor entry.
+@derive(Copy)
+priv struct GltfAccessor {
+    priv buffer_view: u64
+    priv byte_offset: u64
+    priv component_type: u64
+    priv count: u64
+}
+
+/// Imports a binary glTF 2.0 (`.glb`) byte buffer into named meshes.
+pub fn import_glb(bytes: [u8]) -> Vec<NamedMesh> fails { IoError } {
+    let n = bytes.len()
+    if n < 20 { fail io_err("GLB", "GLB input is shorter than 20 bytes") }
+    let magic = std.bytes.load_u32_le(bytes, 0)
+    let version = std.bytes.load_u32_le(bytes, 4)
+    let total_len = std.bytes.load_u32_le(bytes, 8).to_u64()
+    if magic != 0x4654_6c67u32 { fail io_err("GLB", "Invalid GLB magic header") }
+    if version != 2u32 { fail io_err("GLB", "Unsupported glTF version: $version") }
+    if total_len > n { fail io_err("GLB", "GLB total length exceeds buffer size") }
+
+    let json_slice_start: u64 = 0
+    let json_slice_end: u64 = 0
+    let has_json = false
+    let bin_start: u64 = 0
+    let bin_end: u64 = 0
+    let has_bin = false
+
+    let pos: u64 = 12
+    while pos + 8 <= total_len {
+        let clen = std.bytes.load_u32_le(bytes, pos).to_u64()
+        let ctype = std.bytes.load_u32_le(bytes, pos + 4)
+        let data_s = pos + 8
+        if data_s > total_len || clen > total_len - data_s {
+            fail io_err("GLB", "GLB chunk exceeds total length")
+        }
+        if ctype == 0x4e4f_534au32 && !has_json {
+            json_slice_start = data_s
+            json_slice_end = data_s + clen
+            has_json = true
+        } else if ctype == 0x004e_4942u32 && !has_bin {
+            bin_start = data_s
+            bin_end = data_s + clen
+            has_bin = true
+        }
+        pos = data_s + clen
+    }
+
+    if !has_json { fail io_err("GLB", "GLB archive is missing JSON chunk") }
+    let root = try {
+        std.json.decode_value_bytes(bytes[json_slice_start..json_slice_end], 64)?
+    } catch {
+        _ => fail io_err("GLB", "Malformed JSON chunk in GLB")
+    }
+
+    let bin = if has_bin { bytes[bin_start..bin_end] } else { bytes[0..0] }
+
+    // Parse bufferViews
+    let bvs: Vec<GltfBufferView> = []
+    if json_get_opt(root, "bufferViews") is .Some(bv_arr) {
+        let nbv = json_list_len(bv_arr)
+        for i in 0..nbv {
+            if json_at_opt(bv_arr, i) is .Some(item) {
+                let bo = if json_get_opt(item, "byteOffset") is .Some(v) { json_as_u64(v) ?? 0 } else { 0 }
+                let bl = if json_get_opt(item, "byteLength") is .Some(v) { json_as_u64(v) ?? 0 } else { 0 }
+                let bs = if json_get_opt(item, "byteStride") is .Some(v) { json_as_u64(v) ?? 0 } else { 0 }
+                bvs.push(GltfBufferView { byte_offset: bo, byte_length: bl, byte_stride: bs })
+            }
+        }
+    }
+
+    // Parse accessors
+    let accs: Vec<GltfAccessor> = []
+    if json_get_opt(root, "accessors") is .Some(acc_arr) {
+        let nacc = json_list_len(acc_arr)
+        for i in 0..nacc {
+            if json_at_opt(acc_arr, i) is .Some(item) {
+                let bv = if json_get_opt(item, "bufferView") is .Some(v) { json_as_u64(v) ?? 0 } else { 0 }
+                let bo = if json_get_opt(item, "byteOffset") is .Some(v) { json_as_u64(v) ?? 0 } else { 0 }
+                let ct = if json_get_opt(item, "componentType") is .Some(v) { json_as_u64(v) ?? 0 } else { 0 }
+                let cnt = if json_get_opt(item, "count") is .Some(v) { json_as_u64(v) ?? 0 } else { 0 }
+                accs.push(GltfAccessor { buffer_view: bv, byte_offset: bo, component_type: ct, count: cnt })
+            }
+        }
+    }
+
+    // Parse materials
+    let mats: Vec<bc_color.Appearance> = []
+    if json_get_opt(root, "materials") is .Some(mat_arr) {
+        let nm = json_list_len(mat_arr)
+        for i in 0..nm {
+            let app = bc_color.default_body_appearance()
+            if json_at_opt(mat_arr, i) is .Some(item) {
+                if json_get_opt(item, "name") is .Some(nv) {
+                    if json_as_str(nv) is .Some(ns) { app.name = ns }
+                }
+                if json_get_opt(item, "pbrMetallicRoughness") is .Some(pbr) {
+                    if json_get_opt(pbr, "baseColorFactor") is .Some(bcf) {
+                        if json_list_len(bcf) >= 4 {
+                            let r = (if json_at_opt(bcf, 0) is .Some(x) { json_as_f64(x) ?? 0.7 } else { 0.7 }).to_f32()
+                            let g = (if json_at_opt(bcf, 1) is .Some(x) { json_as_f64(x) ?? 0.7 } else { 0.7 }).to_f32()
+                            let bl = (if json_at_opt(bcf, 2) is .Some(x) { json_as_f64(x) ?? 0.7 } else { 0.7 }).to_f32()
+                            let a = if json_at_opt(bcf, 3) is .Some(x) { json_as_f64(x) ?? 1.0 } else { 1.0 }
+                            app.color = bc_color.from_rgba(r, g, bl, a.to_f32())
+                            app.opacity = a
+                        }
+                    }
+                    if json_get_opt(pbr, "metallicFactor") is .Some(mf) {
+                        if json_as_f64(mf) is .Some(v) { app.pbr.metallic = v }
+                    }
+                    if json_get_opt(pbr, "roughnessFactor") is .Some(rf) {
+                        if json_as_f64(rf) is .Some(v) { app.pbr.roughness = v }
+                    }
+                }
+            }
+            mats.push(move app)
+        }
+    }
+
+    // Parse meshes
+    let out: Vec<NamedMesh> = []
+    let .Some(mesh_arr) = json_get_opt(root, "meshes") else {
+        fail io_err("GLB", "GLB JSON contains no meshes array")
+    }
+    let nmesh = json_list_len(mesh_arr)
+    for mi in 0..nmesh {
+        let .Some(mobj) = json_at_opt(mesh_arr, mi) else { continue }
+        let mname = if json_get_opt(mobj, "name") is .Some(nv) {
+            json_as_str(nv) ?? "mesh_$mi"
+        } else {
+            "mesh_$mi"
+        }
+        let .Some(prims) = json_get_opt(mobj, "primitives") else { continue }
+        let nprim = json_list_len(prims)
+        for pi in 0..nprim {
+            let .Some(prim) = json_at_opt(prims, pi) else { continue }
+            let .Some(attrs) = json_get_opt(prim, "attributes") else { continue }
+            let .Some(pos_v) = json_get_opt(attrs, "POSITION") else { continue }
+            let .Some(pos_idx) = json_as_u64(pos_v) else { continue }
+            if pos_idx >= accs.len() { fail io_err("GLB", "POSITION accessor out of range") }
+            let pa = accs[pos_idx]
+            if pa.buffer_view >= bvs.len() { fail io_err("GLB", "POSITION bufferView out of range") }
+            if pa.component_type != 5126 { fail io_err("GLB", "POSITION must be FLOAT32") }
+            let pbv = bvs[pa.buffer_view]
+            let p_stride = if pbv.byte_stride > 0 { pbv.byte_stride } else { 12 }
+            let p_base = pbv.byte_offset + pa.byte_offset
+
+            let tm = bc_geom.TriMesh.new()
+            for vi in 0..pa.count {
+                let off = p_base + vi * p_stride
+                if off + 12 > bin.len() { fail io_err("GLB", "POSITION data exceeds BIN chunk") }
+                tm.positions.push(bc_math.Vec3.new(
+                    load_f32_le(bin, off),
+                    load_f32_le(bin, off + 4),
+                    load_f32_le(bin, off + 8),
+                ))
+            }
+
+            // Optional NORMAL attribute
+            let loaded_normals = false
+            if json_get_opt(attrs, "NORMAL") is .Some(nv_val) {
+                if json_as_u64(nv_val) is .Some(n_idx) {
+                    if n_idx < accs.len() && accs[n_idx].buffer_view < bvs.len() && accs[n_idx].component_type == 5126 {
+                        let na = accs[n_idx]
+                        let nbv = bvs[na.buffer_view]
+                        let n_stride = if nbv.byte_stride > 0 { nbv.byte_stride } else { 12 }
+                        let n_base = nbv.byte_offset + na.byte_offset
+                        if na.count == pa.count {
+                            for vi in 0..na.count {
+                                let off = n_base + vi * n_stride
+                                if off + 12 > bin.len() { fail io_err("GLB", "NORMAL data exceeds BIN chunk") }
+                                tm.normals.push(bc_math.Vec3.new(
+                                    load_f32_le(bin, off),
+                                    load_f32_le(bin, off + 4),
+                                    load_f32_le(bin, off + 8),
+                                ))
+                            }
+                            loaded_normals = true
+                        }
+                    }
+                }
+            }
+
+            // Optional TEXCOORD_0 attribute
+            let loaded_uvs = false
+            if json_get_opt(attrs, "TEXCOORD_0") is .Some(uv_val) {
+                if json_as_u64(uv_val) is .Some(uv_idx) {
+                    if uv_idx < accs.len() && accs[uv_idx].buffer_view < bvs.len() && accs[uv_idx].component_type == 5126 {
+                        let ua = accs[uv_idx]
+                        let ubv = bvs[ua.buffer_view]
+                        let u_stride = if ubv.byte_stride > 0 { ubv.byte_stride } else { 8 }
+                        let u_base = ubv.byte_offset + ua.byte_offset
+                        if ua.count == pa.count {
+                            for vi in 0..ua.count {
+                                let off = u_base + vi * u_stride
+                                if off + 8 > bin.len() { fail io_err("GLB", "TEXCOORD_0 data exceeds BIN chunk") }
+                                tm.uvs.push(bc_math.Vec2.new(load_f32_le(bin, off), load_f32_le(bin, off + 4)))
+                            }
+                            loaded_uvs = true
+                        }
+                    }
+                }
+            }
+            if !loaded_uvs {
+                for _ in 0..pa.count { tm.uvs.push(bc_math.Vec2.zero()) }
+            }
+
+            // Indices (optional; non-indexed triangles fall back to 0..count)
+            if json_get_opt(prim, "indices") is .Some(iv) {
+                let .Some(i_idx) = json_as_u64(iv) else { fail io_err("GLB", "Invalid indices accessor") }
+                if i_idx >= accs.len() || accs[i_idx].buffer_view >= bvs.len() {
+                    fail io_err("GLB", "Indices accessor out of range")
+                }
+                let ia = accs[i_idx]
+                let ibv = bvs[ia.buffer_view]
+                let i_base = ibv.byte_offset + ia.byte_offset
+                for k in 0..ia.count {
+                    let vtx: u32 = if ia.component_type == 5125 {
+                        let off = i_base + k * 4
+                        if off + 4 > bin.len() { fail io_err("GLB", "UINT32 index out of bounds") }
+                        std.bytes.load_u32_le(bin, off)
+                    } else if ia.component_type == 5123 {
+                        let off = i_base + k * 2
+                        if off + 2 > bin.len() { fail io_err("GLB", "UINT16 index out of bounds") }
+                        std.bytes.load_u16_le(bin, off).to_u32()
+                    } else if ia.component_type == 5121 {
+                        let off = i_base + k
+                        if off + 1 > bin.len() { fail io_err("GLB", "UINT8 index out of bounds") }
+                        bin[off].to_u32()
+                    } else {
+                        fail io_err("GLB", "Unsupported index componentType: ${ia.component_type}")
+                    }
+                    if vtx.to_u64() >= tm.positions.len() {
+                        fail io_err("GLB", "GLB index exceeds vertex count")
+                    }
+                    tm.indices.push(vtx)
+                }
+            } else {
+                for vi in 0..pa.count { tm.indices.push(vi.to_u32()) }
+            }
+
+            let nt = tm.tri_count()
+            for _ in 0..nt { tm.face_ids.push(0u32) }
+            if !loaded_normals {
+                tm.compute_smooth_normals()
+            }
+
+            let app = if json_get_opt(prim, "material") is .Some(mv) {
+                if json_as_u64(mv) is .Some(mat_idx) {
+                    if mat_idx < mats.len() { mats[mat_idx].clone() } else { bc_color.default_body_appearance() }
+                } else {
+                    bc_color.default_body_appearance()
+                }
+            } else {
+                bc_color.default_body_appearance()
+            }
+
+            let pname = if nprim > 1 { "${mname}_$pi" } else { mname.clone() }
+            out.push(NamedMesh { name: pname, mesh: tm, appearance: app })
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 5. OpenUSD (`.usda`)
+// ---------------------------------------------------------------------------
+
+/// Exports named meshes to ASCII OpenUSD (`.usda`) text with `UsdPreviewSurface` materials.
+pub fn export_usda(meshes: [NamedMesh]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("#usda 1.0\n(\n    defaultPrim = \"Root\"\n    metersPerUnit = 0.001\n    upAxis = \"Z\"\n)\n\ndef Xform \"Root\"\n{\n    def Scope \"Materials\"\n    {\n")
+
+    for mi in 0..meshes.len() {
+        let app = meshes[mi].appearance
+        let mat_id = sanitize_ident(if app.name.is_empty() { "Mat_$mi" } else { app.name }, "Mat_$mi")
+        let full_id = "${mat_id}_$mi"
+        out.push_str("        def Material \"")
+        out.push_str(full_id)
+        out.push_str("\"\n        {\n            token outputs:surface.connect = </Root/Materials/")
+        out.push_str(full_id)
+        out.push_str("/PreviewSurface.outputs:surface>\n            def Shader \"PreviewSurface\"\n            {\n                uniform token info:id = \"UsdPreviewSurface\"\n                color3f inputs:diffuseColor = (")
+        bytes_push_f64(mut out, app.color.r.to_f64())
+        out.push_str(", ")
+        bytes_push_f64(mut out, app.color.g.to_f64())
+        out.push_str(", ")
+        bytes_push_f64(mut out, app.color.b.to_f64())
+        out.push_str(")\n                float inputs:metallic = ")
+        bytes_push_f64(mut out, app.pbr.metallic)
+        out.push_str("\n                float inputs:roughness = ")
+        bytes_push_f64(mut out, app.pbr.roughness)
+        out.push_str("\n                float inputs:opacity = ")
+        bytes_push_f64(mut out, app.opacity)
+        out.push_str("\n                token outputs:surface\n            }\n        }\n")
+    }
+    out.push_str("    }\n")
+
+    for mi in 0..meshes.len() {
+        let nm = meshes[mi]
+        let m = nm.mesh
+        let m_id = sanitize_ident(if nm.name.is_empty() { "Mesh_$mi" } else { nm.name }, "Mesh_$mi")
+        let mat_base = sanitize_ident(if nm.appearance.name.is_empty() { "Mat_$mi" } else { nm.appearance.name }, "Mat_$mi")
+        let full_mat = "${mat_base}_$mi"
+
+        out.push_str("    def Mesh \"")
+        out.push_str(m_id)
+        out.push_str("\"\n    {\n        rel material:binding = </Root/Materials/")
+        out.push_str(full_mat)
+        out.push_str(">\n        int[] faceVertexCounts = [")
+
+        let nt = m.tri_count()
+        for t in 0..nt {
+            if t > 0 { out.push_str(", ") }
+            out.push_byte('3')
+        }
+        out.push_str("]\n        int[] faceVertexIndices = [")
+        for i in 0..m.indices.len() {
+            if i > 0 { out.push_str(", ") }
+            bytes_push_u64(mut out, m.indices[i].to_u64())
+        }
+        out.push_str("]\n        point3f[] points = [")
+        for i in 0..m.positions.len() {
+            if i > 0 { out.push_str(", ") }
+            let p = m.positions[i]
+            out.push_byte('(')
+            bytes_push_f64(mut out, p.x)
+            out.push_str(", ")
+            bytes_push_f64(mut out, p.y)
+            out.push_str(", ")
+            bytes_push_f64(mut out, p.z)
+            out.push_byte(')')
+        }
+        out.push_str("]\n        normal3f[] normals = [")
+        for i in 0..m.positions.len() {
+            if i > 0 { out.push_str(", ") }
+            let n = if i < m.normals.len() { m.normals[i] } else { bc_math.Vec3.unit_z() }
+            out.push_byte('(')
+            bytes_push_f64(mut out, n.x)
+            out.push_str(", ")
+            bytes_push_f64(mut out, n.y)
+            out.push_str(", ")
+            bytes_push_f64(mut out, n.z)
+            out.push_byte(')')
+        }
+        out.push_str("]\n    }\n")
+    }
+    out.push_str("}\n")
+    bytes_into_string(move out)
+}
+
+/// Extracts the bracketed `[...]` substring after `key` in `block`.
+priv fn usda_extract_bracket(block: str, key: str) -> Option<str> {
+    let .Some(kpos) = find_substr_from(block, key, 0) else { return .None }
+    let .Some(eq_pos) = find_substr_from(block, "=", kpos + key.len()) else { return .None }
+    let .Some(lb) = find_substr_from(block, "[", eq_pos) else { return .None }
+    let .Some(rb) = find_substr_from(block, "]", lb + 1) else { return .None }
+    let inner: view str = block[(lb + 1)..rb]
+    .Some(inner.to_owned())
+}
+
+/// Parses USDA `[(x, y, z), ...]` tuple arrays into `Vec<Vec3>`.
+priv fn usda_parse_vec3_list(inner: str) -> Vec<bc_math.Vec3> fails { IoError } {
+    let out: Vec<bc_math.Vec3> = []
+    let n = inner.len()
+    let i: u64 = 0
+    while i < n {
+        if inner.byte(i) == '(' {
+            let start = i + 1
+            while i < n && inner.byte(i) != ')' { i += 1 }
+            if i >= n { fail io_err("USDA", "Unclosed Vec3 tuple") }
+            let tup: view str = inner[start..i]
+            let toks = split_ws_or_comma(tup.to_owned())
+            if toks.len() != 3 { fail io_err("USDA", "Expected 3 components in USDA tuple") }
+            out.push(bc_math.Vec3.new(
+                parse_f64_io(toks[0], "USDA")?,
+                parse_f64_io(toks[1], "USDA")?,
+                parse_f64_io(toks[2], "USDA")?,
+            ))
+        }
+        i += 1
+    }
+    out
+}
+
+/// Parses USDA `[i0, i1, ...]` integer arrays into `Vec<u64>`.
+priv fn usda_parse_u64_list(inner: str) -> Vec<u64> fails { IoError } {
+    let toks = split_ws_or_comma(inner)
+    let out = Vec.with_capacity<u64>(toks.len())
+    for i in 0..toks.len() {
+        out.push(parse_u64_io(toks[i], "USDA")?)
+    }
+    out
+}
+
+/// Finds the matching `}` for an opening `{` at `open_pos`.
+priv fn find_matching_brace(s: str, open_pos: u64) -> Option<u64> {
+    let n = s.len()
+    let depth: u64 = 0
+    let i = open_pos
+    while i < n {
+        let c = s.byte(i)
+        if c == '{' {
+            depth += 1
+        } else if c == '}' {
+            if depth <= 1 { return .Some(i) }
+            depth -= 1
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Imports ASCII OpenUSD (`.usda`) meshes and `UsdPreviewSurface` materials.
+pub fn import_usda(text: str) -> Vec<NamedMesh> fails { IoError } {
+    let trimmed: view str = text.trim_view()
+    if !trimmed.starts_with("#usda") {
+        fail io_err("USDA", "Missing #usda header")
+    }
+
+    // Collect materials by name
+    let mat_map: Map<str, bc_color.Appearance> = Map.new()
+    let search_m: u64 = 0
+    while find_substr_from(text, "def Material \"", search_m) is .Some(mpos) {
+        let ns = mpos + 14
+        let .Some(ne) = find_substr_from(text, "\"", ns) else { break }
+        let mname_v: view str = text[ns..ne]
+        let mname = mname_v.to_owned()
+        let .Some(ob) = find_substr_from(text, "{", ne) else { break }
+        let .Some(cb) = find_matching_brace(text, ob) else { break }
+        let block_v: view str = text[(ob + 1)..cb]
+        let block = block_v.to_owned()
+        let app = bc_color.default_body_appearance()
+        app.name = mname.clone()
+
+        if find_substr_from(block, "inputs:diffuseColor", 0) is .Some(dp) {
+            if find_substr_from(block, "(", dp) is .Some(lp) {
+                if find_substr_from(block, ")", lp) is .Some(rp) {
+                    let cv: view str = block[(lp + 1)..rp]
+                    let ct = split_ws_or_comma(cv.to_owned())
+                    if ct.len() >= 3 {
+                        let r = parse_f64_or(ct[0], 0.7)
+                        let g = parse_f64_or(ct[1], 0.7)
+                        let b = parse_f64_or(ct[2], 0.7)
+                        app.color = bc_color.from_rgb(r.to_f32(), g.to_f32(), b.to_f32())
+                    }
+                }
+            }
+        }
+        if find_substr_from(block, "inputs:metallic", 0) is .Some(mp) {
+            if find_substr_from(block, "=", mp) is .Some(ep) {
+                let tail: view str = block[(ep + 1)..block.len()]
+                let toks = split_ws(tail.to_owned())
+                if !toks.is_empty() {
+                    if (try parse_f64_io(toks[0], "USDA")) is .Ok(v) { app.pbr.metallic = v }
+                }
+            }
+        }
+        if find_substr_from(block, "inputs:roughness", 0) is .Some(rp) {
+            if find_substr_from(block, "=", rp) is .Some(ep) {
+                let tail: view str = block[(ep + 1)..block.len()]
+                let toks = split_ws(tail.to_owned())
+                if !toks.is_empty() {
+                    if (try parse_f64_io(toks[0], "USDA")) is .Ok(v) { app.pbr.roughness = v }
+                }
+            }
+        }
+        if find_substr_from(block, "inputs:opacity", 0) is .Some(op) {
+            if find_substr_from(block, "=", op) is .Some(ep) {
+                let tail: view str = block[(ep + 1)..block.len()]
+                let toks = split_ws(tail.to_owned())
+                if !toks.is_empty() {
+                    if (try parse_f64_io(toks[0], "USDA")) is .Ok(v) {
+                        app.opacity = v
+                        app.color.a = v.to_f32()
+                    }
+                }
+            }
+        }
+
+        let _ = mat_map.insert(move mname, move app)
+        search_m = cb + 1
+    }
+
+    // Parse all `def Mesh "<name>"` blocks
+    let out: Vec<NamedMesh> = []
+    let search: u64 = 0
+    while find_substr_from(text, "def Mesh \"", search) is .Some(pos) {
+        let ns = pos + 10
+        let .Some(ne) = find_substr_from(text, "\"", ns) else {
+            fail io_err("USDA", "Unterminated Mesh name")
+        }
+        let name_v: view str = text[ns..ne]
+        let name = name_v.to_owned()
+        let .Some(ob) = find_substr_from(text, "{", ne) else {
+            fail io_err("USDA", "Missing opening brace for Mesh $name")
+        }
+        let .Some(cb) = find_matching_brace(text, ob) else {
+            fail io_err("USDA", "Missing closing brace for Mesh $name")
+        }
+        let block_v: view str = text[(ob + 1)..cb]
+        let block = block_v.to_owned()
+        search = cb + 1
+
+        let .Some(pts_s) = usda_extract_bracket(block, "points") else {
+            fail io_err("USDA", "Mesh $name is missing points array")
+        }
+        let .Some(cnt_s) = usda_extract_bracket(block, "faceVertexCounts") else {
+            fail io_err("USDA", "Mesh $name is missing faceVertexCounts array")
+        }
+        let .Some(idx_s) = usda_extract_bracket(block, "faceVertexIndices") else {
+            fail io_err("USDA", "Mesh $name is missing faceVertexIndices array")
+        }
+
+        let pts = usda_parse_vec3_list(pts_s)?
+        let counts = usda_parse_u64_list(cnt_s)?
+        let indices = usda_parse_u64_list(idx_s)?
+
+        let mesh = bc_geom.TriMesh.new()
+        mesh.positions = pts
+        for _ in 0..mesh.positions.len() {
+            mesh.uvs.push(bc_math.Vec2.zero())
+        }
+        let loaded_normals = false
+        if usda_extract_bracket(block, "normals") is .Some(nrm_s) {
+            let nrms = usda_parse_vec3_list(nrm_s)?
+            if nrms.len() == mesh.positions.len() {
+                mesh.normals = nrms
+                loaded_normals = true
+            }
+        }
+
+        let icur: u64 = 0
+        for fi in 0..counts.len() {
+            let fc = counts[fi]
+            if icur + fc > indices.len() {
+                fail io_err("USDA", "faceVertexIndices shorter than faceVertexCounts sum")
+            }
+            if fc >= 3 {
+                let i0 = indices[icur]
+                for k in 1..(fc - 1) {
+                    let i1 = indices[icur + k]
+                    let i2 = indices[icur + k + 1]
+                    if i0 >= mesh.positions.len() || i1 >= mesh.positions.len() || i2 >= mesh.positions.len() {
+                        fail io_err("USDA", "USDA vertex index out of range")
+                    }
+                    mesh.indices.push(i0.to_u32())
+                    mesh.indices.push(i1.to_u32())
+                    mesh.indices.push(i2.to_u32())
+                    mesh.face_ids.push(0u32)
+                }
+            }
+            icur += fc
+        }
+        if !loaded_normals {
+            mesh.compute_smooth_normals()
+        }
+
+        // Resolve optional material binding
+        let app = bc_color.default_body_appearance()
+        if find_substr_from(block, "material:binding", 0) is .Some(bp) {
+            if find_substr_from(block, "<", bp) is .Some(lp) {
+                if find_substr_from(block, ">", lp) is .Some(rp) {
+                    // Extract final path segment after '/'
+                    let slash = lp
+                    for k in (lp + 1)..rp {
+                        if block.byte(k) == '/' { slash = k }
+                    }
+                    let key_v: view str = block[(slash + 1)..rp]
+                    if mat_map.get_cloned(key_v.to_owned()) is .Some(found) {
+                        app = found
+                    }
+                }
+            }
+        }
+
+        out.push(NamedMesh { name, mesh, appearance: app })
+    }
+
+    if out.is_empty() {
+        fail io_err("USDA", "USDA file contains no Mesh prims")
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 6. 3MF (Pure-Blood PKZIP + 3MF XML)
+// ---------------------------------------------------------------------------
+
+/// Converts a `str` into an owned `Vec<u8>` copy.
+priv fn str_to_vec_u8(s: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    b.into_vec()
+}
+
+/// Exports named meshes into a valid 3MF (ZIP + XML) byte buffer in millimeters.
+pub fn export_3mf(meshes: [NamedMesh]) -> Vec<u8> {
+    let content_types = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\n  <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\n  <Default Extension=\"model\" ContentType=\"application/vnd.ms-package.3dmanufacturing-3dmodel+xml\"/>\n</Types>\n"
+    let rels = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n  <Relationship Target=\"/3D/3dmodel.model\" Id=\"rel0\" Type=\"http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel\"/>\n</Relationships>\n"
+
+    let xml = std.bytes.Bytes.new()
+    xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<model unit=\"millimeter\" xml:lang=\"en-US\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\">\n  <resources>\n")
+
+    if !meshes.is_empty() {
+        xml.push_str("    <basematerials id=\"1\">\n")
+        for mi in 0..meshes.len() {
+            let app = meshes[mi].appearance
+            let mname = if app.name.is_empty() { "mat_$mi" } else { app.name }
+            let col = bc_color.from_rgba(app.color.r, app.color.g, app.color.b, app.opacity.to_f32())
+            let hex = bc_color.to_hex(col)
+            xml.push_str("      <base name=\"")
+            push_xml_escaped(mut xml, mname)
+            xml.push_str("\" displaycolor=\"")
+            xml.push_str(hex)
+            xml.push_str("\"/>\n")
+        }
+        xml.push_str("    </basematerials>\n")
+    }
+
+    for mi in 0..meshes.len() {
+        let nm = meshes[mi]
+        let m = nm.mesh
+        let obj_id = mi + 2
+        let oname = if nm.name.is_empty() { "object_$mi" } else { nm.name }
+        xml.push_str("    <object id=\"")
+        bytes_push_u64(mut xml, obj_id)
+        xml.push_str("\" name=\"")
+        push_xml_escaped(mut xml, oname)
+        xml.push_str("\" type=\"model\" pid=\"1\" pindex=\"")
+        bytes_push_u64(mut xml, mi)
+        xml.push_str("\">\n      <mesh>\n        <vertices>\n")
+
+        let nv = m.positions.len()
+        for i in 0..nv {
+            let p = m.positions[i]
+            xml.push_str("          <vertex x=\"")
+            bytes_push_f64(mut xml, p.x)
+            xml.push_str("\" y=\"")
+            bytes_push_f64(mut xml, p.y)
+            xml.push_str("\" z=\"")
+            bytes_push_f64(mut xml, p.z)
+            xml.push_str("\"/>\n")
+        }
+        xml.push_str("        </vertices>\n        <triangles>\n")
+        let nt = m.tri_count()
+        for t in 0..nt {
+            let i0 = m.indices[t * 3].to_u64()
+            let i1 = m.indices[t * 3 + 1].to_u64()
+            let i2 = m.indices[t * 3 + 2].to_u64()
+            if i0 >= nv || i1 >= nv || i2 >= nv { continue }
+            xml.push_str("          <triangle v1=\"")
+            bytes_push_u64(mut xml, i0)
+            xml.push_str("\" v2=\"")
+            bytes_push_u64(mut xml, i1)
+            xml.push_str("\" v3=\"")
+            bytes_push_u64(mut xml, i2)
+            xml.push_str("\"/>\n")
+        }
+        xml.push_str("        </triangles>\n      </mesh>\n    </object>\n")
+    }
+
+    xml.push_str("  </resources>\n  <build>\n")
+    for mi in 0..meshes.len() {
+        xml.push_str("    <item objectid=\"")
+        bytes_push_u64(mut xml, mi + 2)
+        xml.push_str("\"/>\n")
+    }
+    xml.push_str("  </build>\n</model>\n")
+
+    let entries: Vec<ZipEntry> = [
+        ZipEntry { path: "[Content_Types].xml", data: str_to_vec_u8(content_types) },
+        ZipEntry { path: "_rels/.rels", data: str_to_vec_u8(rels) },
+        ZipEntry { path: "3D/3dmodel.model", data: xml.into_vec() },
+    ]
+    zip_write(entries.view_of())
+}
+
+/// Converts a 3MF `unit` attribute name to a millimeter scale factor.
+priv fn threemf_unit_scale_mm(unit: str) -> f64 {
+    let low = std.text.ascii_lower_str(unit)
+    match low {
+        "micron" => 0.001
+        "millimeter" => 1.0
+        "centimeter" => 10.0
+        "inch" => 25.4
+        "foot" => 304.8
+        "meter" => 1000.0
+        _ => 1.0
+    }
+}
+
+/// Imports a 3MF archive (ZIP + XML) into named meshes in millimeters.
+pub fn import_3mf(bytes: [u8]) -> Vec<NamedMesh> fails { IoError } {
+    let entries = zip_read(bytes, "3MF")?
+    let model_opt: Option<str> = .None
+    for i in 0..entries.len() {
+        let low = std.text.ascii_lower_str(entries[i].path)
+        if low == "3d/3dmodel.model" || low.ends_with(".model") {
+            model_opt = .Some(bytes_to_str_io(entries[i].data.view_of(), "3MF")?)
+            if low == "3d/3dmodel.model" { break }
+        }
+    }
+    let .Some(xml) = model_opt else {
+        fail io_err("3MF", "3MF archive is missing 3D/3dmodel.model")
+    }
+
+    let unit_scale = 1.0
+    let base_mats: Vec<bc_color.Appearance> = []
+    let out: Vec<NamedMesh> = []
+
+    let in_object = false
+    let cur_name = "object"
+    let cur_pindex: Option<u64> = .None
+    let cur_mesh = bc_geom.TriMesh.new()
+
+    let n = xml.len()
+    let i: u64 = 0
+    while i < n {
+        if xml.byte(i) != '<' {
+            i += 1
+            continue
+        }
+        let tag_start = i + 1
+        while i < n && xml.byte(i) != '>' { i += 1 }
+        if i >= n { break }
+        let tag_v: view str = xml[tag_start..i]
+        i += 1
+        let trimmed: view str = tag_v.trim_view()
+        if trimmed.is_empty() || trimmed.byte(0) == '?' || trimmed.byte(0) == '!' { continue }
+
+        let tag_str = trimmed.to_owned()
+        // Extract tag name (keep leading '/' on closing tags)
+        let tn_end: u64 = if !tag_str.is_empty() && tag_str.byte(0) == '/' { 1 } else { 0 }
+        while tn_end < tag_str.len() && !is_ascii_ws(tag_str.byte(tn_end)) && tag_str.byte(tn_end) != '/' {
+            tn_end += 1
+        }
+        let tname_v: view str = tag_str[0..tn_end]
+        let tname = std.text.ascii_lower_str(tname_v.to_owned())
+
+        if tname == "model" {
+            if xml_attr_value(tag_str, "unit") is .Some(u) {
+                unit_scale = threemf_unit_scale_mm(u)
+            }
+        } else if tname == "base" {
+            let app = bc_color.default_body_appearance()
+            if xml_attr_value(tag_str, "name") is .Some(mn) {
+                app.name = mn
+            }
+            if xml_attr_value(tag_str, "displaycolor") is .Some(dc) {
+                if (try bc_color.from_hex(dc)) is .Ok(rgba) {
+                    app.color = rgba
+                    app.opacity = rgba.a.to_f64()
+                }
+            }
+            base_mats.push(move app)
+        } else if tname == "object" {
+            in_object = true
+            cur_mesh = bc_geom.TriMesh.new()
+            cur_name = xml_attr_value(tag_str, "name")
+                ?? (if xml_attr_value(tag_str, "id") is .Some(id) { "object_$id" } else { "object" })
+            cur_pindex = if xml_attr_value(tag_str, "pindex") is .Some(pi) {
+                if (try parse_u64_io(pi, "3MF")) is .Ok(v) { .Some(v) } else { .None }
+            } else {
+                .None
+            }
+        } else if tname == "/object" {
+            if in_object && cur_mesh.tri_count() > 0 {
+                cur_mesh.compute_smooth_normals()
+                let app = match cur_pindex {
+                    .Some(idx) => if idx < base_mats.len() { base_mats[idx].clone() } else { bc_color.default_body_appearance() }
+                    .None => bc_color.default_body_appearance()
+                }
+                out.push(NamedMesh { name: cur_name.clone(), mesh: cur_mesh, appearance: app })
+                cur_mesh = bc_geom.TriMesh.new()
+            }
+            in_object = false
+        } else if in_object && tname == "vertex" {
+            let .Some(xs) = xml_attr_value(tag_str, "x") else { fail io_err("3MF", "Vertex missing x attribute") }
+            let .Some(ys) = xml_attr_value(tag_str, "y") else { fail io_err("3MF", "Vertex missing y attribute") }
+            let .Some(zs) = xml_attr_value(tag_str, "z") else { fail io_err("3MF", "Vertex missing z attribute") }
+            let x = parse_f64_io(xs, "3MF")? * unit_scale
+            let y = parse_f64_io(ys, "3MF")? * unit_scale
+            let z = parse_f64_io(zs, "3MF")? * unit_scale
+            cur_mesh.positions.push(bc_math.Vec3.new(x, y, z))
+            cur_mesh.uvs.push(bc_math.Vec2.zero())
+        } else if in_object && tname == "triangle" {
+            let .Some(s1) = xml_attr_value(tag_str, "v1") else { fail io_err("3MF", "Triangle missing v1") }
+            let .Some(s2) = xml_attr_value(tag_str, "v2") else { fail io_err("3MF", "Triangle missing v2") }
+            let .Some(s3) = xml_attr_value(tag_str, "v3") else { fail io_err("3MF", "Triangle missing v3") }
+            let v1 = parse_u64_io(s1, "3MF")?
+            let v2 = parse_u64_io(s2, "3MF")?
+            let v3 = parse_u64_io(s3, "3MF")?
+            if v1 >= cur_mesh.positions.len() || v2 >= cur_mesh.positions.len() || v3 >= cur_mesh.positions.len() {
+                fail io_err("3MF", "Triangle vertex index out of bounds")
+            }
+            cur_mesh.indices.push(v1.to_u32())
+            cur_mesh.indices.push(v2.to_u32())
+            cur_mesh.indices.push(v3.to_u32())
+            cur_mesh.face_ids.push(0u32)
+        }
+    }
+
+    if out.is_empty() {
+        fail io_err("3MF", "3MF model contains no mesh objects")
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 7. VRML 2.0 / `.wrl`
+// ---------------------------------------------------------------------------
+
+/// Strips `#` line comments from VRML text.
+priv fn strip_vrml_comments(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let c = text.byte(i)
+        if c == '#' {
+            while i < n && text.byte(i) != '\n' { i += 1 }
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    bytes_into_string(move out)
+}
+
+/// Parses VRML `point [ x y z, ... ]` and `coordIndex [ i0, i1, i2, -1, ... ]` blocks.
+priv fn parse_vrml_mesh_block(block: str, name: str, app: bc_color.Appearance) -> Option<NamedMesh> fails { IoError } {
+    let .Some(pt_kw) = find_substr_from(block, "point", 0) else { return .None }
+    let .Some(p_lb) = find_substr_from(block, "[", pt_kw) else { return .None }
+    let .Some(p_rb) = find_substr_from(block, "]", p_lb + 1) else {
+        fail io_err("VRML", "Unclosed point array")
+    }
+    let pt_v: view str = block[(p_lb + 1)..p_rb]
+    let pt_toks = split_ws_or_comma(pt_v.to_owned())
+    if pt_toks.len() % 3 != 0 || pt_toks.is_empty() {
+        fail io_err("VRML", "VRML Coordinate point count must be a non-zero multiple of 3")
+    }
+
+    let .Some(ci_kw) = find_substr_from(block, "coordIndex", 0) else { return .None }
+    let .Some(c_lb) = find_substr_from(block, "[", ci_kw) else { return .None }
+    let .Some(c_rb) = find_substr_from(block, "]", c_lb + 1) else {
+        fail io_err("VRML", "Unclosed coordIndex array")
+    }
+    let ci_v: view str = block[(c_lb + 1)..c_rb]
+    let ci_toks = split_ws_or_comma(ci_v.to_owned())
+
+    let mesh = bc_geom.TriMesh.new()
+    let nv = pt_toks.len() / 3
+    for vi in 0..nv {
+        let x = parse_f64_io(pt_toks[vi * 3], "VRML")?
+        let y = parse_f64_io(pt_toks[vi * 3 + 1], "VRML")?
+        let z = parse_f64_io(pt_toks[vi * 3 + 2], "VRML")?
+        mesh.positions.push(bc_math.Vec3.new(x, y, z))
+        mesh.uvs.push(bc_math.Vec2.zero())
+    }
+
+    let face: Vec<u32> = []
+    for k in 0..ci_toks.len() {
+        let idx = parse_i64_io(ci_toks[k], "VRML")?
+        if idx < 0 {
+            if face.len() >= 3 {
+                let i0 = face[0]
+                for fi in 1..(face.len() - 1) {
+                    mesh.indices.push(i0)
+                    mesh.indices.push(face[fi])
+                    mesh.indices.push(face[fi + 1])
+                    mesh.face_ids.push(0u32)
+                }
+            }
+            face.clear()
+        } else {
+            let u = idx.to_u64()
+            if u >= nv { fail io_err("VRML", "VRML coordIndex out of range: $idx") }
+            face.push(u.to_u32())
+        }
+    }
+    if face.len() >= 3 {
+        let i0 = face[0]
+        for fi in 1..(face.len() - 1) {
+            mesh.indices.push(i0)
+            mesh.indices.push(face[fi])
+            mesh.indices.push(face[fi + 1])
+            mesh.face_ids.push(0u32)
+        }
+    }
+
+    if mesh.tri_count() == 0 { return .None }
+    mesh.compute_smooth_normals()
+    .Some(NamedMesh { name: name.clone(), mesh, appearance: app.clone() })
+}
+
+/// Parses optional VRML `Material { diffuseColor r g b transparency t }` inside `block`.
+priv fn parse_vrml_material(block: str) -> bc_color.Appearance {
+    let app = bc_color.default_body_appearance()
+    if find_substr_from(block, "diffuseColor", 0) is .Some(dp) {
+        let tail: view str = block[(dp + 12)..block.len()]
+        let toks = split_ws_or_comma(tail.to_owned())
+        if toks.len() >= 3 {
+            let r = parse_f64_or(toks[0], 0.7)
+            let g = parse_f64_or(toks[1], 0.7)
+            let b = parse_f64_or(toks[2], 0.7)
+            app.color = bc_color.from_rgb(r.to_f32(), g.to_f32(), b.to_f32())
+        }
+    }
+    if find_substr_from(block, "transparency", 0) is .Some(tp) {
+        let tail: view str = block[(tp + 12)..block.len()]
+        let toks = split_ws_or_comma(tail.to_owned())
+        if !toks.is_empty() {
+            if (try parse_f64_io(toks[0], "VRML")) is .Ok(tr) {
+                let op = bc_math.clamp_f64(1.0 - tr, 0.0, 1.0)
+                app.opacity = op
+                app.color.a = op.to_f32()
+            }
+        }
+    }
+    app
+}
+
+/// Imports VRML 2.0 (`.wrl`) geometry blocks into named meshes.
+pub fn import_vrml(text: str) -> Vec<NamedMesh> fails { IoError } {
+    let clean = strip_vrml_comments(text)
+    let out: Vec<NamedMesh> = []
+
+    // First look for `Shape { ... }` blocks
+    let search: u64 = 0
+    let shape_idx: u64 = 0
+    while find_substr_from(clean, "Shape", search) is .Some(spos) {
+        let .Some(ob) = find_substr_from(clean, "{", spos + 5) else { break }
+        let .Some(cb) = find_matching_brace(clean, ob) else {
+            fail io_err("VRML", "Unclosed Shape block")
+        }
+        let block_v: view str = clean[(ob + 1)..cb]
+        let block = block_v.to_owned()
+        let app = parse_vrml_material(block)
+        let name = "shape_$shape_idx"
+        if parse_vrml_mesh_block(block, name, app)? is .Some(nm) {
+            out.push(move nm)
+            shape_idx += 1
+        }
+        search = cb + 1
+    }
+
+    // Fallback for standalone `IndexedFaceSet` or bare `Coordinate` + `coordIndex`
+    if out.is_empty() {
+        let app = parse_vrml_material(clean)
+        if parse_vrml_mesh_block(clean, "vrml_mesh", app)? is .Some(nm) {
+            out.push(move nm)
+        }
+    }
+
+    if out.is_empty() {
+        fail io_err("VRML", "VRML input contains no indexed face sets")
+    }
+    out
+}

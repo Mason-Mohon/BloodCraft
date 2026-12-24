@@ -1,0 +1,62 @@
+namespace bc_sketch
+
+test "three point circle and regular polygons preserve analytic dimensions" {
+    let sk = sketch()
+    let circle = sk.add_circle_three_point(v(5.0, 2.0), v(2.0, 5.0), v(-1.0, 2.0))?
+    assert sk.xy(circle.points[0])?.dist(v(2.0, 2.0)) < 1.0e-9
+    assert_near(sk.curves[0].radius, 3.0)
+    let p = sk.add_polygon(v(20.0, 0.0), 5.0, 6, true)?
+    let q = sk.add_polygon(v(40.0, 0.0), 5.0, 4, false)?
+    assert p.points.len() == 6 && p.curves.len() == 6
+    assert_near(sk.xy(p.points[0])?.x, 25.0)
+    assert_near(sk.xy(q.points[0])?.x, 40.0 + 5.0 * std.f64.sqrt(2.0))
+    assert_near(extract_profiles(sk)[0].area, 100.0)
+}
+
+test "plane placement transforms local coordinates and centerlines stay auxiliary" {
+    let sk = Sketch.new(2, "side", bc_math.Plane.yz())
+    let r = sk.add_rectangle_center(v(0.0, 0.0), 2.0, 4.0)?
+    let axis_line = sk.add_centerline(v(-1.0, 0.0), v(1.0, 0.0))?
+    assert sk.curves[4].construction && sk.curves[4].kind == .Centerline
+    assert extract_profiles(sk).len() == 1
+    assert_near(sk.world_point(r.points[0])?.x, 0.0)
+    assert_near(sk.world_point(axis_line.points[1])?.len(), 1.0)
+}
+
+test "invalid input and missing references preserve IDs without partial geometry" {
+    let sk = sketch()
+    let bad = try sk.add_circle_three_point(v(1.0, 2.0), v(2.0, 2.0), v(4.0, 2.0))
+    assert bad is .Err(_)
+    let zero = try sk.add_rectangle_two_point(v(1.0, 1.0), v(1.0, 2.0))
+    assert zero is .Err(_)
+    let nan = try sk.add_point(v(std.f64.NAN, 2.0))
+    assert nan is .Err(_)
+    let absent = try sk.add_constraint(.Vertical { line: 999 })
+    assert absent is .Err(_)
+    assert sk.next_id == 1 && sk.points.len() == 0
+    let id = sk.add_line(v(0.0, 0.0), v(1.0, 0.0))?
+    let mismatch = try sk.add_constraint(.Radius { curve: id.curves[0], value: 1.0, expr: "" })
+    assert mismatch is .Err(_)
+    sk.curves[0].p0 = 999
+    assert !solve_sketch(mut sk).converged
+    let invalid_profile = try extract_profiles_checked(sk)
+    assert invalid_profile is .Err(_)
+    sk.next_id = 4294967294
+    let overflow = try sk.add_circle_center(v(1.0, 1.0), 3.0)
+    assert overflow is .Err(_)
+    assert sk.points.len() == 2
+}
+
+test "unconstrained fixed and driven sketches count only active variables" {
+    let sk = sketch()
+    assert solve_sketch(mut sk).dof == 0
+    let p = sk.add_point(v(1.0, 2.0))?
+    sk.add_constraint(.Driven)?
+    let free = solve_sketch(mut sk)
+    assert free.free_vars == 2 && free.rank == 0 && free.dof == 2
+    sk.points[0].fixed = true
+    sk.add_constraint(.Fix { point: p.points[0], x: 3.0, y: 2.0 })?
+    let bad = solve_sketch(mut sk)
+    assert bad.is_over_constrained && !bad.converged && bad.redundant_count == 2
+    assert_near(sk.points[0].x, 1.0)
+}

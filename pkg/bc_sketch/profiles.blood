@@ -1,0 +1,270 @@
+namespace bc_sketch
+
+/// Open vertex lists in sketch coordinates. Outer contours run CCW and holes
+/// run CW. Net area includes analytic corrections for circular segments.
+pub struct ExtractedProfile {
+    pub outer: Vec<bc_math.Vec2>
+    pub holes: Vec<Vec<bc_math.Vec2>>
+    pub area: f64
+}
+
+priv struct Contour {
+    priv pts: Vec<bc_math.Vec2>
+    priv area: f64
+}
+
+/// A path contributes one pair of half-edges regardless of tessellation density.
+priv struct Path {
+    priv pts: Vec<bc_math.Vec2>
+    priv correction: f64
+}
+
+@derive(Copy)
+priv struct HalfEdge {
+    priv start: u64
+    priv angle: f64
+    priv next: u64
+}
+
+priv struct Graph {
+    priv vertices: Vec<bc_math.Vec2>
+    priv outgoing: Vec<Vec<u64>>
+    priv paths: Vec<Path>
+    priv halves: Vec<HalfEdge>
+}
+
+priv fn Graph.snap(mut g: Graph, p: bc_math.Vec2) -> u64 {
+    for i in 0..g.vertices.len() {
+        if p.dist(g.vertices[i]) <= bc_math.DIST_TOL { return i }
+    }
+    g.vertices.push(p)
+    g.outgoing.push([])
+    g.vertices.len() - 1
+}
+
+priv fn Graph.half(mut g: Graph, start: u64, dir: bc_math.Vec2) {
+    g.outgoing[start].push(g.halves.len())
+    g.halves.push(HalfEdge { start, angle: dir.angle(), next: 0 })
+}
+
+priv fn Graph.connect(mut g: Graph, move pts: Vec<bc_math.Vec2>, correction: f64) {
+    let last = pts.len() - 1
+    let a = g.snap(pts[0])
+    let b = g.snap(pts[last])
+    if a == b && last == 1 { return }
+    pts[0] = g.vertices[a]
+    pts[last] = g.vertices[b]
+    if last == 1 {
+        for h in g.outgoing[a] {
+            if g.halves[h ^ 1u64].start == b && g.paths[h / 2].pts.len() == 2 { return }
+        }
+    }
+    g.half(a, pts[1].sub(pts[0]))
+    g.half(b, pts[last - 1].sub(pts[last]))
+    g.paths.push(Path { pts, correction })
+}
+
+priv fn arc_geometry(sk: Sketch, c: SketchCurve) -> bc_geom.Arc2 fails { SketchError } {
+    let .Some(id) = c.center else { fail SketchError { message: "missing arc center" } }
+    let o = sk.xy(id)?
+    let a = sk.xy(c.p0)?.sub(o)
+    let b = sk.xy(c.p1)?.sub(o)
+    let sweep = std.f64.rem_euclid(a.angle_between(b), std.f64.TAU)
+    if !positive(sweep) || !positive(c.radius) { fail SketchError { message: "invalid arc" } }
+    bc_geom.Arc2.new(o, c.radius, a.angle(), sweep)
+}
+
+priv fn spline_path(sk: Sketch, c: SketchCurve) -> Vec<bc_math.Vec2> fails { SketchError } {
+    let fit: Vec<bc_math.Vec2> = []
+    for id in c.ctrl_points { fit.push(sk.xy(id)?) }
+    if fit.len() < 2 { fail SketchError { message: "missing fit points" } }
+    let n = if c.closed { fit.len() } else { fit.len() - 1 }
+    let pts: Vec<bc_math.Vec2> = []
+    for i in 0..n {
+        for j in 0..32u64 { pts.push(cubic(fit, c.closed, i, j.to_f64() / 32.0)) }
+    }
+    if !c.closed { pts.push(fit[fit.len() - 1]) }
+    pts
+}
+
+/// Split straight edges at crossings and projected endpoints before the
+/// angular sort. A T-junction then has one shared vertex and three exits.
+priv fn connect_lines(lines: Vec<bc_geom.Line2>, mut g: Graph) {
+    let boundaries = g.vertices.len()
+    for i in 0..lines.len() {
+        let line = lines[i]
+        let cuts: Vec<f64> = [0.0, 1.0]
+        for j in 0..lines.len() {
+            if i == j { continue }
+            let other = lines[j]
+            if bc_geom.intersect_line_line(line, other) is .Some(hit) {
+                let (t, _, _) = hit
+                cuts.push(t)
+            }
+            for p in [other.start, other.end] {
+                let (t, _, d) = line.closest_point(p)
+                if d <= bc_math.DIST_TOL { cuts.push(t) }
+            }
+        }
+        for j in 0..boundaries {
+            let (t, _, d) = line.closest_point(g.vertices[j])
+            if d <= bc_math.DIST_TOL { cuts.push(t) }
+        }
+        cuts.sort_by { a, b =>
+            if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+        }
+        let start = line.start
+        for t in cuts {
+            let end = line.eval(t)
+            if start.dist(end) <= bc_math.DIST_TOL { continue }
+            g.connect([start, end], 0.0)
+            start = end
+        }
+    }
+}
+
+priv fn collect_path(sk: Sketch, c: SketchCurve, mut g: Graph, mut loops: Vec<Contour>, mut lines: Vec<bc_geom.Line2>) fails { SketchError } {
+    if c.construction || c.kind == .Centerline { return }
+    if is_line(c.kind) {
+        lines.push(line_geometry(sk, c.id)?)
+    } else if c.kind == .Arc {
+        let a = arc_geometry(sk, c)?
+        let pts = a.tessellate(c.radius * 0.0001)
+        let n = (pts.len() - 1).to_f64()
+        let correction = 0.5 * c.radius * c.radius * (a.sweep_angle - n * std.f64.sin(a.sweep_angle / n))
+        g.connect(move pts, correction)
+    } else if c.kind == .Spline {
+        let pts = spline_path(sk, c)?
+        if c.closed {
+            let area = bc_geom.polygon_signed_area(pts.view_of())
+            if area < 0.0 { pts.reverse() }
+            if std.f64.abs(area) > bc_math.EPS { loops.push(Contour { pts, area: std.f64.abs(area) }) }
+        } else { g.connect(move pts, 0.0) }
+    } else {
+        let .Some(id) = c.center else { fail SketchError { message: "missing center" } }
+        let o = sk.xy(id)?
+        let ry = if c.kind == .Circle { c.radius } else { c.radius_minor }
+        if !positive(c.radius) || !positive(ry) { fail SketchError { message: "invalid radii" } }
+        let tol = std.f64.max(c.radius, ry) * 0.0001
+        let pts = if c.kind == .Circle {
+            bc_geom.Circle2.new(o, c.radius).tessellate(tol)
+        } else {
+            bc_geom.Ellipse2.new(o, c.radius, ry, c.rotation, 0.0, std.f64.TAU).tessellate(tol)
+        }
+        let count = pts.len() - 1
+        pts.truncate(count)
+        loops.push(Contour { pts, area: std.f64.PI * c.radius * ry })
+    }
+}
+
+/// The clockwise predecessor of the returning twin keeps the face on the left.
+priv fn link_faces(mut g: Graph) {
+    for fan in g.outgoing {
+        let order = fan.clone()
+        order.sort_by { a, b =>
+            let x = g.halves[a].angle
+            let y = g.halves[b].angle
+            if x < y { Ordering.Less } else if x > y { Ordering.Greater } else { a.cmp(b) }
+        }
+        for i in 0..order.len() {
+            let twin = order[i] ^ 1u64
+            g.halves[twin].next = order[(i + order.len() - 1) % order.len()]
+        }
+    }
+}
+
+priv fn emit_face(g: Graph, chain: Vec<u64>, start: u64, mut loops: Vec<Contour>) {
+    let pts: Vec<bc_math.Vec2> = []
+    let correction = 0.0
+    for i in start..chain.len() {
+        let h = chain[i]
+        let path: view Path = g.paths[h / 2]
+        let last = path.pts.len() - 1
+        if h % 2 == 0 {
+            for j in 0..last { pts.push(path.pts[j]) }
+            correction += path.correction
+        } else {
+            for j in 0..last { pts.push(path.pts[last - j]) }
+            correction -= path.correction
+        }
+    }
+    let area = bc_geom.polygon_signed_area(pts.view_of()) + correction
+    if pts.len() >= 3 && area > bc_math.EPS { loops.push(Contour { pts, area }) }
+}
+
+/// Split a walk at repeated vertices to discard out-and-back bridges and spurs.
+priv fn walk_faces(g: Graph, mut loops: Vec<Contour>) {
+    let used = Vec.filled<bool>(g.halves.len(), false)
+    let positions = Vec.filled<u64>(g.vertices.len(), FIXED)
+    let chain: Vec<u64> = []
+    for seed in 0..g.halves.len() {
+        let h = seed
+        while !used[h] {
+            used[h] = true
+            positions[g.halves[h].start] = chain.len()
+            chain.push(h)
+            h = g.halves[h].next
+            let start = positions[g.halves[h].start]
+            if start != FIXED {
+                emit_face(g, chain, start, mut loops)
+                for i in start..chain.len() { positions[g.halves[chain[i]].start] = FIXED }
+                chain.truncate(start)
+            }
+        }
+    }
+}
+
+priv fn classify(move loops: Vec<Contour>) -> Vec<ExtractedProfile> {
+    // Larger contours precede children, so the last containing loop is the parent.
+    loops.sort_by { a, b =>
+        if a.area > b.area { Ordering.Less } else if a.area < b.area { Ordering.Greater } else { Ordering.Equal }
+    }
+    let depth = Vec.filled<u64>(loops.len(), 0)
+    let owner = Vec.filled<u64>(loops.len(), 0)
+    let profiles: Vec<ExtractedProfile> = []
+    for i in 0..loops.len() {
+        let c: view Contour = loops[i]
+        let a = c.pts[0]
+        let b = c.pts[1]
+        let probe = a.lerp(b, 0.5).add(b.sub(a).perp().normalize().scale(1.0e-8))
+        for j in 0..i {
+            if loops[j].area > c.area && bc_geom.point_in_polygon(probe, loops[j].pts.view_of()) {
+                depth[i] = depth[j] + 1
+                owner[i] = owner[j]
+            }
+        }
+        if depth[i] % 2 == 0 {
+            owner[i] = profiles.len()
+            profiles.push(ExtractedProfile { outer: c.pts.clone(), holes: [], area: c.area })
+        } else {
+            let hole = c.pts.clone()
+            hole.reverse()
+            profiles[owner[i]].holes.push(move hole)
+            profiles[owner[i]].area -= c.area
+        }
+    }
+    profiles
+}
+
+/// Extract bounded XY faces, splitting straight crossings and snapping endpoints.
+/// Curved edges meet at endpoints. Even nesting depths start material islands.
+pub fn extract_profiles_checked(sk: Sketch) -> Vec<ExtractedProfile> fails { SketchError } {
+    let g = Graph { vertices: [], outgoing: [], paths: [], halves: [] }
+    let loops: Vec<Contour> = []
+    let lines: Vec<bc_geom.Line2> = []
+    for c in sk.curves {
+        collect_path(sk, c, mut g, mut loops, mut lines)?
+    }
+    connect_lines(lines, mut g)
+    link_faces(mut g)
+    walk_faces(g, mut loops)
+    classify(move loops)
+}
+
+/// Return no profiles for malformed geometry. Use extract_profiles_checked
+/// to distinguish a bad reference from a sketch with no closed boundaries.
+pub fn extract_profiles(sk: Sketch) -> Vec<ExtractedProfile> {
+    try { extract_profiles_checked(sk)? } catch {
+        SketchError { .. } => []
+    }
+}

@@ -1,0 +1,65 @@
+namespace bc_sketch
+
+test "rectangle with a circular hole has analytic net area and oriented wires" {
+    let sk = sketch()
+    sk.add_rectangle_center(v(0.0, 0.0), 40.0, 20.0)?
+    sk.add_circle_center(v(2.0, 1.0), 5.0)?
+    let aux = sk.add_circle_center(v(2.0, 1.0), 4.0)?
+    sk.toggle_construction(aux.curves[0])?
+    let profiles = extract_profiles(sk)
+    assert profiles.len() == 1 && profiles[0].holes.len() == 1
+    assert_near(profiles[0].area, 800.0 - std.f64.PI * 25.0)
+    assert_near(bc_geom.polygon_signed_area(profiles[0].outer.view_of()), 800.0)
+    assert bc_geom.polygon_signed_area(profiles[0].holes[0].view_of()) < 0.0
+}
+
+test "shared diagonal and dangling edges yield just two bounded faces" {
+    let sk = sketch()
+    sk.add_rectangle_two_point(v(0.0, 0.0), v(10.0, 5.0))?
+    sk.add_line(v(0.0000001, 0.0), v(10.0, 5.0))?
+    sk.add_line(v(0.0, 0.0), v(3.0, 0.5))?
+    let faces = extract_profiles(sk)
+    assert faces.len() == 2
+    for face in faces {
+        assert_near(face.area, 25.0)
+        assert face.outer.len() == 3
+    }
+}
+
+test "nested loops preserve islands and clockwise spline contours" {
+    let sk = sketch()
+    sk.add_ellipse(v(0.0, 0.0), 2.0, 1.0, 0.3)?
+    sk.add_circle_two_point(v(-4.0, 0.0), v(4.0, 0.0))?
+    sk.add_spline([v(-8.0, -8.0), v(-8.0, 8.0), v(8.0, 8.0), v(8.0, -8.0)], true)?
+    let faces = extract_profiles(sk)
+    assert faces.len() == 2 && faces[0].holes.len() == 1
+    assert_near(faces[1].area, 2.0 * std.f64.PI)
+    assert bc_geom.polygon_signed_area(faces[0].outer.view_of()) > 0.0
+}
+
+test "slot and major arc areas include circular segments" {
+    let sk = sketch()
+    sk.add_slot(v(0.0, 0.0), v(8.0, 0.0), 4.0)?
+    let profiles = extract_profiles(sk)
+    assert profiles.len() == 1
+    assert_near(profiles[0].area, 32.0 + 4.0 * std.f64.PI)
+    let other = sketch()
+    other.add_arc_three_point(v(1.0, 0.0), v(-1.0, 0.0), v(0.0, 1.0))?
+    other.add_line(v(1.0, 0.0), v(0.0, 1.0))?
+    let arc = extract_profiles(other)
+    assert arc.len() == 1
+    assert_near(arc[0].area, 0.75 * std.f64.PI + 0.5)
+}
+
+test "crossing chords and T junctions partition a rectangle without manual splits" {
+    let sk = sketch()
+    sk.add_rectangle_two_point(v(0.0, 0.0), v(10.0, 6.0))?
+    sk.add_line(v(4.0, 0.0), v(4.0, 6.0))?
+    sk.add_line(v(-1.0, 2.0), v(11.0, 2.0))?
+    let profiles = extract_profiles_checked(sk)?
+    assert profiles.len() == 4
+    assert_near(profiles[0].area, 24.0)
+    assert_near(profiles[1].area, 16.0)
+    assert_near(profiles[2].area, 12.0)
+    assert_near(profiles[3].area, 8.0)
+}

@@ -1,0 +1,1607 @@
+/// Standards-compliant 2D engineering drawing exporters:
+/// - SVG 1.1 (`export_sheet_svg`) with mm viewBox, ISO/ANSI border & zones, title block, and annotations
+/// - Multi-page PDF 1.4 (`export_doc_pdf`) with exact xref byte offsets, Helvetica fonts, and vector streams
+/// - ASCII DXF R12 (`export_sheet_dxf`) with HEADER, LTYPE/LAYER TABLES, and LINE/ARC/CIRCLE/TEXT ENTITIES
+namespace bc_drawing
+
+priv const MM_TO_PT: f64 = 72.0 / 25.4
+
+// ---------------------------------------------------------------------------
+// Shared formatting & geometry helpers
+// ---------------------------------------------------------------------------
+
+priv fn clean_zero(x: f64, eps: f64) -> f64 {
+    if !std.f64.is_finite(x) || std.f64.abs(x) < eps { 0.0 } else { x }
+}
+
+priv fn push_f64_fixed(mut out: std.bytes.Bytes, x: f64, decimals: u64) {
+    let eps = if decimals <= 2 { 0.005 } else { 0.00005 }
+    out.push_str(std.text.fmt_f64_fixed(clean_zero(x, eps), decimals))
+}
+
+priv fn push_u64_dec(mut out: std.bytes.Bytes, v: u64) {
+    out.push_str("$v")
+}
+
+priv fn push_u64_pad10(mut out: std.bytes.Bytes, v: u64) {
+    let s = "$v"
+    let len = s.len()
+    if len < 10 {
+        for _ in 0..(10 - len) {
+            out.push_byte('0')
+        }
+    }
+    out.push_str(s)
+}
+
+/// Computes an arrowhead triangle `(tip, base_left, base_right)` where `back_dir` is the
+/// unit direction pointing from `tip` back along the line shaft.
+priv fn arrowhead_points(
+    tip: bc_math.Vec2,
+    back_dir: bc_math.Vec2,
+    length_mm: f64,
+    half_width_mm: f64,
+) -> (bc_math.Vec2, bc_math.Vec2, bc_math.Vec2) {
+    let u = back_dir.try_normalize() ?? bc_math.Vec2.unit_x()
+    let n = u.perp()
+    let base = tip.add(u.scale(length_mm))
+    (tip, base.add(n.scale(half_width_mm)), base.sub(n.scale(half_width_mm)))
+}
+
+/// Returns uppercase ASCII zone row label (`"A"`, `"B"`, ...).
+priv fn zone_row_label(idx: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    let code = ('A' + (idx % 26)).to_u8()
+    b.push_byte(code)
+    b.to_str() ?? "A"
+}
+
+/// Dimension line & extension line layout computed in sheet-space mm.
+priv struct DimLayout {
+    priv ext1_a: bc_math.Vec2
+    priv ext1_b: bc_math.Vec2
+    priv ext2_a: bc_math.Vec2
+    priv ext2_b: bc_math.Vec2
+    priv dim_a: bc_math.Vec2
+    priv dim_b: bc_math.Vec2
+    priv has_ext1: bool
+    priv has_ext2: bool
+    priv arrow_a: bool
+    priv arrow_b: bool
+}
+
+priv fn compute_dim_layout(dim: Dimension2D) -> DimLayout {
+    let ext_over = 1.5
+    match dim.kind {
+        .Horizontal => {
+            let da = bc_math.Vec2.new(dim.p1.x, dim.text_pos.y)
+            let db = bc_math.Vec2.new(dim.p2.x, dim.text_pos.y)
+            let s1 = if da.y >= dim.p1.y { ext_over } else { -ext_over }
+            let s2 = if db.y >= dim.p2.y { ext_over } else { -ext_over }
+            DimLayout {
+                ext1_a: dim.p1,
+                ext1_b: bc_math.Vec2.new(da.x, da.y + s1),
+                ext2_a: dim.p2,
+                ext2_b: bc_math.Vec2.new(db.x, db.y + s2),
+                dim_a: da,
+                dim_b: db,
+                has_ext1: true,
+                has_ext2: true,
+                arrow_a: true,
+                arrow_b: true,
+            }
+        }
+        .Vertical => {
+            let da = bc_math.Vec2.new(dim.text_pos.x, dim.p1.y)
+            let db = bc_math.Vec2.new(dim.text_pos.x, dim.p2.y)
+            let s1 = if da.x >= dim.p1.x { ext_over } else { -ext_over }
+            let s2 = if db.x >= dim.p2.x { ext_over } else { -ext_over }
+            DimLayout {
+                ext1_a: dim.p1,
+                ext1_b: bc_math.Vec2.new(da.x + s1, da.y),
+                ext2_a: dim.p2,
+                ext2_b: bc_math.Vec2.new(db.x + s2, db.y),
+                dim_a: da,
+                dim_b: db,
+                has_ext1: true,
+                has_ext2: true,
+                arrow_a: true,
+                arrow_b: true,
+            }
+        }
+        .Radial => {
+            DimLayout {
+                ext1_a: dim.p2,
+                ext1_b: dim.text_pos,
+                ext2_a: dim.p1,
+                ext2_b: dim.p2,
+                dim_a: dim.p1,
+                dim_b: dim.p2,
+                has_ext1: dim.text_pos.dist(dim.p2) > 0.5,
+                has_ext2: false,
+                arrow_a: false,
+                arrow_b: true,
+            }
+        }
+        .Diameter => {
+            DimLayout {
+                ext1_a: dim.p2,
+                ext1_b: dim.text_pos,
+                ext2_a: dim.p1,
+                ext2_b: dim.p2,
+                dim_a: dim.p1,
+                dim_b: dim.p2,
+                has_ext1: dim.text_pos.dist(dim.p2) > 0.5,
+                has_ext2: false,
+                arrow_a: true,
+                arrow_b: true,
+            }
+        }
+        .Ordinate => {
+            DimLayout {
+                ext1_a: dim.p1,
+                ext1_b: dim.text_pos,
+                ext2_a: dim.p1,
+                ext2_b: dim.p1,
+                dim_a: dim.p1,
+                dim_b: dim.text_pos,
+                has_ext1: false,
+                has_ext2: false,
+                arrow_a: false,
+                arrow_b: false,
+            }
+        }
+        _ => {
+            // Linear, Aligned, Angular, ArcLength
+            let dir = dim.p2.sub(dim.p1).try_normalize() ?? bc_math.Vec2.unit_x()
+            let nrm = dir.perp()
+            let off = dim.text_pos.sub(dim.p1).dot(nrm)
+            let da = dim.p1.add(nrm.scale(off))
+            let db = dim.p2.add(nrm.scale(off))
+            let sign = if off >= 0.0 { ext_over } else { -ext_over }
+            DimLayout {
+                ext1_a: dim.p1,
+                ext1_b: da.add(nrm.scale(sign)),
+                ext2_a: dim.p2,
+                ext2_b: db.add(nrm.scale(sign)),
+                dim_a: da,
+                dim_b: db,
+                has_ext1: true,
+                has_ext2: true,
+                arrow_a: true,
+                arrow_b: true,
+            }
+        }
+    }
+}
+
+/// Builds text cells for a GD&T feature control frame.
+priv fn gdt_cells(frame: GdtFrame, use_unicode: bool) -> Vec<str> {
+    let cells: Vec<str> = []
+    let sym = if use_unicode { gdt_symbol_unicode(frame.symbol) } else { gdt_symbol_code(frame.symbol) }
+    cells.push(sym)
+    let tol_str: str = if frame.diameter_zone {
+        if use_unicode { "Ø" } else { "DIA " }
+    } else {
+        ""
+    }
+    tol_str.push(std.text.fmt_f64_fixed(frame.tolerance_mm, 3))
+    cells.push(tol_str)
+    if !frame.datum_a.is_empty() { cells.push(frame.datum_a.clone()) }
+    if !frame.datum_b.is_empty() { cells.push(frame.datum_b.clone()) }
+    if !frame.datum_c.is_empty() { cells.push(frame.datum_c.clone()) }
+    cells
+}
+
+/// Computes the width of each cell in a GD&T feature control frame.
+priv fn gdt_cell_widths(cells: [str]) -> Vec<f64> {
+    let widths = Vec.with_capacity<f64>(cells.len())
+    for i in 0..cells.len() {
+        let w = if i == 0 {
+            10.0
+        } else if i == 1 {
+            16.0
+        } else {
+            8.0
+        }
+        widths.push(w)
+    }
+    widths
+}
+
+/// Computes a safe balloon leader start point on the balloon circle perimeter toward `target`.
+priv fn balloon_leader_start(b: Balloon2D) -> bc_math.Vec2 {
+    let dir = b.leader_target.sub(b.pos).try_normalize() ?? bc_math.Vec2.unit_x()
+    b.pos.add(dir.scale(b.radius_mm))
+}
+
+/// Returns display text inside a balloon circle (`label` if non-empty, else `item_number`).
+priv fn balloon_text(b: Balloon2D) -> str {
+    if !b.label.is_empty() { b.label.clone() } else { "${b.item_number}" }
+}
+
+// ===========================================================================
+// 1. SVG 1.1 EXPORTER
+// ===========================================================================
+
+priv fn push_xml_escaped(mut out: std.bytes.Bytes, s: str) {
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch == '&' {
+            out.push_str("&amp;")
+        } else if ch == '<' {
+            out.push_str("&lt;")
+        } else if ch == '>' {
+            out.push_str("&gt;")
+        } else if ch == '"' {
+            out.push_str("&quot;")
+        } else if ch == '\'' {
+            out.push_str("&apos;")
+        } else {
+            out.push_byte(ch)
+        }
+    }
+}
+
+priv fn svg_dasharray_attr(style: LineStyle) -> str {
+    match style {
+        .Hidden => " stroke-dasharray=\"2.5,1.25\"",
+        .Center => " stroke-dasharray=\"6,1.5,1.5,1.5\"",
+        .SectionCut => " stroke-dasharray=\"8,2,1.5,2\"",
+        .Construction => " stroke-dasharray=\"1.5,1.5\"",
+        _ => "",
+    }
+}
+
+priv fn svg_line_elem(
+    mut out: std.bytes.Bytes,
+    h: f64,
+    a: bc_math.Vec2,
+    b: bc_math.Vec2,
+    stroke: str,
+    weight: f64,
+    dash_attr: str,
+) {
+    out.push_str("    <line x1=\"")
+    push_f64_fixed(mut out, a.x, 2)
+    out.push_str("\" y1=\"")
+    push_f64_fixed(mut out, h - a.y, 2)
+    out.push_str("\" x2=\"")
+    push_f64_fixed(mut out, b.x, 2)
+    out.push_str("\" y2=\"")
+    push_f64_fixed(mut out, h - b.y, 2)
+    out.push_str("\" stroke=\"")
+    out.push_str(stroke)
+    out.push_str("\" stroke-width=\"")
+    push_f64_fixed(mut out, weight, 2)
+    out.push_str("\" stroke-linecap=\"round\"")
+    out.push_str(dash_attr)
+    out.push_str("/>\n")
+}
+
+priv fn svg_rect_elem(
+    mut out: std.bytes.Bytes,
+    h: f64,
+    x: f64,
+    y_bot: f64,
+    w: f64,
+    rect_h: f64,
+    fill: str,
+    stroke: str,
+    weight: f64,
+) {
+    out.push_str("    <rect x=\"")
+    push_f64_fixed(mut out, x, 2)
+    out.push_str("\" y=\"")
+    push_f64_fixed(mut out, h - (y_bot + rect_h), 2)
+    out.push_str("\" width=\"")
+    push_f64_fixed(mut out, w, 2)
+    out.push_str("\" height=\"")
+    push_f64_fixed(mut out, rect_h, 2)
+    out.push_str("\" fill=\"")
+    out.push_str(fill)
+    out.push_str("\" stroke=\"")
+    out.push_str(stroke)
+    out.push_str("\" stroke-width=\"")
+    push_f64_fixed(mut out, weight, 2)
+    out.push_str("\"/>\n")
+}
+
+priv struct SvgTextStyle {
+    priv size_mm: f64
+    priv anchor: str
+    priv weight: str
+    priv fill: str
+}
+
+priv fn svg_text_elem(
+    mut out: std.bytes.Bytes,
+    h: f64,
+    x: f64,
+    y: f64,
+    style: SvgTextStyle,
+    text: str,
+) {
+    out.push_str("    <text x=\"")
+    push_f64_fixed(mut out, x, 2)
+    out.push_str("\" y=\"")
+    push_f64_fixed(mut out, h - y, 2)
+    out.push_str("\" font-family=\"Helvetica, Arial, sans-serif\" font-size=\"")
+    push_f64_fixed(mut out, style.size_mm, 2)
+    out.push_str("\" text-anchor=\"")
+    out.push_str(style.anchor)
+    out.push_str("\" font-weight=\"")
+    out.push_str(style.weight)
+    out.push_str("\" fill=\"")
+    out.push_str(style.fill)
+    out.push_str("\">")
+    push_xml_escaped(mut out, text)
+    out.push_str("</text>\n")
+}
+
+priv fn svg_polygon_tri(
+    mut out: std.bytes.Bytes,
+    h: f64,
+    p0: bc_math.Vec2,
+    p1: bc_math.Vec2,
+    p2: bc_math.Vec2,
+    fill: str,
+) {
+    out.push_str("    <polygon points=\"")
+    push_f64_fixed(mut out, p0.x, 2)
+    out.push_byte(',')
+    push_f64_fixed(mut out, h - p0.y, 2)
+    out.push_byte(' ')
+    push_f64_fixed(mut out, p1.x, 2)
+    out.push_byte(',')
+    push_f64_fixed(mut out, h - p1.y, 2)
+    out.push_byte(' ')
+    push_f64_fixed(mut out, p2.x, 2)
+    out.push_byte(',')
+    push_f64_fixed(mut out, h - p2.y, 2)
+    out.push_str("\" fill=\"")
+    out.push_str(fill)
+    out.push_str("\"/>\n")
+}
+
+priv fn svg_draw_arc(mut out: std.bytes.Bytes, h: f64, c: bc_math.Vec2, arc: DrawArc2D, rot: f64) {
+    if arc.radius <= 1.0e-6 || !std.f64.is_finite(arc.radius) { return }
+    let stroke = bc_color.to_hex(arc.style.color())
+    let dash = svg_dasharray_attr(arc.style)
+    if std.f64.abs(arc.sweep_rad) >= std.f64.TAU - 1.0e-4 {
+        out.push_str("    <circle cx=\"")
+        push_f64_fixed(mut out, c.x, 2)
+        out.push_str("\" cy=\"")
+        push_f64_fixed(mut out, h - c.y, 2)
+        out.push_str("\" r=\"")
+        push_f64_fixed(mut out, arc.radius, 2)
+        out.push_str("\" fill=\"none\" stroke=\"")
+        out.push_str(stroke)
+        out.push_str("\" stroke-width=\"")
+        push_f64_fixed(mut out, arc.weight_mm, 2)
+        out.push_str("\"")
+        out.push_str(dash)
+        out.push_str("/>\n")
+        return
+    }
+    let a0 = arc.start_rad + rot
+    let a1 = a0 + arc.sweep_rad
+    let p0 = c.add(bc_math.Vec2.new(arc.radius * std.f64.cos(a0), arc.radius * std.f64.sin(a0)))
+    let p1 = c.add(bc_math.Vec2.new(arc.radius * std.f64.cos(a1), arc.radius * std.f64.sin(a1)))
+    let large_arc = if std.f64.abs(arc.sweep_rad) > std.f64.PI { "1" } else { "0" }
+    // Y-flip converts sheet CCW (+sweep) to SVG CW (sweep-flag = 0)
+    let sweep_flag = if arc.sweep_rad >= 0.0 { "0" } else { "1" }
+
+    out.push_str("    <path d=\"M ")
+    push_f64_fixed(mut out, p0.x, 2)
+    out.push_byte(' ')
+    push_f64_fixed(mut out, h - p0.y, 2)
+    out.push_str(" A ")
+    push_f64_fixed(mut out, arc.radius, 2)
+    out.push_byte(' ')
+    push_f64_fixed(mut out, arc.radius, 2)
+    out.push_str(" 0 ")
+    out.push_str(large_arc)
+    out.push_byte(' ')
+    out.push_str(sweep_flag)
+    out.push_byte(' ')
+    push_f64_fixed(mut out, p1.x, 2)
+    out.push_byte(' ')
+    push_f64_fixed(mut out, h - p1.y, 2)
+    out.push_str("\" fill=\"none\" stroke=\"")
+    out.push_str(stroke)
+    out.push_str("\" stroke-width=\"")
+    push_f64_fixed(mut out, arc.weight_mm, 2)
+    out.push_str("\"")
+    out.push_str(dash)
+    out.push_str("/>\n")
+}
+
+priv fn svg_write_border_and_title_block(mut out: std.bytes.Bytes, sheet: DrawingSheet) {
+    let w = sheet.width_mm
+    let h = sheet.height_mm
+    let spec = sheet.layout_spec()
+    let b = spec.border
+    let tb = spec.title_block
+
+    out.push_str("  <g id=\"border\">\n")
+    // Outer sheet edge & inner ISO border
+    svg_rect_elem(mut out, h, 0.0, 0.0, w, h, "#ffffff", "#cbd5e1", 0.25)
+    svg_rect_elem(mut out, h, b.x_mm, b.y_mm, b.width_mm, b.height_mm, "none", "#000000", 0.50)
+
+    // Zone ticks & labels along top/bottom (columns) and left/right (rows)
+    let cols = std.num.max(spec.zone_columns, 1u64)
+    let rows = std.num.max(spec.zone_rows, 1u64)
+    let cw = b.width_mm / cols.to_f64()
+    let rh = b.height_mm / rows.to_f64()
+
+    for c in 0..cols {
+        let x0 = b.x_mm + c.to_f64() * cw
+        let xm = x0 + 0.5 * cw
+        if c > 0 {
+            svg_line_elem(mut out, h, bc_math.Vec2.new(x0, 0.0), bc_math.Vec2.new(x0, b.y_mm), "#334155", 0.20, "")
+            svg_line_elem(mut out, h, bc_math.Vec2.new(x0, b.y_mm + b.height_mm), bc_math.Vec2.new(x0, h), "#334155", 0.20, "")
+        }
+        let lbl = "${c + 1}"
+        let zone_st = SvgTextStyle { size_mm: 3.0, anchor: "middle", weight: "normal", fill: "#334155" }
+        svg_text_elem(mut out, h, xm, b.y_mm * 0.35, zone_st, lbl)
+        svg_text_elem(mut out, h, xm, h - b.y_mm * 0.65, zone_st, lbl)
+    }
+
+    for r in 0..rows {
+        let y0 = b.y_mm + r.to_f64() * rh
+        let ym = y0 + 0.5 * rh
+        if r > 0 {
+            svg_line_elem(mut out, h, bc_math.Vec2.new(0.0, y0), bc_math.Vec2.new(b.x_mm, y0), "#334155", 0.20, "")
+            svg_line_elem(mut out, h, bc_math.Vec2.new(b.x_mm + b.width_mm, y0), bc_math.Vec2.new(w, y0), "#334155", 0.20, "")
+        }
+        let lbl = zone_row_label(rows - 1 - r)
+        let zone_st = SvgTextStyle { size_mm: 3.0, anchor: "middle", weight: "normal", fill: "#334155" }
+        svg_text_elem(mut out, h, b.x_mm * 0.5, ym - 1.0, zone_st, lbl)
+        svg_text_elem(mut out, h, w - b.x_mm * 0.5, ym - 1.0, zone_st, lbl)
+    }
+    out.push_str("  </g>\n")
+
+    // Title block
+    out.push_str("  <g id=\"title-block\">\n")
+    svg_rect_elem(mut out, h, tb.x_mm, tb.y_mm, tb.width_mm, tb.height_mm, "#f8fafc", "#000000", 0.50)
+
+    let tx = tb.x_mm
+    let ty = tb.y_mm
+    let tw = tb.width_mm
+    let th = tb.height_mm
+    let r1 = ty + th * 0.30
+    let r2 = ty + th * 0.62
+    let c1 = tx + tw * 0.48
+    let c2 = tx + tw * 0.76
+
+    svg_line_elem(mut out, h, bc_math.Vec2.new(tx, r1), bc_math.Vec2.new(tx + tw, r1), "#000000", 0.30, "")
+    svg_line_elem(mut out, h, bc_math.Vec2.new(tx, r2), bc_math.Vec2.new(tx + tw, r2), "#000000", 0.30, "")
+    svg_line_elem(mut out, h, bc_math.Vec2.new(c1, ty), bc_math.Vec2.new(c1, r2), "#000000", 0.30, "")
+    svg_line_elem(mut out, h, bc_math.Vec2.new(c2, ty), bc_math.Vec2.new(c2, r2), "#000000", 0.30, "")
+
+    let t = sheet.title_block
+    let cap_st = SvgTextStyle { size_mm: 2.2, anchor: "start", weight: "normal", fill: "#64748b" }
+    svg_text_elem(mut out, h, tx + 3.0, ty + th - 4.5, cap_st, "TITLE")
+    svg_text_elem(mut out, h, tx + 3.0, r2 + 6.0, SvgTextStyle { size_mm: 5.2, anchor: "start", weight: "bold", fill: "#0f172a" }, t.title)
+
+    svg_text_elem(mut out, h, tx + 3.0, r2 - 4.0, cap_st, "PART NUMBER")
+    svg_text_elem(mut out, h, tx + 3.0, r1 + 4.5, SvgTextStyle { size_mm: 3.6, anchor: "start", weight: "bold", fill: "#0f172a" }, t.part_number)
+
+    svg_text_elem(mut out, h, c1 + 2.5, r2 - 4.0, cap_st, "MATERIAL")
+    svg_text_elem(mut out, h, c1 + 2.5, r1 + 4.5, SvgTextStyle { size_mm: 3.2, anchor: "start", weight: "normal", fill: "#0f172a" }, t.material)
+
+    svg_text_elem(mut out, h, c2 + 2.5, r2 - 4.0, cap_st, "REV")
+    svg_text_elem(mut out, h, c2 + 2.5, r1 + 4.5, SvgTextStyle { size_mm: 3.6, anchor: "start", weight: "bold", fill: "#0f172a" }, t.revision)
+
+    svg_text_elem(mut out, h, tx + 3.0, r1 - 4.0, cap_st, "AUTHOR / DATE")
+    let author_date = if !t.author.is_empty() && !t.date.is_empty() {
+        "${t.author} (${t.date})"
+    } else if !t.author.is_empty() {
+        t.author.clone()
+    } else {
+        t.date.clone()
+    }
+    svg_text_elem(mut out, h, tx + 3.0, ty + 4.5, SvgTextStyle { size_mm: 3.0, anchor: "start", weight: "normal", fill: "#0f172a" }, author_date)
+
+    svg_text_elem(mut out, h, c1 + 2.5, r1 - 4.0, cap_st, "SCALE / UNITS")
+    svg_text_elem(mut out, h, c1 + 2.5, ty + 4.5, SvgTextStyle { size_mm: 3.0, anchor: "start", weight: "bold", fill: "#0f172a" }, "${t.scale_text}  [${t.units}]")
+
+    svg_text_elem(mut out, h, c2 + 2.5, r1 - 4.0, cap_st, "SHEET")
+    svg_text_elem(mut out, h, c2 + 2.5, ty + 4.5, SvgTextStyle { size_mm: 3.2, anchor: "start", weight: "bold", fill: "#0f172a" }, "${t.sheet_num} / ${t.sheet_total}")
+
+    // ISO Projection angle symbol (cone + concentric circles) in upper-right of title block
+    let icon_y = r2 + (ty + th - r2) * 0.5
+    let cone_x = if t.projection == .ThirdAngle { tx + tw - 12.0 } else { tx + tw - 26.0 }
+    let circ_x = if t.projection == .ThirdAngle { tx + tw - 26.0 } else { tx + tw - 12.0 }
+    let r_outer = 4.2
+    let r_inner = 2.1
+    svg_draw_arc(mut out, h, bc_math.Vec2.new(circ_x, icon_y), DrawArc2D.new(bc_math.Vec2.zero(), r_outer, 0.0, std.f64.TAU, .Visible), 0.0)
+    svg_draw_arc(mut out, h, bc_math.Vec2.new(circ_x, icon_y), DrawArc2D.new(bc_math.Vec2.zero(), r_inner, 0.0, std.f64.TAU, .Visible), 0.0)
+    let c_left = cone_x - 4.5
+    let c_right = cone_x + 4.5
+    svg_line_elem(mut out, h, bc_math.Vec2.new(c_left, icon_y - r_inner), bc_math.Vec2.new(c_left, icon_y + r_inner), "#111827", 0.30, "")
+    svg_line_elem(mut out, h, bc_math.Vec2.new(c_right, icon_y - r_outer), bc_math.Vec2.new(c_right, icon_y + r_outer), "#111827", 0.30, "")
+    svg_line_elem(mut out, h, bc_math.Vec2.new(c_left, icon_y + r_inner), bc_math.Vec2.new(c_right, icon_y + r_outer), "#111827", 0.30, "")
+    svg_line_elem(mut out, h, bc_math.Vec2.new(c_left, icon_y - r_inner), bc_math.Vec2.new(c_right, icon_y - r_outer), "#111827", 0.30, "")
+    out.push_str("  </g>\n")
+}
+
+/// Exports a single `DrawingSheet` to clean, standards-compliant SVG 1.1 with `mm` viewBox,
+/// ISO/ANSI border & zone ticks, title block, dashed hidden/center lines, hatch lines,
+/// dimensions & arrowheads, notes, balloons, GD&T frames, datum symbols, and tables.
+pub fn export_sheet_svg(sheet: DrawingSheet) -> str {
+    let out = std.bytes.Bytes.new()
+    let w = sheet.width_mm
+    let h = sheet.height_mm
+
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    out.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" version=\"1.1\" width=\"")
+    push_f64_fixed(mut out, w, 2)
+    out.push_str("mm\" height=\"")
+    push_f64_fixed(mut out, h, 2)
+    out.push_str("mm\" viewBox=\"0 0 ")
+    push_f64_fixed(mut out, w, 2)
+    out.push_byte(' ')
+    push_f64_fixed(mut out, h, 2)
+    out.push_str("\">\n")
+
+    svg_write_border_and_title_block(mut out, sheet)
+
+    // Views
+    out.push_str("  <g id=\"views\">\n")
+    for vi in 0..sheet.views.len() {
+        let v = sheet.views[vi]
+        out.push_str("  <g id=\"view-${v.id}\">\n")
+        // 1. Hatch lines behind view geometry
+        for hi in 0..v.hatch_lines.len() {
+            let ln = v.hatch_lines[hi]
+            let stroke = bc_color.to_hex(ln.style.color())
+            svg_line_elem(mut out, h, v.to_sheet_point(ln.a), v.to_sheet_point(ln.b), stroke, ln.weight_mm, svg_dasharray_attr(ln.style))
+        }
+        // 2. Non-visible lines first (Hidden, Center, Construction)
+        for li in 0..v.lines.len() {
+            let ln = v.lines[li]
+            if ln.style == .Visible || ln.style == .SectionCut { continue }
+            let stroke = bc_color.to_hex(ln.style.color())
+            svg_line_elem(mut out, h, v.to_sheet_point(ln.a), v.to_sheet_point(ln.b), stroke, ln.weight_mm, svg_dasharray_attr(ln.style))
+        }
+        // 3. Visible and SectionCut lines on top
+        for li in 0..v.lines.len() {
+            let ln = v.lines[li]
+            if ln.style != .Visible && ln.style != .SectionCut { continue }
+            let stroke = bc_color.to_hex(ln.style.color())
+            svg_line_elem(mut out, h, v.to_sheet_point(ln.a), v.to_sheet_point(ln.b), stroke, ln.weight_mm, svg_dasharray_attr(ln.style))
+        }
+        // 4. Arcs
+        for ai in 0..v.arcs.len() {
+            let arc = v.arcs[ai]
+            svg_draw_arc(mut out, h, v.to_sheet_point(arc.center), arc, v.rotation_rad)
+        }
+        // 5. View label centered underneath view bounds
+        let vb = effective_view_bounds(v)
+        let lbl_x = if !vb.is_empty() { vb.center().x } else { v.origin_mm.x }
+        let lbl_y = if !vb.is_empty() { vb.min.y - 5.5 } else { v.origin_mm.y - 5.5 }
+        let vlabel = "${v.name} (SCALE ${format_scale_text(v.scale)})"
+        svg_text_elem(mut out, h, lbl_x, lbl_y, SvgTextStyle { size_mm: 3.0, anchor: "middle", weight: "bold", fill: "#1e293b" }, vlabel)
+        out.push_str("  </g>\n")
+    }
+    out.push_str("  </g>\n")
+
+    // Dimensions
+    out.push_str("  <g id=\"dimensions\">\n")
+    let dim_hex = bc_color.to_hex(LineStyle.Dimension.color())
+    for di in 0..sheet.dimensions.len() {
+        let dim = sheet.dimensions[di]
+        let col = if dim.dangling { "#dc2626" } else { dim_hex }
+        let lay = compute_dim_layout(dim)
+        if lay.has_ext1 {
+            svg_line_elem(mut out, h, lay.ext1_a, lay.ext1_b, col, 0.18, "")
+        }
+        if lay.has_ext2 {
+            svg_line_elem(mut out, h, lay.ext2_a, lay.ext2_b, col, 0.18, "")
+        }
+        svg_line_elem(mut out, h, lay.dim_a, lay.dim_b, col, 0.22, "")
+        let ab = lay.dim_b.sub(lay.dim_a)
+        if ab.len() > 1.0e-3 {
+            let dir = ab.normalize()
+            if lay.arrow_a {
+                let (t0, t1, t2) = arrowhead_points(lay.dim_a, dir, 2.8, 0.85)
+                svg_polygon_tri(mut out, h, t0, t1, t2, col)
+            }
+            if lay.arrow_b {
+                let (t0, t1, t2) = arrowhead_points(lay.dim_b, dir.neg(), 2.8, 0.85)
+                svg_polygon_tri(mut out, h, t0, t1, t2, col)
+            }
+        }
+        svg_text_elem(mut out, h, dim.text_pos.x, dim.text_pos.y + 1.2, SvgTextStyle { size_mm: 3.2, anchor: "middle", weight: "normal", fill: col.clone() }, dim.display_text())
+    }
+    out.push_str("  </g>\n")
+
+    // Notes
+    out.push_str("  <g id=\"notes\">\n")
+    for ni in 0..sheet.notes.len() {
+        let note = sheet.notes[ni]
+        if note.leader_target is .Some(target) {
+            svg_line_elem(mut out, h, note.pos, target, "#1e293b", 0.20, "")
+            let back = note.pos.sub(target)
+            if back.len() > 1.0e-3 {
+                let (t0, t1, t2) = arrowhead_points(target, back.normalize(), 2.5, 0.75)
+                svg_polygon_tri(mut out, h, t0, t1, t2, "#1e293b")
+            }
+        }
+        svg_text_elem(mut out, h, note.pos.x, note.pos.y, SvgTextStyle { size_mm: note.font_mm, anchor: "start", weight: "normal", fill: "#0f172a" }, note.text)
+    }
+    out.push_str("  </g>\n")
+
+    // Balloons
+    out.push_str("  <g id=\"balloons\">\n")
+    for bi in 0..sheet.balloons.len() {
+        let b = sheet.balloons[bi]
+        let start = balloon_leader_start(b)
+        svg_line_elem(mut out, h, start, b.leader_target, "#111827", 0.22, "")
+        let back = start.sub(b.leader_target)
+        if back.len() > 1.0e-3 {
+            let (t0, t1, t2) = arrowhead_points(b.leader_target, back.normalize(), 2.4, 0.75)
+            svg_polygon_tri(mut out, h, t0, t1, t2, "#111827")
+        }
+        out.push_str("    <circle cx=\"")
+        push_f64_fixed(mut out, b.pos.x, 2)
+        out.push_str("\" cy=\"")
+        push_f64_fixed(mut out, h - b.pos.y, 2)
+        out.push_str("\" r=\"")
+        push_f64_fixed(mut out, b.radius_mm, 2)
+        out.push_str("\" fill=\"#ffffff\" stroke=\"#111827\" stroke-width=\"0.35\"/>\n")
+        svg_text_elem(mut out, h, b.pos.x, b.pos.y - 1.1, SvgTextStyle { size_mm: 3.2, anchor: "middle", weight: "bold", fill: "#111827" }, balloon_text(b))
+    }
+    out.push_str("  </g>\n")
+
+    // GD&T Feature Control Frames
+    out.push_str("  <g id=\"gdt\">\n")
+    for gi in 0..sheet.gdt_frames.len() {
+        let g = sheet.gdt_frames[gi]
+        let cells = gdt_cells(g, true)
+        let widths = gdt_cell_widths(cells.view_of())
+        let box_h = 7.0
+        if g.leader_target is .Some(target) {
+            let anchor_pt = bc_math.Vec2.new(g.pos.x, g.pos.y + box_h * 0.5)
+            svg_line_elem(mut out, h, anchor_pt, target, "#111827", 0.22, "")
+            let back = anchor_pt.sub(target)
+            if back.len() > 1.0e-3 {
+                let (t0, t1, t2) = arrowhead_points(target, back.normalize(), 2.4, 0.75)
+                svg_polygon_tri(mut out, h, t0, t1, t2, "#111827")
+            }
+        }
+        let cx = g.pos.x
+        let gdt_st = SvgTextStyle { size_mm: 3.2, anchor: "middle", weight: "normal", fill: "#111827" }
+        for ci in 0..cells.len() {
+            let cw = widths[ci]
+            svg_rect_elem(mut out, h, cx, g.pos.y, cw, box_h, "#ffffff", "#111827", 0.30)
+            svg_text_elem(mut out, h, cx + cw * 0.5, g.pos.y + 2.3, gdt_st, cells[ci])
+            cx += cw
+        }
+    }
+    out.push_str("  </g>\n")
+
+    // Datum symbols
+    out.push_str("  <g id=\"datums\">\n")
+    for di in 0..sheet.datums.len() {
+        let d = sheet.datums[di]
+        svg_line_elem(mut out, h, d.anchor, d.pos, "#111827", 0.28, "")
+        let dir = d.pos.sub(d.anchor).try_normalize() ?? bc_math.Vec2.unit_y()
+        let nrm = dir.perp()
+        let t1 = d.anchor.add(nrm.scale(2.2))
+        let t2 = d.anchor.sub(nrm.scale(2.2))
+        let tip = d.anchor.add(dir.scale(3.0))
+        svg_polygon_tri(mut out, h, tip, t1, t2, "#111827")
+        let sz = 6.5
+        svg_rect_elem(mut out, h, d.pos.x - sz * 0.5, d.pos.y - sz * 0.5, sz, sz, "#ffffff", "#111827", 0.35)
+        svg_text_elem(mut out, h, d.pos.x, d.pos.y - 1.2, SvgTextStyle { size_mm: 3.6, anchor: "middle", weight: "bold", fill: "#111827" }, d.letter)
+    }
+    out.push_str("  </g>\n")
+
+    // Tables (BOM, Revision, Hole, Bend)
+    out.push_str("  <g id=\"tables\">\n")
+    let tbl_title_st = SvgTextStyle { size_mm: 3.2, anchor: "middle", weight: "bold", fill: "#0f172a" }
+    let tbl_hdr_st = SvgTextStyle { size_mm: 2.7, anchor: "start", weight: "bold", fill: "#0f172a" }
+    let tbl_cell_st = SvgTextStyle { size_mm: 2.6, anchor: "start", weight: "normal", fill: "#0f172a" }
+    for ti in 0..sheet.tables.len() {
+        let tbl = sheet.tables[ti]
+        let row_h = 6.0
+        let total_w = tbl.total_width_mm()
+        let cur_y = tbl.origin.y
+        // Title row (growing downward from origin.y)
+        svg_rect_elem(mut out, h, tbl.origin.x, cur_y - row_h, total_w, row_h, "#e2e8f0", "#000000", 0.35)
+        svg_text_elem(mut out, h, tbl.origin.x + total_w * 0.5, cur_y - row_h + 1.8, tbl_title_st, tbl.title)
+        cur_y -= row_h
+
+        // Header row
+        let cx = tbl.origin.x
+        for ci in 0..tbl.headers.len() {
+            let cw = if ci < tbl.col_widths_mm.len() { tbl.col_widths_mm[ci] } else { 25.0 }
+            svg_rect_elem(mut out, h, cx, cur_y - row_h, cw, row_h, "#f1f5f9", "#000000", 0.25)
+            svg_text_elem(mut out, h, cx + 1.8, cur_y - row_h + 1.8, tbl_hdr_st, tbl.headers[ci])
+            cx += cw
+        }
+        cur_y -= row_h
+
+        // Data rows
+        for ri in 0..tbl.rows.len() {
+            let row = tbl.rows[ri]
+            let rcx = tbl.origin.x
+            let cols = std.num.max(tbl.headers.len(), row.len())
+            for ci in 0..cols {
+                let cw = if ci < tbl.col_widths_mm.len() { tbl.col_widths_mm[ci] } else { 25.0 }
+                svg_rect_elem(mut out, h, rcx, cur_y - row_h, cw, row_h, "#ffffff", "#000000", 0.20)
+                if ci < row.len() {
+                    svg_text_elem(mut out, h, rcx + 1.8, cur_y - row_h + 1.8, tbl_cell_st, row[ci])
+                }
+                rcx += cw
+            }
+            cur_y -= row_h
+        }
+    }
+    out.push_str("  </g>\n")
+
+    out.push_str("</svg>\n")
+    out.to_str() ?? ""
+}
+
+// ===========================================================================
+// 2. MULTI-PAGE PDF 1.4 EXPORTER
+// ===========================================================================
+
+priv fn push_pdf_pt(mut out: std.bytes.Bytes, mm: f64) {
+    push_f64_fixed(mut out, mm * MM_TO_PT, 2)
+}
+
+priv fn push_pdf_style(mut out: std.bytes.Bytes, style: LineStyle, weight_mm: f64) {
+    let c = style.color()
+    push_f64_fixed(mut out, c.r.to_f64(), 3)
+    out.push_byte(' ')
+    push_f64_fixed(mut out, c.g.to_f64(), 3)
+    out.push_byte(' ')
+    push_f64_fixed(mut out, c.b.to_f64(), 3)
+    out.push_str(" RG ")
+    push_f64_fixed(mut out, std.f64.max(weight_mm, 0.1) * MM_TO_PT, 2)
+    out.push_str(" w ")
+    match style {
+        .Hidden => out.push_str("[7.09 3.54] 0 d\n"),
+        .Center => out.push_str("[17.01 4.25 4.25 4.25] 0 d\n"),
+        .SectionCut => out.push_str("[22.68 5.67 4.25 5.67] 0 d\n"),
+        .Construction => out.push_str("[4.25 4.25] 0 d\n"),
+        _ => out.push_str("[] 0 d\n"),
+    }
+}
+
+priv fn push_pdf_line(mut out: std.bytes.Bytes, a: bc_math.Vec2, b: bc_math.Vec2) {
+    push_pdf_pt(mut out, a.x)
+    out.push_byte(' ')
+    push_pdf_pt(mut out, a.y)
+    out.push_str(" m ")
+    push_pdf_pt(mut out, b.x)
+    out.push_byte(' ')
+    push_pdf_pt(mut out, b.y)
+    out.push_str(" l S\n")
+}
+
+priv fn push_pdf_rect(mut out: std.bytes.Bytes, x: f64, y: f64, w: f64, h: f64, op: str) {
+    push_pdf_pt(mut out, x)
+    out.push_byte(' ')
+    push_pdf_pt(mut out, y)
+    out.push_byte(' ')
+    push_pdf_pt(mut out, w)
+    out.push_byte(' ')
+    push_pdf_pt(mut out, h)
+    out.push_str(" re ")
+    out.push_str(op)
+    out.push_byte('\n')
+}
+
+priv fn push_pdf_filled_tri(mut out: std.bytes.Bytes, p0: bc_math.Vec2, p1: bc_math.Vec2, p2: bc_math.Vec2) {
+    push_pdf_pt(mut out, p0.x)
+    out.push_byte(' ')
+    push_pdf_pt(mut out, p0.y)
+    out.push_str(" m ")
+    push_pdf_pt(mut out, p1.x)
+    out.push_byte(' ')
+    push_pdf_pt(mut out, p1.y)
+    out.push_str(" l ")
+    push_pdf_pt(mut out, p2.x)
+    out.push_byte(' ')
+    push_pdf_pt(mut out, p2.y)
+    out.push_str(" l h f\n")
+}
+
+/// Emits a circular arc or full circle into a PDF content stream using cubic Bezier segments
+/// (subdivided so each segment spans <= 90 degrees).
+priv fn push_pdf_arc_path(
+    mut out: std.bytes.Bytes,
+    center: bc_math.Vec2,
+    radius: f64,
+    start_rad: f64,
+    sweep_rad: f64,
+    op: str,
+) {
+    if radius <= 1.0e-6 || !std.f64.is_finite(radius) || std.f64.abs(sweep_rad) <= 1.0e-7 {
+        return
+    }
+    let abs_sweep = std.f64.min(std.f64.abs(sweep_rad), std.f64.TAU)
+    let segs: u64 = std.num.max(1u64, std.f64.ceil(abs_sweep / std.f64.HALF_PI).to_u64())
+    let dtheta = (if sweep_rad >= 0.0 { abs_sweep } else { -abs_sweep }) / segs.to_f64()
+    let k = (4.0 / 3.0) * std.f64.tan(dtheta * 0.25)
+
+    let p_start = center.add(bc_math.Vec2.new(radius * std.f64.cos(start_rad), radius * std.f64.sin(start_rad)))
+    push_pdf_pt(mut out, p_start.x)
+    out.push_byte(' ')
+    push_pdf_pt(mut out, p_start.y)
+    out.push_str(" m\n")
+
+    for i in 0..segs {
+        let a0 = start_rad + i.to_f64() * dtheta
+        let a1 = a0 + dtheta
+        let (s0, c0) = std.f64.sin_cos(a0)
+        let (s1, c1) = std.f64.sin_cos(a1)
+        let p0 = center.add(bc_math.Vec2.new(radius * c0, radius * s0))
+        let p1 = center.add(bc_math.Vec2.new(radius * c1, radius * s1))
+        let cp1 = p0.add(bc_math.Vec2.new(-radius * s0 * k, radius * c0 * k))
+        let cp2 = p1.add(bc_math.Vec2.new(radius * s1 * k, -radius * c1 * k))
+        push_pdf_pt(mut out, cp1.x)
+        out.push_byte(' ')
+        push_pdf_pt(mut out, cp1.y)
+        out.push_byte(' ')
+        push_pdf_pt(mut out, cp2.x)
+        out.push_byte(' ')
+        push_pdf_pt(mut out, cp2.y)
+        out.push_byte(' ')
+        push_pdf_pt(mut out, p1.x)
+        out.push_byte(' ')
+        push_pdf_pt(mut out, p1.y)
+        out.push_str(" c\n")
+    }
+    out.push_str(op)
+    out.push_byte('\n')
+}
+
+/// Escapes UTF-8 text into a PDF WinAnsiEncoding literal string inside `(...)`.
+priv fn push_pdf_text_literal(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('(')
+    let pos: u64 = 0
+    while pos < s.len() {
+        let dec = std.text.decode_char(s, pos)
+        let cp = dec.c.to_u64()
+        pos += dec.len
+        if cp == '(' || cp == ')' || cp == '\\' {
+            out.push_byte('\\')
+            out.push_byte(cp.to_u8())
+        } else if cp >= 32u64 && cp <= 126u64 {
+            out.push_byte(cp.to_u8())
+        } else if cp == 0x00D8u64 {
+            // 'Ø' in WinAnsi (octal 330)
+            out.push_str("\\330")
+        } else if cp == 0x00B1u64 {
+            // '±' in WinAnsi (octal 261)
+            out.push_str("\\261")
+        } else if cp == 0x00B0u64 {
+            // '°' in WinAnsi (octal 260)
+            out.push_str("\\260")
+        } else if cp == 0x00D7u64 {
+            // '×' in WinAnsi (octal 327)
+            out.push_str("\\327")
+        } else if cp == '\r' || cp == '\n' || cp == '\t' {
+            out.push_byte(' ')
+        } else {
+            out.push_byte('?')
+        }
+    }
+    out.push_byte(')')
+}
+
+priv fn push_pdf_text(
+    mut out: std.bytes.Bytes,
+    font_tag: str,
+    size_mm: f64,
+    x_mm: f64,
+    y_mm: f64,
+    text: str,
+) {
+    if text.is_empty() { return }
+    out.push_str("BT /")
+    out.push_str(font_tag)
+    out.push_byte(' ')
+    push_pdf_pt(mut out, size_mm)
+    out.push_str(" Tf ")
+    push_pdf_pt(mut out, x_mm)
+    out.push_byte(' ')
+    push_pdf_pt(mut out, y_mm)
+    out.push_str(" Td ")
+    push_pdf_text_literal(mut out, text)
+    out.push_str(" Tj ET\n")
+}
+
+priv fn build_pdf_page_stream(sheet: DrawingSheet) -> std.bytes.Bytes {
+    let s = std.bytes.Bytes.new()
+    let spec = sheet.layout_spec()
+    let b = spec.border
+    let tb = spec.title_block
+
+    s.push_str("1 J 1 j\n")
+
+    // Border & zone ticks
+    push_pdf_style(mut s, .Border, 0.50)
+    push_pdf_rect(mut s, b.x_mm, b.y_mm, b.width_mm, b.height_mm, "S")
+
+    let cols = std.num.max(spec.zone_columns, 1u64)
+    let rows = std.num.max(spec.zone_rows, 1u64)
+    let cw = b.width_mm / cols.to_f64()
+    let rh = b.height_mm / rows.to_f64()
+    s.push_str("0.20 0.25 0.33 RG 0.20 0.25 0.33 rg 0.57 w [] 0 d\n")
+    for c in 0..cols {
+        let x0 = b.x_mm + c.to_f64() * cw
+        let xm = x0 + 0.5 * cw - 1.0
+        if c > 0 {
+            push_pdf_line(mut s, bc_math.Vec2.new(x0, 0.0), bc_math.Vec2.new(x0, b.y_mm))
+            push_pdf_line(mut s, bc_math.Vec2.new(x0, b.y_mm + b.height_mm), bc_math.Vec2.new(x0, sheet.height_mm))
+        }
+        let lbl = "${c + 1}"
+        push_pdf_text(mut s, "F1", 2.8, xm, b.y_mm * 0.35, lbl)
+        push_pdf_text(mut s, "F1", 2.8, xm, sheet.height_mm - b.y_mm * 0.65, lbl)
+    }
+    for r in 0..rows {
+        let y0 = b.y_mm + r.to_f64() * rh
+        let ym = y0 + 0.5 * rh - 1.0
+        if r > 0 {
+            push_pdf_line(mut s, bc_math.Vec2.new(0.0, y0), bc_math.Vec2.new(b.x_mm, y0))
+            push_pdf_line(mut s, bc_math.Vec2.new(b.x_mm + b.width_mm, y0), bc_math.Vec2.new(sheet.width_mm, y0))
+        }
+        let lbl = zone_row_label(rows - 1 - r)
+        push_pdf_text(mut s, "F1", 2.8, b.x_mm * 0.35, ym, lbl)
+        push_pdf_text(mut s, "F1", 2.8, sheet.width_mm - b.x_mm * 0.65, ym, lbl)
+    }
+
+    // Title block
+    s.push_str("0.97 0.98 0.99 rg 0 0 0 RG 1.42 w [] 0 d\n")
+    push_pdf_rect(mut s, tb.x_mm, tb.y_mm, tb.width_mm, tb.height_mm, "B")
+    let tx = tb.x_mm
+    let ty = tb.y_mm
+    let tw = tb.width_mm
+    let th = tb.height_mm
+    let r1 = ty + th * 0.30
+    let r2 = ty + th * 0.62
+    let c1 = tx + tw * 0.48
+    let c2 = tx + tw * 0.76
+    s.push_str("0.85 w\n")
+    push_pdf_line(mut s, bc_math.Vec2.new(tx, r1), bc_math.Vec2.new(tx + tw, r1))
+    push_pdf_line(mut s, bc_math.Vec2.new(tx, r2), bc_math.Vec2.new(tx + tw, r2))
+    push_pdf_line(mut s, bc_math.Vec2.new(c1, ty), bc_math.Vec2.new(c1, r2))
+    push_pdf_line(mut s, bc_math.Vec2.new(c2, ty), bc_math.Vec2.new(c2, r2))
+
+    let t = sheet.title_block
+    s.push_str("0.06 0.09 0.16 rg\n")
+    push_pdf_text(mut s, "F2", 4.8, tx + 3.0, r2 + 6.0, t.title)
+    push_pdf_text(mut s, "F2", 3.4, tx + 3.0, r1 + 4.5, t.part_number)
+    push_pdf_text(mut s, "F1", 3.0, c1 + 2.5, r1 + 4.5, t.material)
+    push_pdf_text(mut s, "F2", 3.4, c2 + 2.5, r1 + 4.5, "REV ${t.revision}")
+    push_pdf_text(mut s, "F1", 2.8, tx + 3.0, ty + 4.5, "${t.author} ${t.date}")
+    push_pdf_text(mut s, "F2", 2.9, c1 + 2.5, ty + 4.5, "${t.scale_text} [${t.units}]")
+    push_pdf_text(mut s, "F2", 3.0, c2 + 2.5, ty + 4.5, "SHEET ${t.sheet_num}/${t.sheet_total}")
+
+    // Views
+    for vi in 0..sheet.views.len() {
+        let v = sheet.views[vi]
+        for hi in 0..v.hatch_lines.len() {
+            let ln = v.hatch_lines[hi]
+            push_pdf_style(mut s, ln.style, ln.weight_mm)
+            push_pdf_line(mut s, v.to_sheet_point(ln.a), v.to_sheet_point(ln.b))
+        }
+        for li in 0..v.lines.len() {
+            let ln = v.lines[li]
+            if ln.style == .Visible || ln.style == .SectionCut { continue }
+            push_pdf_style(mut s, ln.style, ln.weight_mm)
+            push_pdf_line(mut s, v.to_sheet_point(ln.a), v.to_sheet_point(ln.b))
+        }
+        for li in 0..v.lines.len() {
+            let ln = v.lines[li]
+            if ln.style != .Visible && ln.style != .SectionCut { continue }
+            push_pdf_style(mut s, ln.style, ln.weight_mm)
+            push_pdf_line(mut s, v.to_sheet_point(ln.a), v.to_sheet_point(ln.b))
+        }
+        for ai in 0..v.arcs.len() {
+            let arc = v.arcs[ai]
+            push_pdf_style(mut s, arc.style, arc.weight_mm)
+            push_pdf_arc_path(mut s, v.to_sheet_point(arc.center), arc.radius, arc.start_rad + v.rotation_rad, arc.sweep_rad, "S")
+        }
+        let vb = effective_view_bounds(v)
+        let lx = if !vb.is_empty() { vb.center().x - 10.0 } else { v.origin_mm.x - 10.0 }
+        let ly = if !vb.is_empty() { vb.min.y - 5.5 } else { v.origin_mm.y - 5.5 }
+        s.push_str("0.12 0.16 0.23 rg\n")
+        push_pdf_text(mut s, "F2", 2.8, lx, ly, "${v.name} (${format_scale_text(v.scale)})")
+    }
+
+    // Dimensions
+    for di in 0..sheet.dimensions.len() {
+        let dim = sheet.dimensions[di]
+        if dim.dangling {
+            s.push_str("0.86 0.15 0.15 RG 0.86 0.15 0.15 rg 0.57 w [] 0 d\n")
+        } else {
+            push_pdf_style(mut s, .Dimension, 0.20)
+            s.push_str("0.12 0.23 0.54 rg\n")
+        }
+        let lay = compute_dim_layout(dim)
+        if lay.has_ext1 { push_pdf_line(mut s, lay.ext1_a, lay.ext1_b) }
+        if lay.has_ext2 { push_pdf_line(mut s, lay.ext2_a, lay.ext2_b) }
+        push_pdf_line(mut s, lay.dim_a, lay.dim_b)
+        let ab = lay.dim_b.sub(lay.dim_a)
+        if ab.len() > 1.0e-3 {
+            let dir = ab.normalize()
+            if lay.arrow_a {
+                let (t0, t1, t2) = arrowhead_points(lay.dim_a, dir, 2.8, 0.85)
+                push_pdf_filled_tri(mut s, t0, t1, t2)
+            }
+            if lay.arrow_b {
+                let (t0, t1, t2) = arrowhead_points(lay.dim_b, dir.neg(), 2.8, 0.85)
+                push_pdf_filled_tri(mut s, t0, t1, t2)
+            }
+        }
+        push_pdf_text(mut s, "F1", 3.0, dim.text_pos.x - 4.0, dim.text_pos.y + 1.2, dim.display_text())
+    }
+
+    // Notes
+    s.push_str("0.06 0.09 0.16 RG 0.06 0.09 0.16 rg 0.57 w [] 0 d\n")
+    for ni in 0..sheet.notes.len() {
+        let note = sheet.notes[ni]
+        if note.leader_target is .Some(target) {
+            push_pdf_line(mut s, note.pos, target)
+            let back = note.pos.sub(target)
+            if back.len() > 1.0e-3 {
+                let (t0, t1, t2) = arrowhead_points(target, back.normalize(), 2.5, 0.75)
+                push_pdf_filled_tri(mut s, t0, t1, t2)
+            }
+        }
+        push_pdf_text(mut s, "F1", note.font_mm, note.pos.x, note.pos.y, note.text)
+    }
+
+    // Balloons
+    for bi in 0..sheet.balloons.len() {
+        let bl = sheet.balloons[bi]
+        let start = balloon_leader_start(bl)
+        s.push_str("0.07 0.09 0.15 RG 0.07 0.09 0.15 rg 0.65 w [] 0 d\n")
+        push_pdf_line(mut s, start, bl.leader_target)
+        let back = start.sub(bl.leader_target)
+        if back.len() > 1.0e-3 {
+            let (t0, t1, t2) = arrowhead_points(bl.leader_target, back.normalize(), 2.4, 0.75)
+            push_pdf_filled_tri(mut s, t0, t1, t2)
+        }
+        s.push_str("1 1 1 rg 0.07 0.09 0.15 RG 0.99 w\n")
+        push_pdf_arc_path(mut s, bl.pos, bl.radius_mm, 0.0, std.f64.TAU, "B")
+        s.push_str("0.07 0.09 0.15 rg\n")
+        push_pdf_text(mut s, "F2", 3.0, bl.pos.x - 1.2, bl.pos.y - 1.1, balloon_text(bl))
+    }
+
+    // GD&T Feature Control Frames
+    for gi in 0..sheet.gdt_frames.len() {
+        let g = sheet.gdt_frames[gi]
+        let cells = gdt_cells(g, false)
+        let widths = gdt_cell_widths(cells.view_of())
+        let box_h = 7.0
+        s.push_str("0.07 0.09 0.15 RG 0.07 0.09 0.15 rg 0.75 w [] 0 d\n")
+        if g.leader_target is .Some(target) {
+            let anchor_pt = bc_math.Vec2.new(g.pos.x, g.pos.y + box_h * 0.5)
+            push_pdf_line(mut s, anchor_pt, target)
+        }
+        let cx = g.pos.x
+        for ci in 0..cells.len() {
+            let cw = widths[ci]
+            s.push_str("1 1 1 rg\n")
+            push_pdf_rect(mut s, cx, g.pos.y, cw, box_h, "B")
+            s.push_str("0.07 0.09 0.15 rg\n")
+            push_pdf_text(mut s, "F1", 2.6, cx + 1.2, g.pos.y + 2.3, cells[ci])
+            cx += cw
+        }
+    }
+
+    // Datum symbols
+    for di in 0..sheet.datums.len() {
+        let d = sheet.datums[di]
+        s.push_str("0.07 0.09 0.15 RG 0.07 0.09 0.15 rg 0.85 w [] 0 d\n")
+        push_pdf_line(mut s, d.anchor, d.pos)
+        let dir = d.pos.sub(d.anchor).try_normalize() ?? bc_math.Vec2.unit_y()
+        let nrm = dir.perp()
+        push_pdf_filled_tri(mut s, d.anchor.add(dir.scale(3.0)), d.anchor.add(nrm.scale(2.2)), d.anchor.sub(nrm.scale(2.2)))
+        let sz = 6.5
+        s.push_str("1 1 1 rg\n")
+        push_pdf_rect(mut s, d.pos.x - sz * 0.5, d.pos.y - sz * 0.5, sz, sz, "B")
+        s.push_str("0.07 0.09 0.15 rg\n")
+        push_pdf_text(mut s, "F2", 3.4, d.pos.x - 1.2, d.pos.y - 1.2, d.letter)
+    }
+
+    // Tables
+    for ti in 0..sheet.tables.len() {
+        let tbl = sheet.tables[ti]
+        let row_h = 6.0
+        let total_w = tbl.total_width_mm()
+        let cur_y = tbl.origin.y
+
+        s.push_str("0.89 0.91 0.94 rg 0 0 0 RG 0.85 w [] 0 d\n")
+        push_pdf_rect(mut s, tbl.origin.x, cur_y - row_h, total_w, row_h, "B")
+        s.push_str("0.06 0.09 0.16 rg\n")
+        push_pdf_text(mut s, "F2", 3.0, tbl.origin.x + 2.0, cur_y - row_h + 1.8, tbl.title)
+        cur_y -= row_h
+
+        let cx = tbl.origin.x
+        for ci in 0..tbl.headers.len() {
+            let cw = if ci < tbl.col_widths_mm.len() { tbl.col_widths_mm[ci] } else { 25.0 }
+            s.push_str("0.95 0.96 0.98 rg 0 0 0 RG 0.65 w\n")
+            push_pdf_rect(mut s, cx, cur_y - row_h, cw, row_h, "B")
+            s.push_str("0.06 0.09 0.16 rg\n")
+            push_pdf_text(mut s, "F2", 2.5, cx + 1.5, cur_y - row_h + 1.8, tbl.headers[ci])
+            cx += cw
+        }
+        cur_y -= row_h
+
+        for ri in 0..tbl.rows.len() {
+            let row = tbl.rows[ri]
+            let rcx = tbl.origin.x
+            let cols_n = std.num.max(tbl.headers.len(), row.len())
+            for ci in 0..cols_n {
+                let cw = if ci < tbl.col_widths_mm.len() { tbl.col_widths_mm[ci] } else { 25.0 }
+                s.push_str("1 1 1 rg 0 0 0 RG 0.50 w\n")
+                push_pdf_rect(mut s, rcx, cur_y - row_h, cw, row_h, "B")
+                if ci < row.len() {
+                    s.push_str("0.06 0.09 0.16 rg\n")
+                    push_pdf_text(mut s, "F1", 2.4, rcx + 1.5, cur_y - row_h + 1.8, row[ci])
+                }
+                rcx += cw
+            }
+            cur_y -= row_h
+        }
+    }
+
+    s
+}
+
+/// Exports all sheets of `doc` to a valid multi-page PDF 1.4 byte buffer with real
+/// `%PDF-1.4` header, `/Catalog`, `/Pages`, `/Page`, `/Font` Helvetica, vector content
+/// streams (`m`/`l`/`c`/`S`/`d` and `BT`/`Tf`/`Td`/`Tj`/`ET`), exact byte-offset `xref`,
+/// and `%%EOF`.
+pub fn export_doc_pdf(doc: DrawingDoc) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let n_sheets = doc.sheets.len()
+    let total_objs: u64 = 5 + 2 * n_sheets
+    let offsets = Vec.filled<u64>(total_objs, 0u64)
+
+    // PDF 1.4 header + binary comment
+    out.push_str("%PDF-1.4\n%")
+    out.push_byte(0xE2u8)
+    out.push_byte(0xE3u8)
+    out.push_byte(0xCFu8)
+    out.push_byte(0xD3u8)
+    out.push_byte('\n')
+
+    // Object 1: Catalog
+    offsets[1] = out.len()
+    out.push_str("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+
+    // Object 2: Pages tree
+    offsets[2] = out.len()
+    out.push_str("2 0 obj\n<< /Type /Pages /Kids [")
+    for k in 0..n_sheets {
+        if k > 0 { out.push_byte(' ') }
+        let page_id = 5 + 2 * k
+        push_u64_dec(mut out, page_id)
+        out.push_str(" 0 R")
+    }
+    out.push_str("] /Count ")
+    push_u64_dec(mut out, n_sheets)
+    out.push_str(" >>\nendobj\n")
+
+    // Object 3: Font Helvetica
+    offsets[3] = out.len()
+    out.push_str("3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\nendobj\n")
+
+    // Object 4: Font Helvetica-Bold
+    offsets[4] = out.len()
+    out.push_str("4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>\nendobj\n")
+
+    // Per-sheet Page & Content Stream objects
+    for k in 0..n_sheets {
+        let sheet = doc.sheets[k]
+        let page_id = 5 + 2 * k
+        let stream_id = page_id + 1
+        let stream_bytes = build_pdf_page_stream(sheet)
+        let stream_vec = stream_bytes.into_vec()
+        let stream_len = stream_vec.len()
+
+        offsets[page_id] = out.len()
+        push_u64_dec(mut out, page_id)
+        out.push_str(" 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ")
+        push_pdf_pt(mut out, sheet.width_mm)
+        out.push_byte(' ')
+        push_pdf_pt(mut out, sheet.height_mm)
+        out.push_str("] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents ")
+        push_u64_dec(mut out, stream_id)
+        out.push_str(" 0 R >>\nendobj\n")
+
+        offsets[stream_id] = out.len()
+        push_u64_dec(mut out, stream_id)
+        out.push_str(" 0 obj\n<< /Length ")
+        push_u64_dec(mut out, stream_len)
+        out.push_str(" >>\nstream\n")
+        out.push_bytes(stream_vec.view_of())
+        out.push_str("endstream\nendobj\n")
+    }
+
+    // Exact xref table (20 bytes per entry)
+    let xref_pos = out.len()
+    out.push_str("xref\n0 ")
+    push_u64_dec(mut out, total_objs)
+    out.push_byte('\n')
+    out.push_str("0000000000 65535 f \n")
+    for obj_id in 1..total_objs {
+        push_u64_pad10(mut out, offsets[obj_id])
+        out.push_str(" 00000 n \n")
+    }
+
+    // Trailer
+    out.push_str("trailer\n<< /Size ")
+    push_u64_dec(mut out, total_objs)
+    out.push_str(" /Root 1 0 R >>\nstartxref\n")
+    push_u64_dec(mut out, xref_pos)
+    out.push_str("\n%%EOF\n")
+
+    out.into_vec()
+}
+
+// ===========================================================================
+// 3. ASCII DXF R12 EXPORTER
+// ===========================================================================
+
+priv fn dxf_layer_for_style(style: LineStyle) -> str {
+    match style {
+        .Visible => "VISIBLE",
+        .Hidden => "HIDDEN",
+        .Center => "CENTER",
+        .Dimension => "DIMENSION",
+        .SectionCut => "CENTER",
+        .Hatch => "HATCH",
+        .Border => "BORDER",
+        .Construction => "HIDDEN",
+    }
+}
+
+priv fn push_dxf_pair(mut out: std.bytes.Bytes, code: str, val: str) {
+    out.push_str(code)
+    out.push_byte('\n')
+    out.push_str(val)
+    out.push_byte('\n')
+}
+
+priv fn push_dxf_f64(mut out: std.bytes.Bytes, code: str, val: f64) {
+    out.push_str(code)
+    out.push_byte('\n')
+    push_f64_fixed(mut out, val, 4)
+    out.push_byte('\n')
+}
+
+priv fn push_dxf_ltype(mut out: std.bytes.Bytes, name: str, desc: str, pattern: [f64], total_len: f64) {
+    push_dxf_pair(mut out, "0", "LTYPE")
+    push_dxf_pair(mut out, "2", name)
+    push_dxf_pair(mut out, "70", "0")
+    push_dxf_pair(mut out, "3", desc)
+    push_dxf_pair(mut out, "72", "65")
+    push_dxf_pair(mut out, "73", "${pattern.len()}")
+    push_dxf_f64(mut out, "40", total_len)
+    for i in 0..pattern.len() {
+        push_dxf_f64(mut out, "49", pattern[i])
+    }
+}
+
+priv fn push_dxf_layer(mut out: std.bytes.Bytes, name: str, color_aci: str, ltype: str) {
+    push_dxf_pair(mut out, "0", "LAYER")
+    push_dxf_pair(mut out, "2", name)
+    push_dxf_pair(mut out, "70", "0")
+    push_dxf_pair(mut out, "62", color_aci)
+    push_dxf_pair(mut out, "6", ltype)
+}
+
+priv fn push_dxf_line(mut out: std.bytes.Bytes, layer: str, a: bc_math.Vec2, b: bc_math.Vec2) {
+    push_dxf_pair(mut out, "0", "LINE")
+    push_dxf_pair(mut out, "8", layer)
+    push_dxf_f64(mut out, "10", a.x)
+    push_dxf_f64(mut out, "20", a.y)
+    push_dxf_f64(mut out, "30", 0.0)
+    push_dxf_f64(mut out, "11", b.x)
+    push_dxf_f64(mut out, "21", b.y)
+    push_dxf_f64(mut out, "31", 0.0)
+}
+
+priv fn push_dxf_rect(mut out: std.bytes.Bytes, layer: str, x: f64, y: f64, w: f64, h: f64) {
+    let p0 = bc_math.Vec2.new(x, y)
+    let p1 = bc_math.Vec2.new(x + w, y)
+    let p2 = bc_math.Vec2.new(x + w, y + h)
+    let p3 = bc_math.Vec2.new(x, y + h)
+    push_dxf_line(mut out, layer, p0, p1)
+    push_dxf_line(mut out, layer, p1, p2)
+    push_dxf_line(mut out, layer, p2, p3)
+    push_dxf_line(mut out, layer, p3, p0)
+}
+
+priv fn push_dxf_circle(mut out: std.bytes.Bytes, layer: str, c: bc_math.Vec2, r: f64) {
+    if r <= 1.0e-6 || !std.f64.is_finite(r) { return }
+    push_dxf_pair(mut out, "0", "CIRCLE")
+    push_dxf_pair(mut out, "8", layer)
+    push_dxf_f64(mut out, "10", c.x)
+    push_dxf_f64(mut out, "20", c.y)
+    push_dxf_f64(mut out, "30", 0.0)
+    push_dxf_f64(mut out, "40", r)
+}
+
+priv fn push_dxf_arc(mut out: std.bytes.Bytes, layer: str, c: bc_math.Vec2, arc: DrawArc2D, rot: f64) {
+    if arc.radius <= 1.0e-6 || !std.f64.is_finite(arc.radius) { return }
+    if std.f64.abs(arc.sweep_rad) >= std.f64.TAU - 1.0e-4 {
+        push_dxf_circle(mut out, layer, c, arc.radius)
+        return
+    }
+    let a0 = arc.start_rad + rot
+    let a1 = a0 + arc.sweep_rad
+    let (ccw_start, ccw_end) = if arc.sweep_rad >= 0.0 { (a0, a1) } else { (a1, a0) }
+    let start_deg = std.f64.rem_euclid(bc_math.rad_to_deg(ccw_start), 360.0)
+    let end_deg = std.f64.rem_euclid(bc_math.rad_to_deg(ccw_end), 360.0)
+    push_dxf_pair(mut out, "0", "ARC")
+    push_dxf_pair(mut out, "8", layer)
+    push_dxf_f64(mut out, "10", c.x)
+    push_dxf_f64(mut out, "20", c.y)
+    push_dxf_f64(mut out, "30", 0.0)
+    push_dxf_f64(mut out, "40", arc.radius)
+    push_dxf_f64(mut out, "50", start_deg)
+    push_dxf_f64(mut out, "51", end_deg)
+}
+
+priv fn sanitize_dxf_text(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    while pos < s.len() {
+        let dec = std.text.decode_char(s, pos)
+        let cp = dec.c.to_u64()
+        pos += dec.len
+        if cp == '\r' || cp == '\n' {
+            b.push_byte(' ')
+        } else if cp == 0x00D8u64 {
+            b.push_str("%%c")
+        } else if cp == 0x00B1u64 {
+            b.push_str("%%p")
+        } else if cp == 0x00B0u64 {
+            b.push_str("%%d")
+        } else if cp >= 32u64 && cp <= 126u64 {
+            b.push_byte(cp.to_u8())
+        } else {
+            b.push_byte('?')
+        }
+    }
+    b.to_str() ?? ""
+}
+
+priv fn push_dxf_text(mut out: std.bytes.Bytes, x: f64, y: f64, height_mm: f64, text: str) {
+    let clean = sanitize_dxf_text(text)
+    if clean.is_empty() { return }
+    push_dxf_pair(mut out, "0", "TEXT")
+    push_dxf_pair(mut out, "8", "TEXT")
+    push_dxf_f64(mut out, "10", x)
+    push_dxf_f64(mut out, "20", y)
+    push_dxf_f64(mut out, "30", 0.0)
+    push_dxf_f64(mut out, "40", height_mm)
+    push_dxf_pair(mut out, "1", clean)
+}
+
+/// Exports a `DrawingSheet` to valid ASCII DXF R12 (`AC1009`) with `HEADER`, `TABLES`
+/// (ltypes + layers: `VISIBLE`, `HIDDEN`, `CENTER`, `DIMENSION`, `HATCH`, `BORDER`, `TEXT`),
+/// `ENTITIES` (`LINE`, `ARC`, `CIRCLE`, `TEXT`), and `EOF`.
+pub fn export_sheet_dxf(sheet: DrawingSheet) -> str {
+    let out = std.bytes.Bytes.new()
+    let spec = sheet.layout_spec()
+    let b = spec.border
+    let tb = spec.title_block
+
+    // HEADER section
+    push_dxf_pair(mut out, "0", "SECTION")
+    push_dxf_pair(mut out, "2", "HEADER")
+    push_dxf_pair(mut out, "9", "$$ACADVER")
+    push_dxf_pair(mut out, "1", "AC1009")
+    push_dxf_pair(mut out, "9", "$$INSUNITS")
+    push_dxf_pair(mut out, "70", "4")
+    push_dxf_pair(mut out, "9", "$$MEASUREMENT")
+    push_dxf_pair(mut out, "70", "1")
+    push_dxf_pair(mut out, "9", "$$EXTMIN")
+    push_dxf_f64(mut out, "10", 0.0)
+    push_dxf_f64(mut out, "20", 0.0)
+    push_dxf_f64(mut out, "30", 0.0)
+    push_dxf_pair(mut out, "9", "$$EXTMAX")
+    push_dxf_f64(mut out, "10", sheet.width_mm)
+    push_dxf_f64(mut out, "20", sheet.height_mm)
+    push_dxf_f64(mut out, "30", 0.0)
+    push_dxf_pair(mut out, "0", "ENDSEC")
+
+    // TABLES section (LTYPE + LAYER)
+    push_dxf_pair(mut out, "0", "SECTION")
+    push_dxf_pair(mut out, "2", "TABLES")
+
+    push_dxf_pair(mut out, "0", "TABLE")
+    push_dxf_pair(mut out, "2", "LTYPE")
+    push_dxf_pair(mut out, "70", "3")
+    let cont_pat: Vec<f64> = []
+    let dash_pat: Vec<f64> = [2.5, -1.25]
+    let center_pat: Vec<f64> = [6.0, -1.5, 1.5, -1.5]
+    push_dxf_ltype(mut out, "CONTINUOUS", "Solid line", cont_pat.view_of(), 0.0)
+    push_dxf_ltype(mut out, "DASHED", "Dashed __ __ __", dash_pat.view_of(), 3.75)
+    push_dxf_ltype(mut out, "CENTER", "Center ____ _ ____ _", center_pat.view_of(), 10.5)
+    push_dxf_pair(mut out, "0", "ENDTAB")
+
+    push_dxf_pair(mut out, "0", "TABLE")
+    push_dxf_pair(mut out, "2", "LAYER")
+    push_dxf_pair(mut out, "70", "7")
+    push_dxf_layer(mut out, "VISIBLE", "7", "CONTINUOUS")
+    push_dxf_layer(mut out, "HIDDEN", "8", "DASHED")
+    push_dxf_layer(mut out, "CENTER", "1", "CENTER")
+    push_dxf_layer(mut out, "DIMENSION", "3", "CONTINUOUS")
+    push_dxf_layer(mut out, "HATCH", "9", "CONTINUOUS")
+    push_dxf_layer(mut out, "BORDER", "7", "CONTINUOUS")
+    push_dxf_layer(mut out, "TEXT", "7", "CONTINUOUS")
+    push_dxf_pair(mut out, "0", "ENDTAB")
+    push_dxf_pair(mut out, "0", "ENDSEC")
+
+    // ENTITIES section
+    push_dxf_pair(mut out, "0", "SECTION")
+    push_dxf_pair(mut out, "2", "ENTITIES")
+
+    // Border & title block
+    push_dxf_rect(mut out, "BORDER", 0.0, 0.0, sheet.width_mm, sheet.height_mm)
+    push_dxf_rect(mut out, "BORDER", b.x_mm, b.y_mm, b.width_mm, b.height_mm)
+    push_dxf_rect(mut out, "BORDER", tb.x_mm, tb.y_mm, tb.width_mm, tb.height_mm)
+
+    let r1 = tb.y_mm + tb.height_mm * 0.30
+    let r2 = tb.y_mm + tb.height_mm * 0.62
+    let c1 = tb.x_mm + tb.width_mm * 0.48
+    let c2 = tb.x_mm + tb.width_mm * 0.76
+    push_dxf_line(mut out, "BORDER", bc_math.Vec2.new(tb.x_mm, r1), bc_math.Vec2.new(tb.x_mm + tb.width_mm, r1))
+    push_dxf_line(mut out, "BORDER", bc_math.Vec2.new(tb.x_mm, r2), bc_math.Vec2.new(tb.x_mm + tb.width_mm, r2))
+    push_dxf_line(mut out, "BORDER", bc_math.Vec2.new(c1, tb.y_mm), bc_math.Vec2.new(c1, r2))
+    push_dxf_line(mut out, "BORDER", bc_math.Vec2.new(c2, tb.y_mm), bc_math.Vec2.new(c2, r2))
+
+    let t = sheet.title_block
+    push_dxf_text(mut out, tb.x_mm + 3.0, r2 + 6.0, 5.0, t.title)
+    push_dxf_text(mut out, tb.x_mm + 3.0, r1 + 4.5, 3.5, t.part_number)
+    push_dxf_text(mut out, c1 + 2.5, r1 + 4.5, 3.0, t.material)
+    push_dxf_text(mut out, c2 + 2.5, r1 + 4.5, 3.5, "REV ${t.revision}")
+    push_dxf_text(mut out, tb.x_mm + 3.0, tb.y_mm + 4.5, 2.8, "${t.author} ${t.date}")
+    push_dxf_text(mut out, c1 + 2.5, tb.y_mm + 4.5, 3.0, "${t.scale_text} [${t.units}]")
+    push_dxf_text(mut out, c2 + 2.5, tb.y_mm + 4.5, 3.0, "SHEET ${t.sheet_num}/${t.sheet_total}")
+
+    // Views
+    for vi in 0..sheet.views.len() {
+        let v = sheet.views[vi]
+        for hi in 0..v.hatch_lines.len() {
+            let ln = v.hatch_lines[hi]
+            push_dxf_line(mut out, "HATCH", v.to_sheet_point(ln.a), v.to_sheet_point(ln.b))
+        }
+        for li in 0..v.lines.len() {
+            let ln = v.lines[li]
+            push_dxf_line(mut out, dxf_layer_for_style(ln.style), v.to_sheet_point(ln.a), v.to_sheet_point(ln.b))
+        }
+        for ai in 0..v.arcs.len() {
+            let arc = v.arcs[ai]
+            push_dxf_arc(mut out, dxf_layer_for_style(arc.style), v.to_sheet_point(arc.center), arc, v.rotation_rad)
+        }
+        let vb = effective_view_bounds(v)
+        let lx = if !vb.is_empty() { vb.center().x - 10.0 } else { v.origin_mm.x - 10.0 }
+        let ly = if !vb.is_empty() { vb.min.y - 5.5 } else { v.origin_mm.y - 5.5 }
+        push_dxf_text(mut out, lx, ly, 3.0, "${v.name} (${format_scale_text(v.scale)})")
+    }
+
+    // Dimensions
+    for di in 0..sheet.dimensions.len() {
+        let dim = sheet.dimensions[di]
+        let lay = compute_dim_layout(dim)
+        if lay.has_ext1 { push_dxf_line(mut out, "DIMENSION", lay.ext1_a, lay.ext1_b) }
+        if lay.has_ext2 { push_dxf_line(mut out, "DIMENSION", lay.ext2_a, lay.ext2_b) }
+        push_dxf_line(mut out, "DIMENSION", lay.dim_a, lay.dim_b)
+        let ab = lay.dim_b.sub(lay.dim_a)
+        if ab.len() > 1.0e-3 {
+            let dir = ab.normalize()
+            if lay.arrow_a {
+                let (t0, t1, t2) = arrowhead_points(lay.dim_a, dir, 2.8, 0.85)
+                push_dxf_line(mut out, "DIMENSION", t0, t1)
+                push_dxf_line(mut out, "DIMENSION", t0, t2)
+            }
+            if lay.arrow_b {
+                let (t0, t1, t2) = arrowhead_points(lay.dim_b, dir.neg(), 2.8, 0.85)
+                push_dxf_line(mut out, "DIMENSION", t0, t1)
+                push_dxf_line(mut out, "DIMENSION", t0, t2)
+            }
+        }
+        push_dxf_text(mut out, dim.text_pos.x, dim.text_pos.y + 1.0, 3.0, dim.display_text())
+    }
+
+    // Notes
+    for ni in 0..sheet.notes.len() {
+        let note = sheet.notes[ni]
+        if note.leader_target is .Some(target) {
+            push_dxf_line(mut out, "DIMENSION", note.pos, target)
+        }
+        push_dxf_text(mut out, note.pos.x, note.pos.y, note.font_mm, note.text)
+    }
+
+    // Balloons
+    for bi in 0..sheet.balloons.len() {
+        let bl = sheet.balloons[bi]
+        push_dxf_line(mut out, "DIMENSION", balloon_leader_start(bl), bl.leader_target)
+        push_dxf_circle(mut out, "DIMENSION", bl.pos, bl.radius_mm)
+        push_dxf_text(mut out, bl.pos.x - 1.2, bl.pos.y - 1.2, 3.0, balloon_text(bl))
+    }
+
+    // GD&T frames
+    for gi in 0..sheet.gdt_frames.len() {
+        let g = sheet.gdt_frames[gi]
+        let cells = gdt_cells(g, false)
+        let widths = gdt_cell_widths(cells.view_of())
+        let box_h = 7.0
+        if g.leader_target is .Some(target) {
+            push_dxf_line(mut out, "DIMENSION", bc_math.Vec2.new(g.pos.x, g.pos.y + box_h * 0.5), target)
+        }
+        let cx = g.pos.x
+        for ci in 0..cells.len() {
+            let cw = widths[ci]
+            push_dxf_rect(mut out, "DIMENSION", cx, g.pos.y, cw, box_h)
+            push_dxf_text(mut out, cx + 1.2, g.pos.y + 2.2, 2.5, cells[ci])
+            cx += cw
+        }
+    }
+
+    // Datum symbols
+    for di in 0..sheet.datums.len() {
+        let d = sheet.datums[di]
+        push_dxf_line(mut out, "DIMENSION", d.anchor, d.pos)
+        let sz = 6.5
+        push_dxf_rect(mut out, "DIMENSION", d.pos.x - sz * 0.5, d.pos.y - sz * 0.5, sz, sz)
+        push_dxf_text(mut out, d.pos.x - 1.2, d.pos.y - 1.2, 3.2, d.letter)
+    }
+
+    // Tables
+    for ti in 0..sheet.tables.len() {
+        let tbl = sheet.tables[ti]
+        let row_h = 6.0
+        let total_w = tbl.total_width_mm()
+        let cur_y = tbl.origin.y
+        push_dxf_rect(mut out, "BORDER", tbl.origin.x, cur_y - row_h, total_w, row_h)
+        push_dxf_text(mut out, tbl.origin.x + 2.0, cur_y - row_h + 1.8, 3.0, tbl.title)
+        cur_y -= row_h
+
+        let cx = tbl.origin.x
+        for ci in 0..tbl.headers.len() {
+            let cw = if ci < tbl.col_widths_mm.len() { tbl.col_widths_mm[ci] } else { 25.0 }
+            push_dxf_rect(mut out, "BORDER", cx, cur_y - row_h, cw, row_h)
+            push_dxf_text(mut out, cx + 1.5, cur_y - row_h + 1.8, 2.5, tbl.headers[ci])
+            cx += cw
+        }
+        cur_y -= row_h
+
+        for ri in 0..tbl.rows.len() {
+            let row = tbl.rows[ri]
+            let rcx = tbl.origin.x
+            let cols_n = std.num.max(tbl.headers.len(), row.len())
+            for ci in 0..cols_n {
+                let cw = if ci < tbl.col_widths_mm.len() { tbl.col_widths_mm[ci] } else { 25.0 }
+                push_dxf_rect(mut out, "BORDER", rcx, cur_y - row_h, cw, row_h)
+                if ci < row.len() {
+                    push_dxf_text(mut out, rcx + 1.5, cur_y - row_h + 1.8, 2.4, row[ci])
+                }
+                rcx += cw
+            }
+            cur_y -= row_h
+        }
+    }
+
+    push_dxf_pair(mut out, "0", "ENDSEC")
+    push_dxf_pair(mut out, "0", "EOF")
+
+    out.to_str() ?? ""
+}

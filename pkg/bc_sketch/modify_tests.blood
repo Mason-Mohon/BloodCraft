@@ -1,0 +1,132 @@
+namespace bc_sketch
+
+test "fillet trims both sides and stays tangent through a radius change" {
+    let sk = sketch()
+    let r = sk.add_rectangle_two_point(v(0.0, 0.0), v(10.0, 8.0))?
+    let f = sketch_fillet_corner(mut sk, r.curves[0], r.curves[1], 2.0)?
+    assert f.curves.len() == 1 && f.constraints.len() == 3
+    let profiles = extract_profiles(sk)
+    assert profiles.len() == 1
+    assert_near(profiles[0].area, 76.0 + std.f64.PI)
+    let report = solve_sketch(mut sk)
+    assert report.converged && report.redundant_count == 0
+    sk.constraints[6].kind = .Radius { curve: f.curves[0], value: 3.0, expr: "" }
+    let changed = solve_sketch(mut sk)
+    assert changed.converged
+    let center = sk.xy(f.points[2])?
+    assert_near(sk.curves[4].radius, 3.0)
+    assert_near(center.x, sk.xy(f.points[0])?.x)
+    assert_near(center.y, sk.xy(f.points[1])?.y)
+    assert extract_profiles(sk).len() == 1
+}
+
+test "asymmetric chamfer removes a triangle and oversized cuts are atomic" {
+    let sk = sketch()
+    let r = sk.add_rectangle_two_point(v(0.0, 0.0), v(10.0, 8.0))?
+    let before = sk.next_id
+    let invalid_cut = try sketch_chamfer_corner(mut sk, r.curves[0], r.curves[1], 10.0, 3.0)
+    assert invalid_cut is .Err(_)
+    assert sk.next_id == before
+    let c = sketch_chamfer_corner(mut sk, r.curves[0], r.curves[1], 2.0, 3.0)?
+    assert c.points.len() == 2
+    assert_near(extract_profiles(sk)[0].area, 77.0)
+}
+
+test "mirror keeps shared vertices and reverses an arc sweep" {
+    let sk = sketch()
+    let ids = sk.add_slot(v(2.0, 0.0), v(8.0, 0.0), 2.0)?
+    let line = sk.add_line(v(0.0, -5.0), v(0.0, 5.0))?
+    let mirror = sketch_mirror(mut sk, ids.curves, line.curves[0])?
+    assert mirror.points.len() == 6 && mirror.curves.len() == 4
+    assert_near(sk.xy(mirror.points[0])?.x, -2.0)
+    let profiles = extract_profiles(sk)
+    assert profiles.len() == 2
+    assert_near(profiles[1].area, 12.0 + std.f64.PI)
+    assert_near(profiles[0].area, profiles[1].area)
+}
+
+test "grid and circular copies include seed and preserve rotations" {
+    let sk = sketch()
+    let r = sk.add_rectangle_center(v(0.0, 0.0), 2.0, 2.0)?
+    let grid = sketch_pattern_rect(mut sk, r.curves, 10.0, 20.0, 3, 2)?
+    assert grid.points.len() == 20 && grid.curves.len() == 20
+    assert sk.xy(grid.points[16])?.dist(v(19.0, 19.0)) < 1.0e-8
+    assert extract_profiles(sk).len() == 6
+    let ring = sketch()
+    let seed = ring.add_ellipse(v(5.0, 0.0), 2.0, 1.0, 0.25)?
+    let copies = sketch_pattern_circ(mut ring, seed.curves, v(0.0, 0.0), 4, std.f64.TAU)?
+    assert copies.curves.len() == 3
+    assert ring.xy(copies.points[0])?.dist(v(0.0, 5.0)) < 1.0e-8
+    assert_near(ring.curves[1].rotation, std.f64.HALF_PI + 0.25)
+    let partial = sketch_pattern_circ(mut ring, seed.curves, v(0.0, 0.0), 3, std.f64.PI)?
+    assert ring.xy(partial.points[1])?.dist(v(-5.0, 0.0)) < 1.0e-8
+}
+
+test "offset joins unordered rectangle sides and rejects a collapsed circle atomically" {
+    let sk = sketch()
+    let r = sk.add_rectangle_two_point(v(0.0, 0.0), v(10.0, 8.0))?
+    let out = sketch_offset(mut sk, [r.curves[2], r.curves[0], r.curves[3], r.curves[1]], 1.0)?
+    assert out.points.len() == 4 && out.curves.len() == 4
+    let profiles = extract_profiles(sk)
+    assert profiles.len() == 1 && profiles[0].holes.len() == 1
+    assert_near(profiles[0].area, 40.0)
+    let c = sk.add_circle_center(v(2.0, 2.0), 1.0)?
+    let before = sk.next_id
+    let bad = try sketch_offset(mut sk, [r.curves[0], c.curves[0]], -2.0)
+    assert bad is .Err(_)
+    assert before == sk.next_id
+    let copied = sketch_offset(mut sk, c.curves, 2.0)?
+    assert copied.curves.len() == 1
+    assert_near(sk.curves[9].radius, 3.0)
+}
+
+test "extend break and trim change only the selected span" {
+    let sk = sketch()
+    let a = sk.add_line(v(0.0, 0.0), v(6.0, 0.0))?
+    let b = sk.add_line(v(10.0, -2.0), v(10.0, 2.0))?
+    sketch_extend_line(mut sk, a.curves[0], b.curves[0])?
+    assert_near(sk.xy(a.points[1])?.x, 10.0)
+    let tail = sketch_break_line(mut sk, a.curves[0], v(2.0, 0.0))?
+    assert sk.curves[0].p1 == sk.curves[2].p0
+    sk.add_circle_center(v(6.0, 0.0), 2.0)?
+    let split = sketch_trim_line(mut sk, tail.curves[0], v(6.0, 0.0))?
+    assert split.curves.len() == 1
+    assert_near(sk.xy(sk.curves[2].p1)?.x, 4.0)
+    assert_near(sk.xy(sk.curves[4].p0)?.x, 8.0)
+    assert_near(sk.xy(sk.curves[4].p1)?.x, 10.0)
+}
+
+test "inferred relations are idempotent and deletion cascades without reusing IDs" {
+    let sk = sketch()
+    let a = sk.add_line(v(0.0, 0.0), v(4.0, 0.0000001))?
+    let b = sk.add_line(v(4.0, 0.0), v(4.0, 5.0))?
+    let inferred = auto_constrain(mut sk)?
+    assert inferred.constraints.len() == 3
+    assert auto_constrain(mut sk)?.constraints.len() == 0
+    assert solve_sketch(mut sk).converged
+    assert sk.xy(a.points[1])?.dist(sk.xy(b.points[0])?) < 1.0e-9
+    sk.delete_entity(a.points[1])?
+    assert sk.curves.len() == 1 && sk.constraints.len() == 1
+    let next = sk.next_id
+    sk.delete_constraint(inferred.constraints[1])?
+    assert sk.constraints.len() == 0
+    assert sk.add_point(v(2.0, 3.0))?.points[0] == next
+}
+
+test "outward offsets of tangent arcs and lines keep slot ends closed" {
+    let sk = sketch()
+    let slot = sk.add_slot(v(0.0, 0.0), v(10.0, 0.0), 4.0)?
+    sketch_offset(mut sk, slot.curves, 1.0)?
+    let faces = extract_profiles_checked(sk)?
+    assert faces.len() == 1 && faces[0].holes.len() == 1
+    assert_near(faces[0].area, 20.0 + 5.0 * std.f64.PI)
+}
+
+test "spatial break and trim interpolate the original depth" {
+    let sk = Sketch.new_3d(1, "wire")
+    let ids = sk.add_line_3d(bc_math.Vec3.new(0.0, 0.0, 1.0), bc_math.Vec3.new(8.0, 0.0, 17.0))?
+    let tail = sketch_break_line(mut sk, ids.curves[0], v(3.0, 0.0))?
+    assert_near(sk.world_point(tail.points[0])?.z, 7.0)
+    sketch_trim_line(mut sk, tail.curves[0], v(7.0, 0.0))?
+    assert_near(sk.world_point(ids.points[1])?.z, 15.0)
+}

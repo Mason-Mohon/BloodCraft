@@ -1,0 +1,1120 @@
+/// Software Z-buffered PBR rasterizer with CAD display modes,
+/// section-plane clipping, studio 3-point lighting, grid/axes, and AA edges.
+namespace bc_render
+
+/// CAD viewport display style.
+@derive(Copy, Eq, Show)
+pub enum DisplayMode {
+    ShadedWithEdges
+    Shaded
+    Wireframe
+    HiddenEdges
+    XRay
+    Zebra
+    Draft
+    Curvature
+}
+
+/// One renderable solid body in a viewport or path-traced scene.
+pub struct SceneBody {
+    pub name: str
+    pub mesh: bc_geom.TriMesh
+    pub appearance: bc_color.Appearance
+    pub visible: bool
+    pub selected: bool
+    pub wireframe_edges: Vec<(bc_math.Vec3, bc_math.Vec3)>
+}
+
+/// Creates a visible, unselected `SceneBody` with extracted 30-degree crease edges.
+pub fn SceneBody.new(name: str, mesh: bc_geom.TriMesh, appearance: bc_color.Appearance) -> SceneBody {
+    let edges = mesh.extract_crease_edges(30.0)
+    SceneBody {
+        name: name.clone()
+        mesh: mesh.clone()
+        appearance: appearance.clone()
+        visible: true
+        selected: false
+        wireframe_edges: edges
+    }
+}
+
+/// Configuration for software viewport rendering.
+pub struct RenderOptions {
+    pub width: u32
+    pub height: u32
+    pub display_mode: DisplayMode
+    pub show_grid: bool
+    pub show_axes: bool
+    pub transparent_bg: bool
+    pub supersample: u32
+    pub section_plane: Option<bc_math.Plane>
+    pub theme: bc_color.ThemeKind
+}
+
+/// Returns default light-theme CAD viewport options (`ShadedWithEdges`, grid and axes on).
+pub fn RenderOptions.default(width: u32, height: u32) -> RenderOptions {
+    RenderOptions {
+        width
+        height
+        display_mode: .ShadedWithEdges
+        show_grid: true
+        show_axes: true
+        transparent_bg: false
+        supersample: 1u32
+        section_plane: .None
+        theme: .Light
+    }
+}
+
+/// Linear RGB triplet for lighting math.
+@derive(Copy)
+priv struct LinRgb {
+    priv r: f64
+    priv g: f64
+    priv b: f64
+}
+
+priv fn lin_rgb(r: f64, g: f64, b: f64) -> LinRgb {
+    LinRgb { r, g, b }
+}
+
+priv fn lin_add(a: LinRgb, b: LinRgb) -> LinRgb {
+    LinRgb { r: a.r + b.r, g: a.g + b.g, b: a.b + b.b }
+}
+
+priv fn lin_mul(a: LinRgb, b: LinRgb) -> LinRgb {
+    LinRgb { r: a.r * b.r, g: a.g * b.g, b: a.b * b.b }
+}
+
+priv fn lin_scale(a: LinRgb, s: f64) -> LinRgb {
+    LinRgb { r: a.r * s, g: a.g * s, b: a.b * s }
+}
+
+priv fn lin_lerp(a: LinRgb, b: LinRgb, t: f64) -> LinRgb {
+    let u = 1.0 - t
+    LinRgb {
+        r: a.r * u + b.r * t
+        g: a.g * u + b.g * t
+        b: a.b * u + b.b * t
+    }
+}
+
+priv fn rgba_to_lin(c: bc_color.Rgba) -> LinRgb {
+    LinRgb {
+        r: bc_color.srgb_to_linear(std.f64.clamp(c.r.to_f64(), 0.0, 1.0))
+        g: bc_color.srgb_to_linear(std.f64.clamp(c.g.to_f64(), 0.0, 1.0))
+        b: bc_color.srgb_to_linear(std.f64.clamp(c.b.to_f64(), 0.0, 1.0))
+    }
+}
+
+priv fn lin_to_rgba8(c: LinRgb, alpha: u8) -> bc_color.Rgba8 {
+    let sr = bc_color.linear_to_srgb(std.f64.clamp(c.r, 0.0, 1.0))
+    let sg = bc_color.linear_to_srgb(std.f64.clamp(c.g, 0.0, 1.0))
+    let sb = bc_color.linear_to_srgb(std.f64.clamp(c.b, 0.0, 1.0))
+    bc_color.Rgba8 {
+        r: std.f64.round(std.f64.clamp(sr * 255.0, 0.0, 255.0)).to_u8()
+        g: std.f64.round(std.f64.clamp(sg * 255.0, 0.0, 255.0)).to_u8()
+        b: std.f64.round(std.f64.clamp(sb * 255.0, 0.0, 255.0)).to_u8()
+        a: alpha
+    }
+}
+
+/// Schlick Fresnel approximation for RGB base reflectance `f0`.
+priv fn fresnel_schlick(cos_theta: f64, f0: LinRgb) -> LinRgb {
+    let c = std.f64.clamp(1.0 - cos_theta, 0.0, 1.0)
+    let c2 = c * c
+    let c5 = c2 * c2 * c
+    LinRgb {
+        r: f0.r + (1.0 - f0.r) * c5
+        g: f0.g + (1.0 - f0.g) * c5
+        b: f0.b + (1.0 - f0.b) * c5
+    }
+}
+
+/// GGX / Trowbridge-Reitz normal distribution function.
+priv fn ggx_d(n_dot_h: f64, alpha: f64) -> f64 {
+    let a2 = alpha * alpha
+    let denom = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0
+    a2 / (std.f64.PI * denom * denom + 1.0e-12)
+}
+
+/// Smith Schlick-GGX geometry term for one direction.
+priv fn ggx_g1(n_dot_x: f64, k: f64) -> f64 {
+    n_dot_x / (n_dot_x * (1.0 - k) + k + 1.0e-12)
+}
+
+/// Combined Smith geometry attenuation for view and light directions.
+priv fn ggx_g_smith(n_dot_v: f64, n_dot_l: f64, roughness: f64) -> f64 {
+    let r = roughness + 1.0
+    let k = (r * r) / 8.0
+    ggx_g1(n_dot_v, k) * ggx_g1(n_dot_l, k)
+}
+
+/// Reflects incident vector `v` across unit normal `n`.
+priv fn reflect_vec(v: bc_math.Vec3, n: bc_math.Vec3) -> bc_math.Vec3 {
+    v.sub(n.scale(2.0 * v.dot(n)))
+}
+
+/// Evaluates direct Cook-Torrance GGX lighting from one directional or point light.
+priv fn eval_ggx_direct(
+    n: bc_math.Vec3,
+    v: bc_math.Vec3,
+    l: bc_math.Vec3,
+    base_col: LinRgb,
+    metallic: f64,
+    roughness: f64,
+    f0: LinRgb,
+    clearcoat: f64,
+    coat_rough: f64,
+    light_rad: LinRgb,
+) -> LinRgb {
+    let n_dot_l = n.dot(l)
+    if n_dot_l <= 0.0 { return lin_rgb(0.0, 0.0, 0.0) }
+    let n_dot_v = std.f64.max(n.dot(v), 1.0e-4)
+    let h = v.add(l).try_normalize() ?? n
+    let n_dot_h = std.f64.max(n.dot(h), 0.0)
+    let h_dot_v = std.f64.max(h.dot(v), 0.0)
+
+    let rough = std.f64.clamp(roughness, 0.04, 1.0)
+    let alpha = rough * rough
+    let d = ggx_d(n_dot_h, alpha)
+    let g = ggx_g_smith(n_dot_v, n_dot_l, rough)
+    let f = fresnel_schlick(h_dot_v, f0)
+
+    let spec_scale = (d * g) / (4.0 * n_dot_v * n_dot_l + 1.0e-6)
+    let spec = lin_scale(f, spec_scale)
+    let kd = LinRgb {
+        r: (1.0 - f.r) * (1.0 - metallic)
+        g: (1.0 - f.g) * (1.0 - metallic)
+        b: (1.0 - f.b) * (1.0 - metallic)
+    }
+    let diff = lin_scale(lin_mul(kd, base_col), std.f64.INV_PI)
+    let brdf = lin_add(diff, spec)
+
+    if clearcoat > 1.0e-4 {
+        let cr = std.f64.clamp(coat_rough, 0.04, 1.0)
+        let cd = ggx_d(n_dot_h, cr * cr)
+        let cg = ggx_g_smith(n_dot_v, n_dot_l, cr)
+        let cf = fresnel_schlick(h_dot_v, lin_rgb(0.04, 0.04, 0.04))
+        let coat_s = clearcoat * (cd * cg) / (4.0 * n_dot_v * n_dot_l + 1.0e-6)
+        brdf = lin_add(brdf, lin_scale(cf, coat_s))
+    }
+
+    lin_mul(brdf, lin_scale(light_rad, n_dot_l))
+}
+
+/// Interpolated vertex record used for section clipping, near clipping, and rasterization.
+@derive(Copy)
+priv struct RastVert {
+    priv world: bc_math.Vec3
+    priv normal: bc_math.Vec3
+    priv clip: bc_math.Vec4
+    priv curv: f64
+}
+
+priv fn lerp_vert(a: RastVert, b: RastVert, t: f64) -> RastVert {
+    RastVert {
+        world: a.world.lerp(b.world, t)
+        normal: a.normal.lerp(b.normal, t)
+        clip: bc_math.Vec4.new(
+            a.clip.x + (b.clip.x - a.clip.x) * t,
+            a.clip.y + (b.clip.y - a.clip.y) * t,
+            a.clip.z + (b.clip.z - a.clip.z) * t,
+            a.clip.w + (b.clip.w - a.clip.w) * t,
+        )
+        curv: a.curv + (b.curv - a.curv) * t
+    }
+}
+
+/// Clips a triangle against `plane` keeping `signed_distance(p) <= 0`.
+/// Writes 0, 3, or 4 vertices into `out_poly` and appends any cut segment to `cut_edges`.
+priv fn clip_tri_section(
+    v0: RastVert,
+    v1: RastVert,
+    v2: RastVert,
+    plane: bc_math.Plane,
+    mut out_poly: Vec<RastVert>,
+    mut cut_edges: Vec<(bc_math.Vec3, bc_math.Vec3)>,
+) {
+    out_poly.clear()
+    let verts: [RastVert; 3] = [v0, v1, v2]
+    let dists: [f64; 3] = [
+        plane.signed_distance(v0.world),
+        plane.signed_distance(v1.world),
+        plane.signed_distance(v2.world),
+    ]
+    if dists[0] > 0.0 && dists[1] > 0.0 && dists[2] > 0.0 { return }
+    if dists[0] <= 0.0 && dists[1] <= 0.0 && dists[2] <= 0.0 {
+        out_poly.push(v0)
+        out_poly.push(v1)
+        out_poly.push(v2)
+        return
+    }
+
+    let cut_pts: Vec<bc_math.Vec3> = []
+    for i in 0..3u64 {
+        let j = (i + 1) % 3
+        let a = verts[i]
+        let b = verts[j]
+        let da = dists[i]
+        let db = dists[j]
+        let a_in = da <= 0.0
+        let b_in = db <= 0.0
+        if a_in {
+            out_poly.push(a)
+        }
+        if a_in != b_in {
+            let denom = da - db
+            let t = if std.f64.abs(denom) > 1.0e-12 {
+                std.f64.clamp(da / denom, 0.0, 1.0)
+            } else {
+                0.5
+            }
+            let mid = lerp_vert(a, b, t)
+            out_poly.push(mid)
+            cut_pts.push(mid.world)
+        }
+    }
+    if cut_pts.len() >= 2 {
+        cut_edges.push((cut_pts[0], cut_pts[1]))
+    }
+}
+
+/// Clips a triangle against the camera near plane (`clip.z + clip.w >= 0` and `clip.w >= 1e-6`).
+priv fn clip_tri_near(v0: RastVert, v1: RastVert, v2: RastVert, mut out_poly: Vec<RastVert>) {
+    out_poly.clear()
+    let verts: [RastVert; 3] = [v0, v1, v2]
+    let d0 = v0.clip.z + v0.clip.w
+    let d1 = v1.clip.z + v1.clip.w
+    let d2 = v2.clip.z + v2.clip.w
+    let dists: [f64; 3] = [d0, d1, d2]
+    if d0 < 0.0 && d1 < 0.0 && d2 < 0.0 { return }
+    if d0 >= 0.0 && d1 >= 0.0 && d2 >= 0.0 {
+        out_poly.push(v0)
+        out_poly.push(v1)
+        out_poly.push(v2)
+        return
+    }
+    for i in 0..3u64 {
+        let j = (i + 1) % 3
+        let a = verts[i]
+        let b = verts[j]
+        let da = dists[i]
+        let db = dists[j]
+        let a_in = da >= 0.0
+        let b_in = db >= 0.0
+        if a_in {
+            out_poly.push(a)
+        }
+        if a_in != b_in {
+            let denom = da - db
+            let t = if std.f64.abs(denom) > 1.0e-12 {
+                std.f64.clamp(da / denom, 0.0, 1.0)
+            } else {
+                0.5
+            }
+            out_poly.push(lerp_vert(a, b, t))
+        }
+    }
+}
+
+/// Estimates per-vertex mean curvature proxy in `[0, 1]` from normal variation across triangles.
+priv fn compute_vertex_curvature(mesh: bc_geom.TriMesh) -> Vec<f64> {
+    let nv = mesh.positions.len()
+    let nt = mesh.tri_count()
+    let sum_dev = Vec.filled<f64>(nv, 0.0)
+    let counts = Vec.filled<f64>(nv, 0.0)
+    for t in 0..nt {
+        let i0 = mesh.indices[t * 3].to_u64()
+        let i1 = mesh.indices[t * 3 + 1].to_u64()
+        let i2 = mesh.indices[t * 3 + 2].to_u64()
+        if i0 >= nv || i1 >= nv || i2 >= nv { continue }
+        let p0 = mesh.positions[i0]
+        let p1 = mesh.positions[i1]
+        let p2 = mesh.positions[i2]
+        let fnrm = p1.sub(p0).cross(p2.sub(p0)).try_normalize() ?? bc_math.Vec3.unit_z()
+        let n0 = if i0 < mesh.normals.len() { mesh.normals[i0] } else { fnrm }
+        let n1 = if i1 < mesh.normals.len() { mesh.normals[i1] } else { fnrm }
+        let n2 = if i2 < mesh.normals.len() { mesh.normals[i2] } else { fnrm }
+        let d0 = std.f64.clamp(1.0 - n0.dot(fnrm), 0.0, 2.0)
+        let d1 = std.f64.clamp(1.0 - n1.dot(fnrm), 0.0, 2.0)
+        let d2 = std.f64.clamp(1.0 - n2.dot(fnrm), 0.0, 2.0)
+        let avg_edge = (p0.dist(p1) + p1.dist(p2) + p2.dist(p0)) / 3.0
+        let inv_e = if avg_edge > 1.0e-6 { 1.0 / avg_edge } else { 1.0 }
+        sum_dev[i0] = sum_dev[i0] + std.f64.sqrt(d0) * inv_e
+        sum_dev[i1] = sum_dev[i1] + std.f64.sqrt(d1) * inv_e
+        sum_dev[i2] = sum_dev[i2] + std.f64.sqrt(d2) * inv_e
+        counts[i0] = counts[i0] + 1.0
+        counts[i1] = counts[i1] + 1.0
+        counts[i2] = counts[i2] + 1.0
+    }
+    let out = Vec.with_capacity<f64>(nv)
+    for i in 0..nv {
+        let v = if counts[i] > 0.0 { sum_dev[i] / counts[i] } else { 0.0 }
+        out.push(std.f64.clamp(v * 1.6, 0.0, 1.0))
+    }
+    out
+}
+
+/// Evaluates a blue-cyan-green-yellow-red heat map for `t` in `[0, 1]`.
+priv fn heat_map_lin(t_in: f64) -> LinRgb {
+    let t = std.f64.clamp(t_in, 0.0, 1.0)
+    if t < 0.25 {
+        lin_lerp(lin_rgb(0.05, 0.15, 0.75), lin_rgb(0.05, 0.65, 0.85), t * 4.0)
+    } else if t < 0.5 {
+        lin_lerp(lin_rgb(0.05, 0.65, 0.85), lin_rgb(0.10, 0.75, 0.25), (t - 0.25) * 4.0)
+    } else if t < 0.75 {
+        lin_lerp(lin_rgb(0.10, 0.75, 0.25), lin_rgb(0.92, 0.78, 0.08), (t - 0.5) * 4.0)
+    } else {
+        lin_lerp(lin_rgb(0.92, 0.78, 0.08), lin_rgb(0.88, 0.12, 0.08), (t - 0.75) * 4.0)
+    }
+}
+
+/// Camera-relative studio 3-point light directions.
+@derive(Copy)
+priv struct StudioRig {
+    priv key_dir: bc_math.Vec3
+    priv fill_dir: bc_math.Vec3
+    priv rim_dir: bc_math.Vec3
+}
+
+priv fn make_studio_rig(cam: Camera) -> StudioRig {
+    let (right, cam_up, forward) = camera_basis(cam)
+    let back = forward.neg()
+    StudioRig {
+        key_dir: back.scale(0.65).add(right.scale(0.55)).add(cam_up.scale(0.52)).normalize()
+        fill_dir: back.scale(0.55).add(right.scale(-0.70)).add(cam_up.scale(0.25)).normalize()
+        rim_dir: forward.scale(0.45).add(right.scale(-0.20)).add(cam_up.scale(0.87)).normalize()
+    }
+}
+
+/// Shades one surface fragment according to the active `DisplayMode`.
+priv fn shade_fragment(
+    mode: DisplayMode,
+    world_pos: bc_math.Vec3,
+    n_in: bc_math.Vec3,
+    view_dir: bc_math.Vec3,
+    curv: f64,
+    is_section_back: bool,
+    body_selected: bool,
+    base_col: LinRgb,
+    metallic: f64,
+    roughness: f64,
+    f0: LinRgb,
+    clearcoat: f64,
+    coat_rough: f64,
+    opacity: f64,
+    rig: StudioRig,
+    theme: bc_color.CadTheme,
+) -> (bc_color.Rgba8, bool) {
+    let n = n_in.try_normalize() ?? bc_math.Vec3.unit_z()
+    let v = view_dir.try_normalize() ?? bc_math.Vec3.unit_z()
+    let n_dot_v = std.f64.clamp(n.dot(v), 0.0, 1.0)
+
+    match mode {
+        .Zebra => {
+            let r = reflect_vec(v.neg(), n)
+            let stripe = std.f64.sin(r.z * 16.0 * std.f64.PI)
+            let band = std.f64.smoothstep(-0.18, 0.18, stripe)
+            let c = lin_lerp(lin_rgb(0.02, 0.025, 0.03), lin_rgb(0.92, 0.94, 0.96), band)
+            (lin_to_rgba8(c, 255u8), true)
+        }
+        .Draft => {
+            // Pull direction is +Z; draft angle is asin(n.z).
+            let angle_deg = bc_math.rad_to_deg(std.f64.asin(std.f64.clamp(n.z, -1.0, 1.0)))
+            let raw = if angle_deg > 2.0 {
+                lin_rgb(0.12, 0.72, 0.25)
+            } else if angle_deg < -2.0 {
+                lin_rgb(0.84, 0.14, 0.12)
+            } else {
+                lin_rgb(0.92, 0.76, 0.10)
+            }
+            let lit = lin_scale(raw, 0.45 + 0.55 * n_dot_v)
+            (lin_to_rgba8(lit, 255u8), true)
+        }
+        .Curvature => {
+            let raw = heat_map_lin(curv)
+            let lit = lin_scale(raw, 0.45 + 0.55 * n_dot_v)
+            (lin_to_rgba8(lit, 255u8), true)
+        }
+        .XRay => {
+            let rim = std.f64.pow(1.0 - n_dot_v, 1.8)
+            let col = if body_selected {
+                lin_lerp(base_col, rgba_to_lin(theme.selection), 0.45)
+            } else {
+                base_col
+            }
+            let lit = lin_scale(col, 0.35 + 0.65 * n_dot_v + 0.45 * rim)
+            let alpha_f = std.f64.clamp(0.18 + 0.36 * rim, 0.16, 0.58)
+            let alpha = std.f64.round(alpha_f * 255.0).to_u8()
+            (lin_to_rgba8(lit, alpha), false)
+        }
+        _ => {
+            let mat_col = if is_section_back {
+                rgba_to_lin(theme.section_cap)
+            } else {
+                base_col
+            }
+            let mat_metal = if is_section_back { 0.05 } else { metallic }
+            let mat_rough = if is_section_back { 0.65 } else { roughness }
+            let mat_f0 = if is_section_back { lin_rgb(0.04, 0.04, 0.04) } else { f0 }
+
+            let key_c = eval_ggx_direct(
+                n, v, rig.key_dir, mat_col, mat_metal, mat_rough, mat_f0, clearcoat, coat_rough,
+                lin_rgb(2.35, 2.30, 2.22),
+            )
+            let fill_c = eval_ggx_direct(
+                n, v, rig.fill_dir, mat_col, mat_metal, mat_rough, mat_f0, clearcoat, coat_rough,
+                lin_rgb(0.85, 0.96, 1.15),
+            )
+            let rim_c = eval_ggx_direct(
+                n, v, rig.rim_dir, mat_col, mat_metal, mat_rough, mat_f0, clearcoat, coat_rough,
+                lin_rgb(0.75, 0.82, 0.92),
+            )
+
+            // Hemisphere studio fill + reflection proxy for metallic surfaces.
+            let hemi_t = n.z * 0.5 + 0.5
+            let sky_col = lin_rgb(0.28, 0.32, 0.38)
+            let gnd_col = lin_rgb(0.10, 0.11, 0.13)
+            let amb_env = lin_lerp(gnd_col, sky_col, hemi_t)
+            let refl = reflect_vec(v.neg(), n)
+            let refl_t = refl.z * 0.5 + 0.5
+            let env_spec = lin_lerp(lin_rgb(0.12, 0.13, 0.15), lin_rgb(0.75, 0.80, 0.88), refl_t)
+            let f_amb = fresnel_schlick(n_dot_v, mat_f0)
+            let kd_amb = 1.0 - mat_metal
+            let diff_amb = lin_scale(lin_mul(mat_col, amb_env), kd_amb)
+            let spec_amb = lin_scale(lin_mul(f_amb, env_spec), 1.0 - mat_rough * 0.65)
+
+            let color = lin_add(lin_add(key_c, fill_c), lin_add(rim_c, lin_add(diff_amb, spec_amb)))
+
+            if body_selected {
+                let sel_lin = rgba_to_lin(theme.selection)
+                let rim_s = std.f64.pow(1.0 - n_dot_v, 2.2)
+                color = lin_lerp(color, sel_lin, 0.22 + 0.45 * rim_s)
+            }
+
+            // Soft Reinhard roll-off keeps bright specular highlights crisp without harsh clipping.
+            let mapped = LinRgb {
+                r: color.r / (1.0 + color.r * 0.25)
+                g: color.g / (1.0 + color.g * 0.25)
+                b: color.b / (1.0 + color.b * 0.25)
+            }
+            let _ = world_pos
+            let op = std.f64.clamp(opacity, 0.0, 1.0)
+            let alpha = std.f64.round(op * 255.0).to_u8()
+            (lin_to_rgba8(mapped, alpha), op >= 0.995)
+        }
+    }
+}
+
+/// Evaluates the 2D signed edge function `(b - a) x (p - a)`.
+priv fn edge_fn(ax: f64, ay: f64, bx: f64, by: f64, px: f64, py: f64) -> f64 {
+    (bx - ax) * (py - ay) - (by - ay) * (px - ax)
+}
+
+/// Rasterizes one near-clipped triangle with perspective-correct interpolation and Z-buffering.
+priv fn rasterize_clipped_tri(
+    mut fb: Framebuffer,
+    mut zbuf: Vec<f64>,
+    v0: RastVert,
+    v1: RastVert,
+    v2: RastVert,
+    cam_eye: bc_math.Vec3,
+    cam_forward: bc_math.Vec3,
+    is_ortho: bool,
+    mode: DisplayMode,
+    has_section: bool,
+    body_selected: bool,
+    base_col: LinRgb,
+    metallic: f64,
+    roughness: f64,
+    f0: LinRgb,
+    clearcoat: f64,
+    coat_rough: f64,
+    opacity: f64,
+    rig: StudioRig,
+    theme: bc_color.CadTheme,
+) {
+    if v0.clip.w <= 1.0e-9 || v1.clip.w <= 1.0e-9 || v2.clip.w <= 1.0e-9 { return }
+    let wf = fb.width.to_f64()
+    let hf = fb.height.to_f64()
+    let iw0 = 1.0 / v0.clip.w
+    let iw1 = 1.0 / v1.clip.w
+    let iw2 = 1.0 / v2.clip.w
+
+    let sx0 = (v0.clip.x * iw0 * 0.5 + 0.5) * wf
+    let sy0 = (0.5 - v0.clip.y * iw0 * 0.5) * hf
+    let sz0 = v0.clip.z * iw0 * 0.5 + 0.5
+
+    let sx1 = (v1.clip.x * iw1 * 0.5 + 0.5) * wf
+    let sy1 = (0.5 - v1.clip.y * iw1 * 0.5) * hf
+    let sz1 = v1.clip.z * iw1 * 0.5 + 0.5
+
+    let sx2 = (v2.clip.x * iw2 * 0.5 + 0.5) * wf
+    let sy2 = (0.5 - v2.clip.y * iw2 * 0.5) * hf
+    let sz2 = v2.clip.z * iw2 * 0.5 + 0.5
+
+    let area2 = edge_fn(sx0, sy0, sx1, sy1, sx2, sy2)
+    if std.f64.abs(area2) <= 1.0e-6 { return }
+
+    // Because screen Y increases downward, CCW world triangles have negative 2D area.
+    let is_back = area2 > 0.0
+    let inv_area = 1.0 / area2
+
+    let min_xf = std.f64.floor(std.f64.min(sx0, std.f64.min(sx1, sx2)))
+    let max_xf = std.f64.ceil(std.f64.max(sx0, std.f64.max(sx1, sx2)))
+    let min_yf = std.f64.floor(std.f64.min(sy0, std.f64.min(sy1, sy2)))
+    let max_yf = std.f64.ceil(std.f64.max(sy0, std.f64.max(sy1, sy2)))
+
+    if max_xf < 0.0 || min_xf >= wf || max_yf < 0.0 || min_yf >= hf { return }
+    let x_start = if min_xf < 0.0 { 0u32 } else { min_xf.to_u32() }
+    let x_end = if max_xf >= wf { fb.width - 1u32 } else { max_xf.to_u32() }
+    let y_start = if min_yf < 0.0 { 0u32 } else { min_yf.to_u32() }
+    let y_end = if max_yf >= hf { fb.height - 1u32 } else { max_yf.to_u32() }
+
+    let w_u64 = fb.width.to_u64()
+    let is_section_back = has_section && is_back
+
+    let py = y_start
+    while py <= y_end {
+        let fy = py.to_f64() + 0.5
+        let px = x_start
+        while px <= x_end {
+            let fx = px.to_f64() + 0.5
+            let w0 = edge_fn(sx1, sy1, sx2, sy2, fx, fy) * inv_area
+            let w1 = edge_fn(sx2, sy2, sx0, sy0, fx, fy) * inv_area
+            let w2 = 1.0 - w0 - w1
+            if w0 >= -1.0e-6 && w1 >= -1.0e-6 && w2 >= -1.0e-6 {
+                let depth = w0 * sz0 + w1 * sz1 + w2 * sz2
+                if depth >= 0.0 && depth <= 1.0 {
+                    let z_idx = py.to_u64() * w_u64 + px.to_u64()
+                    let pass_z = if mode == .XRay { true } else { depth < zbuf[z_idx] }
+                    if pass_z {
+                        let pw0 = w0 * iw0
+                        let pw1 = w1 * iw1
+                        let pw2 = w2 * iw2
+                        let psum = pw0 + pw1 + pw2
+                        let inv_p = if psum > 1.0e-12 { 1.0 / psum } else { 1.0 }
+                        let b0 = pw0 * inv_p
+                        let b1 = pw1 * inv_p
+                        let b2 = pw2 * inv_p
+
+                        let wp = v0.world.scale(b0).add(v1.world.scale(b1)).add(v2.world.scale(b2))
+                        let n_interp = v0.normal.scale(b0).add(v1.normal.scale(b1)).add(v2.normal.scale(b2))
+                        let n_orient = if is_back { n_interp.neg() } else { n_interp }
+                        let view_dir = if is_ortho {
+                            cam_forward.neg()
+                        } else {
+                            cam_eye.sub(wp)
+                        }
+                        let curv = v0.curv * b0 + v1.curv * b1 + v2.curv * b2
+
+                        let (col, write_z) = shade_fragment(
+                            mode,
+                            wp,
+                            n_orient,
+                            view_dir,
+                            curv,
+                            is_section_back,
+                            body_selected,
+                            base_col,
+                            metallic,
+                            roughness,
+                            f0,
+                            clearcoat,
+                            coat_rough,
+                            opacity,
+                            rig,
+                            theme,
+                        )
+                        if write_z {
+                            zbuf[z_idx] = depth
+                            fb.set_pixel(px, py, col)
+                        } else {
+                            fb.blend_pixel(px, py, col)
+                        }
+                    }
+                }
+            }
+            px += 1u32
+        }
+        py += 1u32
+    }
+}
+
+/// Clips a 3D line segment against `plane` keeping `signed_distance <= 0`.
+priv fn clip_seg_section(
+    a: bc_math.Vec3,
+    b: bc_math.Vec3,
+    plane: bc_math.Plane,
+) -> Option<(bc_math.Vec3, bc_math.Vec3)> {
+    let da = plane.signed_distance(a)
+    let db = plane.signed_distance(b)
+    if da > 0.0 && db > 0.0 { return .None }
+    if da <= 0.0 && db <= 0.0 { return .Some((a, b)) }
+    let t = std.f64.clamp(da / (da - db), 0.0, 1.0)
+    let mid = a.lerp(b, t)
+    if da <= 0.0 { .Some((a, mid)) } else { .Some((mid, b)) }
+}
+
+/// Plots one depth-tested anti-aliased edge pixel, optionally drawing dashed hidden pixels.
+priv fn plot_aa_depth(
+    mut fb: Framebuffer,
+    zbuf: [f64],
+    x: i64,
+    y: i64,
+    depth: f64,
+    cov: f64,
+    vis_col: bc_color.Rgba8,
+    draw_hidden: bool,
+    hid_col: bc_color.Rgba8,
+    step_idx: i64,
+    bias: f64,
+) {
+    if x < 0 || y < 0 { return }
+    let xu = x.to_u32()
+    let yu = y.to_u32()
+    if xu >= fb.width || yu >= fb.height { return }
+    let z_idx = yu.to_u64() * fb.width.to_u64() + xu.to_u64()
+    let visible = depth - bias <= zbuf[z_idx]
+    if visible {
+        let a = std.f64.round(std.f64.clamp(cov, 0.0, 1.0) * vis_col.a.to_f64()).to_u8()
+        if a > 0u8 {
+            fb.blend_pixel(xu, yu, bc_color.Rgba8 { r: vis_col.r, g: vis_col.g, b: vis_col.b, a })
+        }
+    } else if draw_hidden {
+        // Dashed hidden-line pattern: 4 px on, 4 px off.
+        let dash = ((step_idx & 7i64) < 4i64)
+        if dash {
+            let a = std.f64.round(std.f64.clamp(cov * 0.55, 0.0, 1.0) * hid_col.a.to_f64()).to_u8()
+            if a > 0u8 {
+                fb.blend_pixel(xu, yu, bc_color.Rgba8 { r: hid_col.r, g: hid_col.g, b: hid_col.b, a })
+            }
+        }
+    }
+}
+
+/// Projects and draws a 3D line segment with near-plane clipping and depth-tested Xiaolin Wu AA.
+priv fn draw_segment_3d_aa(
+    mut fb: Framebuffer,
+    zbuf: [f64],
+    vp: bc_math.Mat4,
+    a: bc_math.Vec3,
+    b: bc_math.Vec3,
+    vis_col: bc_color.Rgba8,
+    draw_hidden: bool,
+    hid_col: bc_color.Rgba8,
+    bias: f64,
+) {
+    let ca = vp.transform_vec4(bc_math.Vec4.from_vec3(a, 1.0))
+    let cb = vp.transform_vec4(bc_math.Vec4.from_vec3(b, 1.0))
+    let da = ca.z + ca.w
+    let db = cb.z + cb.w
+    if da < 0.0 && db < 0.0 { return }
+    if da < 0.0 {
+        let t = std.f64.clamp(da / (da - db), 0.0, 1.0)
+        ca = bc_math.Vec4.new(
+            ca.x + (cb.x - ca.x) * t,
+            ca.y + (cb.y - ca.y) * t,
+            ca.z + (cb.z - ca.z) * t,
+            ca.w + (cb.w - ca.w) * t,
+        )
+    } else if db < 0.0 {
+        let t = std.f64.clamp(da / (da - db), 0.0, 1.0)
+        cb = bc_math.Vec4.new(
+            ca.x + (cb.x - ca.x) * t,
+            ca.y + (cb.y - ca.y) * t,
+            ca.z + (cb.z - ca.z) * t,
+            ca.w + (cb.w - ca.w) * t,
+        )
+    }
+    if ca.w <= 1.0e-9 || cb.w <= 1.0e-9 { return }
+
+    let wf = fb.width.to_f64()
+    let hf = fb.height.to_f64()
+    let x0_in = (ca.x / ca.w * 0.5 + 0.5) * wf
+    let y0_in = (0.5 - ca.y / ca.w * 0.5) * hf
+    let z0_in = ca.z / ca.w * 0.5 + 0.5
+    let x1_in = (cb.x / cb.w * 0.5 + 0.5) * wf
+    let y1_in = (0.5 - cb.y / cb.w * 0.5) * hf
+    let z1_in = cb.z / cb.w * 0.5 + 0.5
+
+    if !std.f64.is_finite(x0_in) || !std.f64.is_finite(y0_in)
+        || !std.f64.is_finite(x1_in) || !std.f64.is_finite(y1_in)
+    {
+        return
+    }
+
+    let steep = std.f64.abs(y1_in - y0_in) > std.f64.abs(x1_in - x0_in)
+    let (ax, ay, az, bx, by, bz) = if steep {
+        (y0_in, x0_in, z0_in, y1_in, x1_in, z1_in)
+    } else {
+        (x0_in, y0_in, z0_in, x1_in, y1_in, z1_in)
+    }
+    let (x0, y0, z0, x1, y1, z1) = if ax > bx {
+        (bx, by, bz, ax, ay, az)
+    } else {
+        (ax, ay, az, bx, by, bz)
+    }
+
+    let dx = x1 - x0
+    let dy = y1 - y0
+    if dx < 1.0e-6 {
+        let px = std.f64.round(x0).to_i64()
+        let py = std.f64.round(y0).to_i64()
+        if steep {
+            plot_aa_depth(mut fb, zbuf, py, px, z0, 1.0, vis_col, draw_hidden, hid_col, 0, bias)
+        } else {
+            plot_aa_depth(mut fb, zbuf, px, py, z0, 1.0, vis_col, draw_hidden, hid_col, 0, bias)
+        }
+        return
+    }
+
+    let grad = dy / dx
+    let z_grad = (z1 - z0) / dx
+    let max_coord = if steep { fb.height.to_i64() } else { fb.width.to_i64() }
+    let ix0 = std.f64.floor(x0).to_i64()
+    let ix1 = std.f64.ceil(x1).to_i64()
+    let start_x = if ix0 < 0 { 0i64 } else { ix0 }
+    let end_x = if ix1 >= max_coord { max_coord - 1 } else { ix1 }
+
+    let x = start_x
+    while x <= end_x {
+        let fx = x.to_f64()
+        let t = std.f64.clamp((fx - x0) / dx, 0.0, 1.0)
+        let fy = y0 + grad * (fx - x0)
+        let fz = z0 + z_grad * (fx - x0)
+        let yi = std.f64.floor(fy).to_i64()
+        let frac = fy - std.f64.floor(fy)
+        let step_i = x - ix0
+        let _ = t
+        if steep {
+            plot_aa_depth(mut fb, zbuf, yi, x, fz, 1.0 - frac, vis_col, draw_hidden, hid_col, step_i, bias)
+            plot_aa_depth(mut fb, zbuf, yi + 1, x, fz, frac, vis_col, draw_hidden, hid_col, step_i, bias)
+        } else {
+            plot_aa_depth(mut fb, zbuf, x, yi, fz, 1.0 - frac, vis_col, draw_hidden, hid_col, step_i, bias)
+            plot_aa_depth(mut fb, zbuf, x, yi + 1, fz, frac, vis_col, draw_hidden, hid_col, step_i, bias)
+        }
+        x += 1
+    }
+}
+
+/// Computes a clean decimal grid step size suited to `cam_distance`.
+priv fn choose_grid_step(cam_distance: f64) -> f64 {
+    let raw = std.f64.max(cam_distance * 0.08, 1.0e-3)
+    let exp = std.f64.floor(std.f64.log10(raw))
+    let base = std.f64.pow(10.0, exp)
+    let norm = raw / base
+    if norm < 2.0 { base }
+    else if norm < 5.0 { base * 2.0 }
+    else { base * 5.0 }
+}
+
+/// Renders the XY ground grid on `z = 0` and optional RGB XYZ origin axes triad.
+priv fn render_grid_and_axes(
+    mut fb: Framebuffer,
+    zbuf: [f64],
+    cam: Camera,
+    vp: bc_math.Mat4,
+    show_grid: bool,
+    show_axes: bool,
+    theme: bc_color.CadTheme,
+) {
+    let step = choose_grid_step(cam.distance)
+    if show_grid {
+        let half_lines: i64 = 10
+        let extent = half_lines.to_f64() * step
+        let minor_c = bc_color.to_rgba8(theme.vp_grid_minor)
+        let major_c = bc_color.to_rgba8(theme.vp_grid_major)
+        let minor = bc_color.Rgba8 { r: minor_c.r, g: minor_c.g, b: minor_c.b, a: 140u8 }
+        let major = bc_color.Rgba8 { r: major_c.r, g: major_c.g, b: major_c.b, a: 200u8 }
+
+        let i = -half_lines
+        while i <= half_lines {
+            let coord = i.to_f64() * step
+            let col = if (i % 5) == 0 { major } else { minor }
+            draw_segment_3d_aa(
+                mut fb, zbuf, vp,
+                bc_math.Vec3.new(-extent, coord, 0.0),
+                bc_math.Vec3.new(extent, coord, 0.0),
+                col, false, col, 0.0,
+            )
+            draw_segment_3d_aa(
+                mut fb, zbuf, vp,
+                bc_math.Vec3.new(coord, -extent, 0.0),
+                bc_math.Vec3.new(coord, extent, 0.0),
+                col, false, col, 0.0,
+            )
+            i += 1
+        }
+    }
+
+    if show_axes {
+        let axis_len = std.f64.max(step * 4.0, cam.distance * 0.22)
+        let ax_x = bc_color.to_rgba8(theme.axis_x)
+        let ax_y = bc_color.to_rgba8(theme.axis_y)
+        let ax_z = bc_color.to_rgba8(theme.axis_z)
+        let o = bc_math.Vec3.zero()
+        draw_segment_3d_aa(mut fb, zbuf, vp, o, bc_math.Vec3.new(axis_len, 0.0, 0.0), ax_x, false, ax_x, 0.0005)
+        draw_segment_3d_aa(mut fb, zbuf, vp, o, bc_math.Vec3.new(0.0, axis_len, 0.0), ax_y, false, ax_y, 0.0005)
+        draw_segment_3d_aa(mut fb, zbuf, vp, o, bc_math.Vec3.new(0.0, 0.0, axis_len), ax_z, false, ax_z, 0.0005)
+    }
+}
+
+/// Extracts camera-dependent silhouette edges where one incident triangle faces the camera
+/// and the adjacent triangle faces away.
+priv fn extract_silhouette_edges(
+    mesh: bc_geom.TriMesh,
+    cam_eye: bc_math.Vec3,
+    cam_forward: bc_math.Vec3,
+    is_ortho: bool,
+) -> Vec<(bc_math.Vec3, bc_math.Vec3)> {
+    let out: Vec<(bc_math.Vec3, bc_math.Vec3)> = []
+    let nt = mesh.tri_count()
+    let nv = mesh.positions.len()
+    if nt == 0 || nv == 0 { return out }
+
+    let edge_first_facing: Map<u64, bool> = Map.new()
+    for t in 0..nt {
+        let i0 = mesh.indices[t * 3].to_u64()
+        let i1 = mesh.indices[t * 3 + 1].to_u64()
+        let i2 = mesh.indices[t * 3 + 2].to_u64()
+        if i0 >= nv || i1 >= nv || i2 >= nv { continue }
+        let p0 = mesh.positions[i0]
+        let p1 = mesh.positions[i1]
+        let p2 = mesh.positions[i2]
+        let fnrm = p1.sub(p0).cross(p2.sub(p0))
+        let view_vec = if is_ortho {
+            cam_forward.neg()
+        } else {
+            let centroid = p0.add(p1).add(p2).scale(1.0 / 3.0)
+            cam_eye.sub(centroid)
+        }
+        let facing = fnrm.dot(view_vec) > 0.0
+
+        let pairs: [(u64, u64); 3] = [(i0, i1), (i1, i2), (i2, i0)]
+        for k in 0..3u64 {
+            let (a, b) = pairs[k]
+            if a == b { continue }
+            let key = if a < b { (a << 32) | b } else { (b << 32) | a }
+            match edge_first_facing.get_cloned(key) {
+                .Some(prev_facing) => {
+                    if prev_facing != facing {
+                        out.push((mesh.positions[a], mesh.positions[b]))
+                    }
+                }
+                .None => {
+                    let _ = edge_first_facing.insert(key, facing)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Renders `bodies` at exact pixel dimensions `(w, h)` without supersampling recursion.
+priv fn render_viewport_inner(
+    bodies: [SceneBody],
+    cam: Camera,
+    options: RenderOptions,
+    w: u32,
+    h: u32,
+) -> Framebuffer {
+    let fb = Framebuffer.new(w, h)
+    if w == 0u32 || h == 0u32 { return fb }
+
+    let theme = bc_color.CadTheme.for_kind(options.theme)
+    if !options.transparent_bg {
+        fb.fill_gradient_bg(theme.vp_bg_top, theme.vp_bg_bottom)
+    }
+
+    let zbuf = Vec.filled<f64>(w.to_u64() * h.to_u64(), 2.0)
+    let aspect = w.to_f64() / h.to_f64()
+    let vp = cam.view_proj(aspect)
+    let cam_eye = cam.eye()
+    let (_, _, cam_forward) = camera_basis(cam)
+    let is_ortho = cam.projection == .Orthographic
+    let rig = make_studio_rig(cam)
+    let has_section = options.section_plane is .Some(_)
+
+    // Draw background ground grid first so opaque solids occlude it naturally.
+    if options.show_grid {
+        render_grid_and_axes(mut fb, zbuf.view_of(), cam, vp, true, false, theme)
+    }
+
+    let section_edges: Vec<(bc_math.Vec3, bc_math.Vec3)> = []
+    let sec_poly: Vec<RastVert> = Vec.with_capacity<RastVert>(4)
+    let near_poly: Vec<RastVert> = Vec.with_capacity<RastVert>(4)
+
+    // Pass 1: Shaded triangle rasterization.
+    if options.display_mode != .Wireframe {
+        for bi in 0..bodies.len() {
+            let body = bodies[bi]
+            if !body.visible { continue }
+            let nv = body.mesh.positions.len()
+            let nt = body.mesh.tri_count()
+            if nv == 0 || nt == 0 { continue }
+
+            let base_col = rgba_to_lin(body.appearance.color)
+            let metallic = std.f64.clamp(body.appearance.pbr.metallic, 0.0, 1.0)
+            let roughness = std.f64.clamp(body.appearance.pbr.roughness, 0.04, 1.0)
+            let ior = std.f64.max(body.appearance.pbr.dielectric_ior, 1.0)
+            let f0_s = ((ior - 1.0) / (ior + 1.0)) * ((ior - 1.0) / (ior + 1.0))
+            let f0 = lin_lerp(lin_rgb(f0_s, f0_s, f0_s), base_col, metallic)
+            let clearcoat = std.f64.clamp(body.appearance.pbr.clearcoat, 0.0, 1.0)
+            let coat_rough = std.f64.clamp(body.appearance.pbr.clearcoat_roughness, 0.04, 1.0)
+            let opacity = std.f64.clamp(body.appearance.opacity, 0.0, 1.0)
+
+            let curv_arr = if options.display_mode == .Curvature {
+                compute_vertex_curvature(body.mesh)
+            } else {
+                []
+            }
+
+            for t in 0..nt {
+                let i0 = body.mesh.indices[t * 3].to_u64()
+                let i1 = body.mesh.indices[t * 3 + 1].to_u64()
+                let i2 = body.mesh.indices[t * 3 + 2].to_u64()
+                if i0 >= nv || i1 >= nv || i2 >= nv { continue }
+
+                let p0 = body.mesh.positions[i0]
+                let p1 = body.mesh.positions[i1]
+                let p2 = body.mesh.positions[i2]
+                let flat_n = p1.sub(p0).cross(p2.sub(p0)).try_normalize() ?? bc_math.Vec3.unit_z()
+                let n0 = if i0 < body.mesh.normals.len() { body.mesh.normals[i0] } else { flat_n }
+                let n1 = if i1 < body.mesh.normals.len() { body.mesh.normals[i1] } else { flat_n }
+                let n2 = if i2 < body.mesh.normals.len() { body.mesh.normals[i2] } else { flat_n }
+                let cv0 = if i0 < curv_arr.len() { curv_arr[i0] } else { 0.0 }
+                let cv1 = if i1 < curv_arr.len() { curv_arr[i1] } else { 0.0 }
+                let cv2 = if i2 < curv_arr.len() { curv_arr[i2] } else { 0.0 }
+
+                let rv0 = RastVert { world: p0, normal: n0, clip: vp.transform_vec4(bc_math.Vec4.from_vec3(p0, 1.0)), curv: cv0 }
+                let rv1 = RastVert { world: p1, normal: n1, clip: vp.transform_vec4(bc_math.Vec4.from_vec3(p1, 1.0)), curv: cv1 }
+                let rv2 = RastVert { world: p2, normal: n2, clip: vp.transform_vec4(bc_math.Vec4.from_vec3(p2, 1.0)), curv: cv2 }
+
+                // Optional section-plane clipping.
+                match options.section_plane {
+                    .Some(plane) => {
+                        clip_tri_section(rv0, rv1, rv2, plane, mut sec_poly, mut section_edges)
+                    }
+                    .None => {
+                        sec_poly.clear()
+                        sec_poly.push(rv0)
+                        sec_poly.push(rv1)
+                        sec_poly.push(rv2)
+                    }
+                }
+
+                if sec_poly.len() < 3 { continue }
+                let sub_count = sec_poly.len() - 2
+                for s in 0..sub_count {
+                    let ta = sec_poly[0]
+                    let tb = sec_poly[s + 1]
+                    let tc = sec_poly[s + 2]
+                    clip_tri_near(ta, tb, tc, mut near_poly)
+                    if near_poly.len() < 3 { continue }
+                    let n_sub = near_poly.len() - 2
+                    for k in 0..n_sub {
+                        rasterize_clipped_tri(
+                            mut fb,
+                            mut zbuf,
+                            near_poly[0],
+                            near_poly[k + 1],
+                            near_poly[k + 2],
+                            cam_eye,
+                            cam_forward,
+                            is_ortho,
+                            options.display_mode,
+                            has_section,
+                            body.selected,
+                            base_col,
+                            metallic,
+                            roughness,
+                            f0,
+                            clearcoat,
+                            coat_rough,
+                            opacity,
+                            rig,
+                            theme,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 2: Anti-aliased crease, wireframe, and silhouette edges.
+    let draw_edges = options.display_mode == .ShadedWithEdges
+        || options.display_mode == .Wireframe
+        || options.display_mode == .HiddenEdges
+    if draw_edges {
+        let show_hidden = options.display_mode == .HiddenEdges || options.display_mode == .Wireframe
+        let edge_vis_default = bc_color.to_rgba8(theme.edge_visible)
+        let edge_hid_default = bc_color.to_rgba8(theme.edge_hidden)
+        let edge_sel = bc_color.to_rgba8(theme.selection)
+
+        for bi in 0..bodies.len() {
+            let body = bodies[bi]
+            if !body.visible { continue }
+            let vis_col = if body.selected { edge_sel } else { edge_vis_default }
+            let edges = if !body.wireframe_edges.is_empty() {
+                body.wireframe_edges.clone()
+            } else {
+                body.mesh.extract_crease_edges(30.0)
+            }
+            let sil_edges = extract_silhouette_edges(body.mesh, cam_eye, cam_forward, is_ortho)
+            for si in 0..sil_edges.len() {
+                edges.push(sil_edges[si])
+            }
+            for ei in 0..edges.len() {
+                let (ea, eb) = edges[ei]
+                let clipped: Option<(bc_math.Vec3, bc_math.Vec3)> = match options.section_plane {
+                    .Some(plane) => clip_seg_section(ea, eb, plane)
+                    .None => .Some((ea, eb))
+                }
+                if clipped is .Some((sa, sb)) {
+                    draw_segment_3d_aa(
+                        mut fb,
+                        zbuf.view_of(),
+                        vp,
+                        sa,
+                        sb,
+                        vis_col,
+                        show_hidden,
+                        edge_hid_default,
+                        0.0008,
+                    )
+                }
+            }
+        }
+    }
+
+    // Pass 3: Highlighted section-cut contour lines.
+    if !section_edges.is_empty() {
+        let cap_col = bc_color.to_rgba8(theme.section_cap)
+        for i in 0..section_edges.len() {
+            let (sa, sb) = section_edges[i]
+            draw_segment_3d_aa(mut fb, zbuf.view_of(), vp, sa, sb, cap_col, false, cap_col, 0.0012)
+        }
+    }
+
+    // Pass 4: RGB XYZ origin axes triad (depth-tested against geometry).
+    if options.show_axes {
+        render_grid_and_axes(mut fb, zbuf.view_of(), cam, vp, false, true, theme)
+    }
+
+    fb
+}
+
+/// Renders `bodies` from `cam` with software PBR shading, edges, grid, and optional 2x SSAA.
+pub fn render_viewport(bodies: [SceneBody], cam: Camera, options: RenderOptions) -> Framebuffer {
+    if options.width == 0u32 || options.height == 0u32 {
+        return Framebuffer.new(0u32, 0u32)
+    }
+    if options.supersample >= 2u32 {
+        let hi = render_viewport_inner(bodies, cam, options, options.width * 2u32, options.height * 2u32)
+        hi.downsample_2x()
+    } else {
+        render_viewport_inner(bodies, cam, options, options.width, options.height)
+    }
+}

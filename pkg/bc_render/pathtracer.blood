@@ -1,0 +1,453 @@
+/// Deterministic Monte Carlo BVH path tracer with GGX metallic/dielectric BRDF,
+/// soft studio lights, shadow rays, HDR dome environment, and ACES/Reinhard tone mapping.
+namespace bc_render
+
+/// Tone-mapping operator applied after exposure scaling.
+@derive(Copy, Eq, Show)
+pub enum ToneMap {
+    Reinhard
+    AcesFitted
+}
+
+/// Spherical studio area light for direct lighting and soft shadows.
+@derive(Copy)
+pub struct StudioLight {
+    pub pos: bc_math.Vec3
+    pub color: bc_color.Rgba
+    pub intensity: f64
+    pub radius: f64
+}
+
+/// Configuration for Monte Carlo BVH path tracing.
+@derive(Copy)
+pub struct PathTraceOptions {
+    pub width: u32
+    pub height: u32
+    pub samples_per_pixel: u32
+    pub max_bounces: u32
+    pub seed: u64
+    pub exposure_ev: f64
+    pub tone_map: ToneMap
+    pub transparent_bg: bool
+}
+
+/// Returns default path-tracing options.
+pub fn PathTraceOptions.default(width: u32, height: u32) -> PathTraceOptions {
+    PathTraceOptions {
+        width
+        height
+        samples_per_pixel: 8u32
+        max_bounces: 4u32
+        seed: 42u64
+        exposure_ev: 0.0
+        tone_map: .AcesFitted
+        transparent_bg: false
+    }
+}
+
+/// Closest ray-scene intersection record.
+@derive(Copy)
+priv struct PathHit {
+    priv t: f64
+    priv body_idx: u64
+    priv tri_idx: u32
+    priv pos: bc_math.Vec3
+    priv geo_n: bc_math.Vec3
+    priv shade_n: bc_math.Vec3
+}
+
+/// Mixes global seed and pixel coordinates into a deterministic per-pixel RNG seed.
+@overflow(wrap)
+priv fn mix_pixel_seed(seed: u64, x: u32, y: u32) -> u64 {
+    let h = seed ^ (x.to_u64() * 0x9e37_79b9_7f4a_7c15u64) ^ (y.to_u64() * 0xbf58_476d_1ce4_e5b9u64)
+    let z = (h ^ (h >> 30)) * 0xbf58_476d_1ce4_e5b9u64
+    let z2 = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11ebu64
+    z2 ^ (z2 >> 31)
+}
+
+/// Evaluates a procedural CAD studio HDR dome environment for unit direction `dir`.
+priv fn eval_studio_dome(dir: bc_math.Vec3) -> LinRgb {
+    let z = std.f64.clamp(dir.z, -1.0, 1.0)
+    // Base neutral studio sky and floor gradient.
+    let base = if z >= 0.0 {
+        lin_lerp(lin_rgb(0.28, 0.30, 0.34), lin_rgb(0.62, 0.68, 0.78), std.f64.sqrt(z))
+    } else {
+        lin_lerp(lin_rgb(0.24, 0.25, 0.27), lin_rgb(0.08, 0.09, 0.11), std.f64.sqrt(-z))
+    }
+
+    // Overhead studio softbox panel.
+    let top_box = std.f64.smoothstep(0.65, 0.92, z)
+    let col = lin_add(base, lin_scale(lin_rgb(1.40, 1.44, 1.50), top_box))
+
+    // Warm key softbox panel on upper right-front.
+    let key_dir = bc_math.Vec3.new(0.65, -0.55, 0.52).normalize()
+    let key_w = std.f64.pow(std.f64.max(dir.dot(key_dir), 0.0), 10.0)
+    col = lin_add(col, lin_scale(lin_rgb(2.20, 2.08, 1.90), key_w))
+
+    // Cool fill strip on left-back.
+    let fill_dir = bc_math.Vec3.new(-0.75, 0.45, 0.48).normalize()
+    let fill_w = std.f64.pow(std.f64.max(dir.dot(fill_dir), 0.0), 8.0)
+    lin_add(col, lin_scale(lin_rgb(0.85, 1.05, 1.35), fill_w))
+}
+
+/// Computes the smooth shading normal at `ray` hit on `tri_idx` of `mesh`.
+priv fn smooth_hit_normal(mesh: bc_geom.TriMesh, tri_idx: u32, ray: bc_math.Ray3, flat_n: bc_math.Vec3) -> bc_math.Vec3 {
+    let t_u = tri_idx.to_u64()
+    let nv = mesh.positions.len()
+    if t_u * 3 + 2 >= mesh.indices.len() || mesh.normals.len() < nv {
+        return flat_n
+    }
+    let i0 = mesh.indices[t_u * 3].to_u64()
+    let i1 = mesh.indices[t_u * 3 + 1].to_u64()
+    let i2 = mesh.indices[t_u * 3 + 2].to_u64()
+    if i0 >= nv || i1 >= nv || i2 >= nv { return flat_n }
+
+    let a = mesh.positions[i0]
+    let b = mesh.positions[i1]
+    let c = mesh.positions[i2]
+    if bc_math.ray_triangle_intersect(ray, a, b, c) is .Some((_, u, v)) {
+        let w = 1.0 - u - v
+        let n = mesh.normals[i0].scale(w)
+            .add(mesh.normals[i1].scale(u))
+            .add(mesh.normals[i2].scale(v))
+        n.try_normalize() ?? flat_n
+    } else {
+        flat_n
+    }
+}
+
+/// Traces `ray` against all visible scene BVHs and returns the closest hit with `t > 1e-4`.
+priv fn trace_scene(
+    bodies: [SceneBody],
+    bvhs: [bc_geom.Bvh3],
+    vis_ids: [u64],
+    ray: bc_math.Ray3,
+    max_t: f64,
+) -> Option<PathHit> {
+    let best_t = max_t
+    let best_body: u64 = 0
+    let best_tri: u32 = 0u32
+    let best_pos = bc_math.Vec3.zero()
+    let best_flat = bc_math.Vec3.unit_z()
+    let found = false
+
+    for i in 0..vis_ids.len() {
+        let b_idx = vis_ids[i]
+        let bvh = bvhs[i]
+        if bvh.nodes.is_empty() { continue }
+        match bvh.nodes[0].aabb.intersect_ray(ray) {
+            .None => continue
+            .Some((tmin, _)) => {
+                if tmin > best_t { continue }
+            }
+        }
+        if bvh.raycast(bodies[b_idx].mesh, ray) is .Some((t, tri_id, pos, flat_n)) {
+            if t > 1.0e-4 && t < best_t {
+                best_t = t
+                best_body = b_idx
+                best_tri = tri_id
+                best_pos = pos
+                best_flat = flat_n
+                found = true
+            }
+        }
+    }
+
+    if !found { return .None }
+    let sn = smooth_hit_normal(bodies[best_body].mesh, best_tri, ray, best_flat)
+    let geo_n = if best_flat.dot(ray.dir) > 0.0 { best_flat.neg() } else { best_flat }
+    let shade_n = if sn.dot(geo_n) < 0.0 { sn.neg() } else { sn }
+    .Some(PathHit {
+        t: best_t
+        body_idx: best_body
+        tri_idx: best_tri
+        pos: best_pos
+        geo_n
+        shade_n
+    })
+}
+
+/// Tests whether any visible body blocks `ray` before `max_dist`.
+priv fn is_occluded(
+    bodies: [SceneBody],
+    bvhs: [bc_geom.Bvh3],
+    vis_ids: [u64],
+    ray: bc_math.Ray3,
+    max_dist: f64,
+) -> bool {
+    for i in 0..vis_ids.len() {
+        let b_idx = vis_ids[i]
+        let bvh = bvhs[i]
+        if bvh.nodes.is_empty() { continue }
+        match bvh.nodes[0].aabb.intersect_ray(ray) {
+            .None => continue
+            .Some((tmin, _)) => {
+                if tmin >= max_dist { continue }
+            }
+        }
+        if bvh.raycast(bodies[b_idx].mesh, ray) is .Some((t, _, _, _)) {
+            if t > 1.0e-4 && t < max_dist - 1.0e-4 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Samples a cosine-weighted direction on the hemisphere around unit normal `n`.
+priv fn sample_cosine_hemisphere(n: bc_math.Vec3, u1: f64, u2: f64) -> bc_math.Vec3 {
+    let r = std.f64.sqrt(std.f64.clamp(u1, 0.0, 1.0))
+    let phi = std.f64.TAU * u2
+    let (sp, cp) = std.f64.sin_cos(phi)
+    let x = r * cp
+    let y = r * sp
+    let z = std.f64.sqrt(std.f64.max(0.0, 1.0 - u1))
+    let (t_u, t_v) = n.orthogonal_basis()
+    t_u.scale(x).add(t_v.scale(y)).add(n.scale(z)).normalize()
+}
+
+/// Importance-samples a GGX microfacet half-vector around unit normal `n`.
+priv fn sample_ggx_half(n: bc_math.Vec3, alpha: f64, u1: f64, u2: f64) -> bc_math.Vec3 {
+    let a2 = alpha * alpha
+    let phi = std.f64.TAU * u2
+    let cos_t = std.f64.sqrt(std.f64.max(0.0, (1.0 - u1) / (1.0 + (a2 - 1.0) * u1)))
+    let sin_t = std.f64.sqrt(std.f64.max(0.0, 1.0 - cos_t * cos_t))
+    let (sp, cp) = std.f64.sin_cos(phi)
+    let (t_u, t_v) = n.orthogonal_basis()
+    t_u.scale(sin_t * cp).add(t_v.scale(sin_t * sp)).add(n.scale(cos_t)).normalize()
+}
+
+/// Samples a uniform point on a unit sphere for soft spherical light jitter.
+priv fn sample_unit_sphere(u1: f64, u2: f64) -> bc_math.Vec3 {
+    let z = 1.0 - 2.0 * u1
+    let r = std.f64.sqrt(std.f64.max(0.0, 1.0 - z * z))
+    let phi = std.f64.TAU * u2
+    let (sp, cp) = std.f64.sin_cos(phi)
+    bc_math.Vec3.new(r * cp, r * sp, z)
+}
+
+/// Applies Stephen Hill's fitted ACES RRT+ODT tone-mapping curve in linear RGB.
+priv fn tonemap_aces_fitted(c: LinRgb) -> LinRgb {
+    // ACES input transform (sRGB/Rec.709 -> AP1).
+    let ir = 0.59719 * c.r + 0.35458 * c.g + 0.04823 * c.b
+    let ig = 0.07600 * c.r + 0.90834 * c.g + 0.01566 * c.b
+    let ib = 0.02840 * c.r + 0.13383 * c.g + 0.83777 * c.b
+
+    // RRT and ODT polynomial fit.
+    let rr = (ir * (ir + 0.0245786) - 0.000090537) / (ir * (0.983729 * ir + 0.4329510) + 0.238081)
+    let rg = (ig * (ig + 0.0245786) - 0.000090537) / (ig * (0.983729 * ig + 0.4329510) + 0.238081)
+    let rb = (ib * (ib + 0.0245786) - 0.000090537) / (ib * (0.983729 * ib + 0.4329510) + 0.238081)
+
+    // ACES output transform (AP1 -> sRGB/Rec.709).
+    LinRgb {
+        r: std.f64.clamp(1.60475 * rr - 0.53108 * rg - 0.07367 * rb, 0.0, 1.0)
+        g: std.f64.clamp(-0.10208 * rr + 1.10813 * rg - 0.00605 * rb, 0.0, 1.0)
+        b: std.f64.clamp(-0.00327 * rr - 0.07276 * rg + 1.07602 * rb, 0.0, 1.0)
+    }
+}
+
+/// Applies the selected tone-mapping operator to exposed linear radiance.
+priv fn apply_tonemap(c: LinRgb, mode: ToneMap) -> LinRgb {
+    let clamped = LinRgb {
+        r: std.f64.max(c.r, 0.0)
+        g: std.f64.max(c.g, 0.0)
+        b: std.f64.max(c.b, 0.0)
+    }
+    match mode {
+        .Reinhard => LinRgb {
+            r: clamped.r / (1.0 + clamped.r)
+            g: clamped.g / (1.0 + clamped.g)
+            b: clamped.b / (1.0 + clamped.b)
+        }
+        .AcesFitted => tonemap_aces_fitted(clamped)
+    }
+}
+
+/// Traces one Monte Carlo camera path and returns `(linear_radiance, alpha)`.
+priv fn trace_path(
+    bodies: [SceneBody],
+    bvhs: [bc_geom.Bvh3],
+    vis_ids: [u64],
+    lights: [StudioLight],
+    primary_ray: bc_math.Ray3,
+    max_bounces: u32,
+    transparent_bg: bool,
+    mut rng: bc_math.Rng,
+) -> (LinRgb, f64) {
+    let ray = primary_ray
+    let throughput = lin_rgb(1.0, 1.0, 1.0)
+    let radiance = lin_rgb(0.0, 0.0, 0.0)
+    let alpha: f64 = 1.0
+    let bounces = if max_bounces == 0u32 { 1u32 } else { max_bounces }
+
+    for b in 0..bounces {
+        match trace_scene(bodies, bvhs, vis_ids, ray, std.f64.INFINITY) {
+            .None => {
+                if b == 0u32 && transparent_bg {
+                    alpha = 0.0
+                } else {
+                    radiance = lin_add(radiance, lin_mul(throughput, eval_studio_dome(ray.dir)))
+                }
+                break
+            }
+            .Some(hit) => {
+                let body = bodies[hit.body_idx]
+                let base_col = rgba_to_lin(body.appearance.color)
+                let metallic = std.f64.clamp(body.appearance.pbr.metallic, 0.0, 1.0)
+                let roughness = std.f64.clamp(body.appearance.pbr.roughness, 0.04, 1.0)
+                let ior = std.f64.max(body.appearance.pbr.dielectric_ior, 1.0)
+                let f0_s = ((ior - 1.0) / (ior + 1.0)) * ((ior - 1.0) / (ior + 1.0))
+                let f0 = lin_lerp(lin_rgb(f0_s, f0_s, f0_s), base_col, metallic)
+                let clearcoat = std.f64.clamp(body.appearance.pbr.clearcoat, 0.0, 1.0)
+                let coat_rough = std.f64.clamp(body.appearance.pbr.clearcoat_roughness, 0.04, 1.0)
+
+                if body.appearance.pbr.emission_strength > 0.0 {
+                    radiance = lin_add(
+                        radiance,
+                        lin_mul(throughput, lin_scale(base_col, body.appearance.pbr.emission_strength)),
+                    )
+                }
+
+                let v = ray.dir.neg().normalize()
+                let n = hit.shade_n
+                let origin_eps = hit.pos.add(hit.geo_n.scale(1.0e-3))
+
+                // Direct studio light sampling with soft shadow rays.
+                for li in 0..lights.len() {
+                    let lt = lights[li]
+                    if lt.intensity <= 0.0 { continue }
+                    let sample_pos = if lt.radius > 1.0e-6 {
+                        lt.pos.add(sample_unit_sphere(rng.next_f64(), rng.next_f64()).scale(lt.radius))
+                    } else {
+                        lt.pos
+                    }
+                    let to_light = sample_pos.sub(origin_eps)
+                    let dist_sq = to_light.len_sq()
+                    if dist_sq <= 1.0e-9 { continue }
+                    let dist = std.f64.sqrt(dist_sq)
+                    let l_dir = to_light.scale(1.0 / dist)
+                    if n.dot(l_dir) <= 0.0 || hit.geo_n.dot(l_dir) <= 0.0 { continue }
+
+                    let shadow_ray = bc_math.Ray3 { origin: origin_eps, dir: l_dir }
+                    if !is_occluded(bodies, bvhs, vis_ids, shadow_ray, dist) {
+                        let atten = lt.intensity / (dist_sq + lt.radius * lt.radius + 0.05)
+                        let lt_rad = lin_scale(rgba_to_lin(lt.color), atten)
+                        let contrib = eval_ggx_direct(
+                            n, v, l_dir, base_col, metallic, roughness, f0, clearcoat, coat_rough, lt_rad,
+                        )
+                        radiance = lin_add(radiance, lin_mul(throughput, contrib))
+                    }
+                }
+
+                if b + 1u32 >= bounces { break }
+
+                // Choose specular vs diffuse indirect bounce using Fresnel probability.
+                let n_dot_v = std.f64.max(n.dot(v), 1.0e-4)
+                let f_view = fresnel_schlick(n_dot_v, f0)
+                let f_avg = (f_view.r + f_view.g + f_view.b) / 3.0
+                let spec_prob = std.f64.clamp(f_avg * (1.0 - metallic) + metallic, 0.08, 0.95)
+
+                let next_dir = bc_math.Vec3.zero()
+                if rng.next_f64() < spec_prob {
+                    let alpha_r = roughness * roughness
+                    let h = sample_ggx_half(n, alpha_r, rng.next_f64(), rng.next_f64())
+                    let l_dir = reflect_vec(v.neg(), h).normalize()
+                    let n_dot_l = n.dot(l_dir)
+                    if n_dot_l <= 1.0e-4 || hit.geo_n.dot(l_dir) <= 0.0 { break }
+                    let n_dot_h = std.f64.max(n.dot(h), 1.0e-4)
+                    let h_dot_v = std.f64.max(h.dot(v), 1.0e-4)
+                    let g = ggx_g_smith(n_dot_v, n_dot_l, roughness)
+                    let f = fresnel_schlick(h_dot_v, f0)
+                    let w_spec = std.f64.min((g * h_dot_v) / (n_dot_v * n_dot_h * spec_prob + 1.0e-6), 8.0)
+                    throughput = lin_mul(throughput, lin_scale(f, w_spec))
+                    next_dir = l_dir
+                } else {
+                    let l_dir = sample_cosine_hemisphere(n, rng.next_f64(), rng.next_f64())
+                    if hit.geo_n.dot(l_dir) <= 0.0 { break }
+                    let diff_prob = 1.0 - spec_prob
+                    let kd = LinRgb {
+                        r: (1.0 - f_view.r) * (1.0 - metallic) / diff_prob
+                        g: (1.0 - f_view.g) * (1.0 - metallic) / diff_prob
+                        b: (1.0 - f_view.b) * (1.0 - metallic) / diff_prob
+                    }
+                    throughput = lin_mul(throughput, lin_mul(base_col, kd))
+                    next_dir = l_dir
+                }
+
+                // Russian roulette termination for low-energy paths after bounce 2.
+                if b >= 2u32 {
+                    let max_c = std.f64.max(throughput.r, std.f64.max(throughput.g, throughput.b))
+                    let surv = std.f64.clamp(max_c, 0.05, 0.95)
+                    if rng.next_f64() > surv { break }
+                    throughput = lin_scale(throughput, 1.0 / surv)
+                }
+
+                ray = bc_math.Ray3 { origin: origin_eps, dir: next_dir }
+            }
+        }
+    }
+
+    (radiance, alpha)
+}
+
+/// Renders `bodies` with a deterministic Monte Carlo BVH path tracer.
+pub fn render_pathtraced(
+    bodies: [SceneBody],
+    cam: Camera,
+    lights: [StudioLight],
+    options: PathTraceOptions,
+) -> Framebuffer {
+    let fb = Framebuffer.new(options.width, options.height)
+    if options.width == 0u32 || options.height == 0u32 { return fb }
+
+    // Prebuild one SAH BVH per visible non-empty body.
+    let bvhs: Vec<bc_geom.Bvh3> = []
+    let vis_ids: Vec<u64> = []
+    for i in 0..bodies.len() {
+        if bodies[i].visible && bodies[i].mesh.tri_count() > 0 {
+            bvhs.push(bc_geom.Bvh3.build(bodies[i].mesh))
+            vis_ids.push(i)
+        }
+    }
+
+    let spp = if options.samples_per_pixel == 0u32 { 1u32 } else { options.samples_per_pixel }
+    let inv_spp = 1.0 / spp.to_f64()
+    let grid_n = std.f64.max(1.0, std.f64.floor(std.f64.sqrt(spp.to_f64()))).to_u32()
+    let inv_grid = 1.0 / grid_n.to_f64()
+    let exp_scale = std.f64.exp2(options.exposure_ev)
+
+    for py in 0..options.height {
+        for px in 0..options.width {
+            let rng = bc_math.Rng.new(mix_pixel_seed(options.seed, px, py))
+            let rad_acc = lin_rgb(0.0, 0.0, 0.0)
+            let alpha_acc: f64 = 0.0
+
+            for s in 0..spp {
+                let gx = (s % grid_n).to_f64()
+                let gy = ((s / grid_n) % grid_n).to_f64()
+                let jx = (gx + rng.next_f64()) * inv_grid
+                let jy = (gy + rng.next_f64()) * inv_grid
+                let ray = cam.pixel_ray(px.to_f64() + jx, py.to_f64() + jy, options.width, options.height)
+                let (rad, a) = trace_path(
+                    bodies,
+                    bvhs.view_of(),
+                    vis_ids.view_of(),
+                    lights,
+                    ray,
+                    options.max_bounces,
+                    options.transparent_bg,
+                    mut rng,
+                )
+                rad_acc = lin_add(rad_acc, rad)
+                alpha_acc += a
+            }
+
+            let avg_rad = lin_scale(rad_acc, inv_spp * exp_scale)
+            let mapped = apply_tonemap(avg_rad, options.tone_map)
+            let out_alpha = std.f64.round(std.f64.clamp(alpha_acc * inv_spp, 0.0, 1.0) * 255.0).to_u8()
+            fb.set_pixel(px, py, lin_to_rgba8(mapped, out_alpha))
+        }
+    }
+
+    fb
+}

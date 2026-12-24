@@ -1,0 +1,433 @@
+/// Core 2D technical drawing document model: sheets, views, primitives, title blocks,
+/// ISO line weights/styles, and ISO 5455 standard scale selection.
+namespace bc_drawing
+
+/// Kind of orthographic, auxiliary, section, detail, or pictorial drawing view.
+@derive(Copy, Eq, Show)
+pub enum ViewKind {
+    Base,
+    Projected,
+    Auxiliary,
+    Section,
+    Detail,
+    Broken,
+    FlatPattern,
+    Isometric,
+}
+
+/// Technical drawing line style following ISO 128 conventions.
+@derive(Copy, Eq, Show)
+pub enum LineStyle {
+    Visible,
+    Hidden,
+    Center,
+    Dimension,
+    SectionCut,
+    Hatch,
+    Border,
+    Construction,
+}
+
+/// 2D line segment in view-local mm (inside a `DrawingView`) or sheet mm.
+@derive(Copy, Eq)
+pub struct DrawLine2D {
+    pub a: bc_math.Vec2
+    pub b: bc_math.Vec2
+    pub style: LineStyle
+    pub weight_mm: f64
+}
+
+/// 2D circular arc (or full circle when `|sweep_rad| >= TAU`) in view-local mm or sheet mm.
+@derive(Copy, Eq)
+pub struct DrawArc2D {
+    pub center: bc_math.Vec2
+    pub radius: f64
+    pub start_rad: f64
+    pub sweep_rad: f64
+    pub style: LineStyle
+    pub weight_mm: f64
+}
+
+/// A projected, section, detail, or isometric view placed on a drawing sheet.
+///
+/// `lines`, `arcs`, and `hatch_lines` are stored in view-local mm (already scaled by `scale`
+/// and centered around `(0, 0)`). `origin_mm` and `bounds_mm` are in sheet-space mm
+/// (origin at bottom-left, +X right, +Y up).
+pub struct DrawingView {
+    pub id: u32
+    pub name: str
+    pub kind: ViewKind
+    pub origin_mm: bc_math.Vec2
+    pub scale: f64
+    pub rotation_rad: f64
+    pub show_hidden: bool
+    pub show_tangent: bool
+    pub lines: Vec<DrawLine2D>
+    pub arcs: Vec<DrawArc2D>
+    pub hatch_lines: Vec<DrawLine2D>
+    pub bounds_mm: bc_math.Aabb2
+}
+
+/// Engineering drawing title block metadata (seated in the lower-right corner of the sheet).
+pub struct TitleBlock {
+    pub title: str
+    pub part_number: str
+    pub revision: str
+    pub author: str
+    pub material: str
+    pub scale_text: str
+    pub date: str
+    pub units: str
+    pub projection: bc_standards.ProjectionAngle
+    pub sheet_num: u32
+    pub sheet_total: u32
+}
+
+/// Single technical drawing sheet in mm (origin at lower-left, +X right, +Y up).
+pub struct DrawingSheet {
+    pub id: u32
+    pub name: str
+    pub paper: bc_standards.PaperSize
+    pub landscape: bool
+    pub width_mm: f64
+    pub height_mm: f64
+    pub title_block: TitleBlock
+    pub views: Vec<DrawingView>
+    pub dimensions: Vec<Dimension2D>
+    pub notes: Vec<Note2D>
+    pub balloons: Vec<Balloon2D>
+    pub gdt_frames: Vec<GdtFrame>
+    pub datums: Vec<DatumSymbol>
+    pub tables: Vec<DrawingTable>
+}
+
+/// Multi-sheet 2D technical engineering drawing document.
+pub struct DrawingDoc {
+    pub id: u64
+    pub name: str
+    pub sheets: Vec<DrawingSheet>
+    pub next_id: u32
+}
+
+// ---------------------------------------------------------------------------
+// LineStyle, DrawLine2D, DrawArc2D helpers
+// ---------------------------------------------------------------------------
+
+/// ISO 128 default line weight in millimeters for a drawing line style.
+pub fn LineStyle.default_weight_mm(style: LineStyle) -> f64 {
+    match style {
+        .Visible => 0.50,
+        .Hidden => 0.25,
+        .Center => 0.18,
+        .Dimension => 0.18,
+        .SectionCut => 0.70,
+        .Hatch => 0.18,
+        .Border => 0.50,
+        .Construction => 0.13,
+    }
+}
+
+/// Standard print/display ink color for a drawing line style.
+pub fn LineStyle.color(style: LineStyle) -> bc_color.Rgba {
+    match style {
+        .Visible => bc_color.from_u8(17, 24, 39),
+        .Hidden => bc_color.from_u8(90, 98, 112),
+        .Center => bc_color.from_u8(185, 28, 28),
+        .Dimension => bc_color.from_u8(30, 58, 138),
+        .SectionCut => bc_color.from_u8(17, 24, 39),
+        .Hatch => bc_color.from_u8(75, 85, 99),
+        .Border => bc_color.from_u8(0, 0, 0),
+        .Construction => bc_color.from_u8(148, 163, 184),
+    }
+}
+
+/// Creates a `DrawLine2D` using the ISO default line weight for `style`.
+pub fn DrawLine2D.new(a: bc_math.Vec2, b: bc_math.Vec2, style: LineStyle) -> DrawLine2D {
+    DrawLine2D { a, b, style, weight_mm: style.default_weight_mm() }
+}
+
+/// Creates a `DrawArc2D` using the ISO default line weight for `style`.
+pub fn DrawArc2D.new(
+    center: bc_math.Vec2,
+    radius: f64,
+    start_rad: f64,
+    sweep_rad: f64,
+    style: LineStyle,
+) -> DrawArc2D {
+    DrawArc2D { center, radius, start_rad, sweep_rad, style, weight_mm: style.default_weight_mm() }
+}
+
+// ---------------------------------------------------------------------------
+// Scale helpers (ISO 5455)
+// ---------------------------------------------------------------------------
+
+/// Selects the largest ISO 5455 standard drawing scale fitting `(model_w, model_h)`
+/// inside `(avail_w, avail_h)`. Returns `(scale_factor, label)` such as `(0.5, "1:2")`.
+pub fn auto_fit_scale(model_w: f64, model_h: f64, avail_w: f64, avail_h: f64) -> (f64, str) {
+    let mw = std.f64.max(model_w, 1.0e-6)
+    let mh = std.f64.max(model_h, 1.0e-6)
+    let aw = std.f64.max(avail_w, 1.0)
+    let ah = std.f64.max(avail_h, 1.0)
+
+    let scales = bc_standards.standard_drawing_scales()
+    for i in 0..scales.len() {
+        let (num, den) = scales[i]
+        let s = num.to_f64() / den.to_f64()
+        if mw * s <= aw + 1.0e-6 && mh * s <= ah + 1.0e-6 {
+            return (s, "$num:$den")
+        }
+    }
+    let fallback = std.f64.min(aw / mw, ah / mh)
+    (fallback, format_scale_text(fallback))
+}
+
+/// Formats a numeric scale factor as a standard engineering ratio label (e.g. `"1:2"`, `"2:1"`).
+pub fn format_scale_text(scale: f64) -> str {
+    if !std.f64.is_finite(scale) || scale <= 0.0 {
+        return "1:1"
+    }
+    let scales = bc_standards.standard_drawing_scales()
+    for i in 0..scales.len() {
+        let (num, den) = scales[i]
+        let s = num.to_f64() / den.to_f64()
+        if std.f64.abs(scale - s) <= s * 1.0e-3 {
+            return "$num:$den"
+        }
+    }
+    if scale >= 1.0 {
+        let ratio = std.text.fmt_f64_fixed(scale, 2)
+        "$ratio:1"
+    } else {
+        let inv = std.text.fmt_f64_fixed(1.0 / scale, 2)
+        "1:$inv"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DrawingView geometry helpers
+// ---------------------------------------------------------------------------
+
+/// Transforms a view-local 2D point (in scaled mm) into sheet-space mm.
+pub fn DrawingView.to_sheet_point(v: DrawingView, p: bc_math.Vec2) -> bc_math.Vec2 {
+    let rotated = if std.f64.abs(v.rotation_rad) > bc_math.ANGLE_TOL {
+        p.rotate(v.rotation_rad)
+    } else {
+        p
+    }
+    v.origin_mm.add(rotated)
+}
+
+/// Tests whether angle `target` lies within the directed arc sweep `[start, start + sweep]`.
+priv fn angle_in_arc_sweep(start: f64, sweep: f64, target: f64) -> bool {
+    let abs_sweep = std.f64.abs(sweep)
+    if abs_sweep >= std.f64.TAU - 1.0e-9 {
+        return true
+    }
+    let delta = if sweep >= 0.0 {
+        std.f64.rem_euclid(target - start, std.f64.TAU)
+    } else {
+        std.f64.rem_euclid(start - target, std.f64.TAU)
+    }
+    delta <= abs_sweep + 1.0e-9
+}
+
+/// Includes an arc's exact 2D bounding box (endpoints + cardinal extrema) into `acc`.
+priv fn include_arc_in_aabb(acc: bc_math.Aabb2, center: bc_math.Vec2, radius: f64, start: f64, sweep: f64) -> bc_math.Aabb2 {
+    if radius <= 0.0 || !std.f64.is_finite(radius) {
+        return acc
+    }
+    let r = radius
+    let p0 = center.add(bc_math.Vec2.new(r * std.f64.cos(start), r * std.f64.sin(start)))
+    let end_a = start + sweep
+    let p1 = center.add(bc_math.Vec2.new(r * std.f64.cos(end_a), r * std.f64.sin(end_a)))
+    let out = acc.include_point(p0).include_point(p1)
+
+    let cardinals: [f64; 4] = [0.0, std.f64.HALF_PI, std.f64.PI, 1.5 * std.f64.PI]
+    for k in 0..4u64 {
+        let ang = cardinals[k]
+        if angle_in_arc_sweep(start, sweep, ang) {
+            let pt = center.add(bc_math.Vec2.new(r * std.f64.cos(ang), r * std.f64.sin(ang)))
+            out = out.include_point(pt)
+        }
+    }
+    out
+}
+
+/// Computes the exact sheet-space AABB enclosing all lines, arcs, and hatch lines of `v`.
+pub fn DrawingView.compute_sheet_bounds(v: DrawingView) -> bc_math.Aabb2 {
+    let acc = bc_math.Aabb2.empty()
+    for i in 0..v.lines.len() {
+        let ln = v.lines[i]
+        acc = acc.include_point(v.to_sheet_point(ln.a))
+        acc = acc.include_point(v.to_sheet_point(ln.b))
+    }
+    for i in 0..v.hatch_lines.len() {
+        let ln = v.hatch_lines[i]
+        acc = acc.include_point(v.to_sheet_point(ln.a))
+        acc = acc.include_point(v.to_sheet_point(ln.b))
+    }
+    for i in 0..v.arcs.len() {
+        let arc = v.arcs[i]
+        let c = v.to_sheet_point(arc.center)
+        acc = include_arc_in_aabb(acc, c, arc.radius, arc.start_rad + v.rotation_rad, arc.sweep_rad)
+    }
+    acc
+}
+
+/// Recomputes and stores `v.bounds_mm` in place from `v`'s geometry and sheet placement.
+pub fn DrawingView.recompute_bounds(mut v: DrawingView) {
+    v.bounds_mm = v.compute_sheet_bounds()
+}
+
+// ---------------------------------------------------------------------------
+// TitleBlock, DrawingSheet, and DrawingDoc constructors & queries
+// ---------------------------------------------------------------------------
+
+/// Creates a standard default title block for a drawing sheet.
+pub fn TitleBlock.default_for_sheet(
+    title: str,
+    part_number: str,
+    sheet_num: u32,
+    sheet_total: u32,
+) -> TitleBlock {
+    TitleBlock {
+        title: title.clone(),
+        part_number: part_number.clone(),
+        revision: "A",
+        author: "",
+        material: "",
+        scale_text: "1:1",
+        date: "",
+        units: "mm",
+        projection: .ThirdAngle,
+        sheet_num,
+        sheet_total,
+    }
+}
+
+/// Returns the `bc_standards.DrawingSheet` geometric layout specification for `sheet`.
+pub fn DrawingSheet.layout_spec(sheet: DrawingSheet) -> bc_standards.DrawingSheet {
+    let orient: bc_standards.Orientation = if sheet.landscape { .Landscape } else { .Portrait }
+    let base = bc_standards.drawing_sheet(sheet.paper, orient)
+    if bc_math.approx_f64(base.width_mm, sheet.width_mm, 1.0e-3)
+        && bc_math.approx_f64(base.height_mm, sheet.height_mm, 1.0e-3)
+    {
+        return base
+    }
+    let m = base.margin_mm
+    let bw = std.f64.max(sheet.width_mm - 2.0 * m, 1.0)
+    let bh = std.f64.max(sheet.height_mm - 2.0 * m, 1.0)
+    let tb_w = std.f64.min(180.0, bw)
+    let tb_h = std.f64.min(61.0, bh * 0.4)
+    bc_standards.DrawingSheet {
+        size: sheet.paper,
+        orientation: orient,
+        width_mm: sheet.width_mm,
+        height_mm: sheet.height_mm,
+        margin_mm: m,
+        border: bc_standards.SheetRect { x_mm: m, y_mm: m, width_mm: bw, height_mm: bh },
+        title_block: bc_standards.SheetRect {
+            x_mm: m + bw - tb_w,
+            y_mm: m,
+            width_mm: tb_w,
+            height_mm: tb_h,
+        },
+        zone_columns: std.num.max(2u64, 2 * std.f64.round(bw / 100.0).to_u64()),
+        zone_rows: std.num.max(2u64, 2 * std.f64.round(bh / 100.0).to_u64()),
+    }
+}
+
+/// Printable interior bounds (inside the ISO/ANSI 10 mm sheet border) in sheet mm.
+pub fn DrawingSheet.printable_bounds(sheet: DrawingSheet) -> bc_math.Aabb2 {
+    let spec = sheet.layout_spec()
+    bc_math.Aabb2 {
+        min: bc_math.Vec2.new(spec.border.x_mm, spec.border.y_mm)
+        max: bc_math.Vec2.new(spec.border.x_mm + spec.border.width_mm, spec.border.y_mm + spec.border.height_mm)
+    }
+}
+
+/// Bounding box of the sheet title block in sheet mm.
+pub fn DrawingSheet.title_block_bounds(sheet: DrawingSheet) -> bc_math.Aabb2 {
+    let spec = sheet.layout_spec()
+    bc_math.Aabb2 {
+        min: bc_math.Vec2.new(spec.title_block.x_mm, spec.title_block.y_mm)
+        max: bc_math.Vec2.new(
+            spec.title_block.x_mm + spec.title_block.width_mm,
+            spec.title_block.y_mm + spec.title_block.height_mm,
+        )
+    }
+}
+
+/// Finds the index of the view with `view_id` on `sheet`.
+pub fn DrawingSheet.find_view_index(sheet: DrawingSheet, view_id: u32) -> Option<u64> {
+    for i in 0..sheet.views.len() {
+        if sheet.views[i].id == view_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Creates a new empty `DrawingDoc`.
+pub fn DrawingDoc.new(id: u64, name: str) -> DrawingDoc {
+    DrawingDoc {
+        id,
+        name: name.clone(),
+        sheets: [],
+        next_id: 1u32,
+    }
+}
+
+/// Allocates a unique entity ID within `doc`.
+priv fn alloc_doc_id(mut doc: DrawingDoc) -> u32 {
+    let id = doc.next_id
+    doc.next_id = id + 1u32
+    id
+}
+
+/// Finds the index of the sheet with `sheet_id` in `doc`.
+pub fn DrawingDoc.find_sheet_index(doc: DrawingDoc, sheet_id: u32) -> Option<u64> {
+    for i in 0..doc.sheets.len() {
+        if doc.sheets[i].id == sheet_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Appends a new drawing sheet with the requested ISO/ANSI paper size and orientation,
+/// automatically updating `sheet_num` / `sheet_total` across all sheets in `doc`.
+pub fn DrawingDoc.add_sheet(
+    mut doc: DrawingDoc,
+    name: str,
+    paper: bc_standards.PaperSize,
+    landscape: bool,
+) -> u32 {
+    let id = alloc_doc_id(mut doc)
+    let orient: bc_standards.Orientation = if landscape { .Landscape } else { .Portrait }
+    let (width_mm, height_mm) = bc_standards.paper_size_mm(paper, orient)
+    let total = (doc.sheets.len() + 1).to_u32()
+    let tb = TitleBlock.default_for_sheet(doc.name, "", total, total)
+    let sheet = DrawingSheet {
+        id,
+        name: name.clone(),
+        paper,
+        landscape,
+        width_mm,
+        height_mm,
+        title_block: tb,
+        views: [],
+        dimensions: [],
+        notes: [],
+        balloons: [],
+        gdt_frames: [],
+        datums: [],
+        tables: [],
+    }
+    doc.sheets.push(move sheet)
+    for i in 0..doc.sheets.len() {
+        doc.sheets[i].title_block.sheet_num = (i + 1).to_u32()
+        doc.sheets[i].title_block.sheet_total = total
+    }
+    id
+}

@@ -1,0 +1,269 @@
+namespace bc_sketch
+
+/// Resolve a planar line before editing. Shared endpoints are detached when
+/// trimmed so a change to one segment cannot silently deform its neighbours.
+priv fn line_geometry(sk: Sketch, id: u32) -> bc_geom.Line2 fails { SketchError } {
+    let c: view SketchCurve = sk.curves[curve_index(sk, id)?]
+    if !is_line(c.kind) { fail SketchError { message: "expected a line" } }
+    let a = sk.xy(c.p0)?
+    let b = sk.xy(c.p1)?
+    if !positive(a.dist(b)) { fail SketchError { message: "degenerate line" } }
+    bc_geom.Line2.new(a, b)
+}
+
+priv fn replace_end(mut sk: Sketch, i: u64, start: bool, id: u32) {
+    if start { sk.curves[i].p0 = id } else { sk.curves[i].p1 = id }
+}
+
+/// Keep dimensioned virtual corners and any other shared or fixed vertices.
+priv fn prune_point(mut sk: Sketch, id: u32) {
+    for c in sk.curves {
+        if uses_point(c, id) { return }
+    }
+    for c in sk.constraints {
+        let (points, _) = references(c.kind)
+        if points.contains(id) { return }
+    }
+    sk.points.retain { p => p.id != id || p.fixed }
+}
+
+priv fn corner(mut sk: Sketch, l1: u32, l2: u32, d1: f64, d2: f64, fillet: bool) -> Created fails { SketchError } {
+    let a = line_geometry(sk, l1)?
+    let b = line_geometry(sk, l2)?
+    let i = curve_index(sk, l1)?
+    let j = curve_index(sk, l2)?
+    let first = a.start.dist(b.start) <= bc_math.DIST_TOL || a.start.dist(b.end) <= bc_math.DIST_TOL
+    let p = if first { a.start } else { a.end }
+    let second = p.dist(b.start) <= bc_math.DIST_TOL
+    if !second && p.dist(b.end) > bc_math.DIST_TOL { fail SketchError { message: "lines do not share a corner" } }
+    let u = (if first { a.end } else { a.start }).sub(p).normalize()
+    let v = (if second { b.end } else { b.start }).sub(p).normalize()
+    let theta = std.f64.abs(u.angle_between(v))
+    if std.f64.abs(u.cross(v)) < bc_math.ANGLE_TOL { fail SketchError { message: "parallel corner" } }
+    let da = if fillet { d1 / std.f64.tan(theta * 0.5) } else { d1 }
+    let db = if fillet { da } else { d2 }
+    if !positive(da) || !positive(db) || da >= a.length() || db >= b.length() {
+        fail SketchError { message: "corner cut does not fit" }
+    }
+    let old_a = if first { sk.curves[i].p0 } else { sk.curves[i].p1 }
+    let old_b = if second { sk.curves[j].p0 } else { sk.curves[j].p1 }
+    reserve_ids(sk, if fillet { 7 } else { 3 })?
+    let ids = created()
+    let x = vertex(mut sk, mut ids, p.add(u.scale(da)))
+    let y = vertex(mut sk, mut ids, p.add(v.scale(db)))
+    replace_end(mut sk, i, first, x)
+    replace_end(mut sk, j, second, y)
+    if fillet {
+        let center = p.add(u.add(v).normalize().scale(d1 / std.f64.sin(theta * 0.5)))
+        let o = vertex(mut sk, mut ids, center)
+        if u.cross(v) > 0.0 { arc_edge(mut sk, mut ids, o, y, x, d1) }
+        else { arc_edge(mut sk, mut ids, o, x, y, d1) }
+        let curve = ids.curves[0]
+        constrain(mut sk, mut ids, .Tangent { c1: l1, c2: curve })
+        constrain(mut sk, mut ids, .Tangent { c1: l2, c2: curve })
+        constrain(mut sk, mut ids, .Radius { curve, value: d1, expr: "" })
+    } else {
+        segment(mut sk, mut ids, x, y)
+    }
+    prune_point(mut sk, old_a)
+    if old_b != old_a { prune_point(mut sk, old_b) }
+    ids
+}
+
+/// Replace a shared corner with a radius dimension and two tangent joins.
+pub fn sketch_fillet_corner(mut sk: Sketch, l1: u32, l2: u32, radius: f64) -> Created fails { SketchError } {
+    corner(mut sk, l1, l2, radius, radius, true)?
+}
+
+/// Distances are measured from the common corner along each segment.
+pub fn sketch_chamfer_corner(mut sk: Sketch, l1: u32, l2: u32, d1: f64, d2: f64) -> Created fails { SketchError } {
+    corner(mut sk, l1, l2, d1, d2, false)?
+}
+
+/// A projected cut on a spatial wire must retain the original line's depth.
+priv fn on_wire(sk: Sketch, i: u64, point: bc_math.Vec2) -> bc_math.Vec3 fails { SketchError } {
+    if !sk.is_3d { return bc_math.Vec3.new(point.x, point.y, 0.0) }
+    let a = sk.world_point(sk.curves[i].p0)?
+    let b = sk.world_point(sk.curves[i].p1)?
+    let delta = bc_math.Vec2.new(b.x - a.x, b.y - a.y)
+    let t = point.sub(bc_math.Vec2.new(a.x, a.y)).dot(delta) / delta.len_sq()
+    let v = a.lerp(b, t)
+    if !v.is_finite() { fail SketchError { message: "invalid spatial cut" } }
+    v
+}
+
+/// Split at an interior point. The original line retains its start and ID.
+pub fn sketch_break_line(mut sk: Sketch, line_id: u32, pt: bc_math.Vec2) -> Created fails { SketchError } {
+    let line = line_geometry(sk, line_id)?
+    let (t, cut, dist) = line.closest_point(pt)
+    if !pt.is_finite() || dist > bc_math.DIST_TOL || t <= bc_math.EPS || t >= 1.0 - bc_math.EPS {
+        fail SketchError { message: "pick the interior of the line" }
+    }
+    let i = curve_index(sk, line_id)?
+    let tail = sk.curves[i].clone()
+    reserve_ids(sk, 2)?
+    let pick = on_wire(sk, i, cut)?
+    let ids = created()
+    let id = insert_xyz(mut sk, mut ids, pick)
+    tail.p0 = id
+    sk.curves[i].p1 = id
+    insert_curve(mut sk, mut ids, move tail)
+    ids
+}
+
+priv fn move_end(mut sk: Sketch, i: u64, start: bool, pos: bc_math.Vec2) -> Created fails { SketchError } {
+    let old = if start { sk.curves[i].p0 } else { sk.curves[i].p1 }
+    let shared = false
+    for c in sk.curves {
+        if c.id != sk.curves[i].id && uses_point(c, old) { shared = true }
+    }
+    if !pos.is_finite() { fail SketchError { message: "invalid endpoint" } }
+    let xyz = on_wire(sk, i, pos)?
+    let pi = point_index(sk, old)?
+    if shared || sk.points[pi].fixed {
+        reserve_ids(sk, 1)?
+        let ids = created()
+        let id = insert_xyz(mut sk, mut ids, xyz)
+        replace_end(mut sk, i, start, id)
+        return ids
+    }
+    sk.points[pi].x = pos.x
+    sk.points[pi].y = pos.y
+    sk.points[pi].z = xyz.z
+    created()
+}
+
+/// Intersect supporting lines and move only the endpoint facing the target.
+pub fn sketch_extend_line(mut sk: Sketch, line_id: u32, target_line_id: u32) -> Created fails { SketchError } {
+    let a = line_geometry(sk, line_id)?
+    let b = line_geometry(sk, target_line_id)?
+    let u = a.end.sub(a.start)
+    let v = b.end.sub(b.start)
+    let det = u.cross(v)
+    if std.f64.abs(det) <= bc_math.EPS * u.len() * v.len() { fail SketchError { message: "parallel lines" } }
+    let t = b.start.sub(a.start).cross(v) / det
+    if t >= 0.0 && t <= 1.0 { fail SketchError { message: "line already reaches target" } }
+    let i = curve_index(sk, line_id)?
+    move_end(mut sk, i, t < 0.0, a.eval(t))?
+}
+
+priv fn intersections(sk: Sketch, line: bc_geom.Line2, c: SketchCurve) -> Vec<f64> fails { SketchError } {
+    let hits: Vec<f64> = []
+    if is_line(c.kind) {
+        if bc_geom.intersect_line_line(line, line_geometry(sk, c.id)?) is .Some(hit) {
+            let (t, _, _) = hit
+            hits.push(t)
+        }
+    } else if is_round(c.kind) {
+        let .Some(id) = c.center else { fail SketchError { message: "missing center" } }
+        let circle = bc_geom.Circle2.new(sk.xy(id)?, c.radius)
+        for hit in bc_geom.intersect_line_circle(line, circle) {
+            let (t, p) = hit
+            if c.kind == .Arc {
+                let (_, _, dist) = arc_geometry(sk, c)?.closest_point(p)
+                if dist > bc_math.DIST_TOL { continue }
+            }
+            hits.push(t)
+        }
+    } else if c.kind == .Ellipse {
+        let .Some(id) = c.center else { fail SketchError { message: "missing center" } }
+        let o = sk.xy(id)?
+        let scale = bc_math.Vec2.new(1.0 / c.radius, 1.0 / c.radius_minor)
+        let a = line.start.sub(o).rotate(-c.rotation).mul_elem(scale)
+        let b = line.end.sub(o).rotate(-c.rotation).mul_elem(scale)
+        for hit in bc_geom.intersect_line_circle(bc_geom.Line2.new(a, b), bc_geom.Circle2.new(bc_math.Vec2.zero(), 1.0)) {
+            let (t, _) = hit
+            hits.push(t)
+        }
+    } else {
+        let pts = spline_path(sk, c)?
+        let n = if c.closed { pts.len() } else { pts.len() - 1 }
+        for i in 0..n {
+            let part = bc_geom.Line2.new(pts[i], pts[(i + 1) % pts.len()])
+            if bc_geom.intersect_line_line(line, part) is .Some(hit) {
+                let (t, _, _) = hit
+                hits.push(t)
+            }
+        }
+    }
+    hits
+}
+
+/// Remove the interval containing the pick between intersections. Without a
+/// cutting curve, shorten the nearer end directly to the pick.
+pub fn sketch_trim_line(mut sk: Sketch, line_id: u32, cut_pt: bc_math.Vec2) -> Created fails { SketchError } {
+    let line = line_geometry(sk, line_id)?
+    let i = curve_index(sk, line_id)?
+    let (t, cut, dist) = line.closest_point(cut_pt)
+    if !cut_pt.is_finite() || dist > bc_math.DIST_TOL || t <= 0.0 || t >= 1.0 {
+        fail SketchError { message: "pick the interior of the line" }
+    }
+    let lo = 0.0
+    let hi = 1.0
+    for c in sk.curves {
+        if c.id == line_id || c.construction { continue }
+        for s in intersections(sk, line, c)? {
+            if s <= bc_math.EPS || s >= 1.0 - bc_math.EPS { continue }
+            if std.f64.abs(s - t) < bc_math.EPS { return move_end(mut sk, i, t < 0.5, cut)? }
+            if s < t { lo = std.f64.max(lo, s) } else { hi = std.f64.min(hi, s) }
+        }
+    }
+    if lo == 0.0 && hi == 1.0 { return move_end(mut sk, i, t < 0.5, cut)? }
+    if lo == 0.0 { return move_end(mut sk, i, true, line.eval(hi))? }
+    if hi == 1.0 { return move_end(mut sk, i, false, line.eval(lo))? }
+    reserve_ids(sk, 3)?
+    let tail = sk.curves[i].clone()
+    let ids = created()
+    let a = on_wire(sk, i, line.eval(lo))?
+    let b = on_wire(sk, i, line.eval(hi))?
+    let left = insert_xyz(mut sk, mut ids, a)
+    tail.p0 = insert_xyz(mut sk, mut ids, b)
+    sk.curves[i].p1 = left
+    insert_curve(mut sk, mut ids, move tail)
+    ids
+}
+
+/// Infer horizontal, vertical and coincident relations within modelling
+/// tolerance. Join each point to one earlier representative to avoid cycles.
+pub fn auto_constrain(mut sk: Sketch) -> Created fails { SketchError } {
+    let pending: Vec<ConstraintKind> = []
+    for c in sk.curves {
+        if !is_line(c.kind) { continue }
+        let line = line_geometry(sk, c.id)?
+        let d = line.end.sub(line.start)
+        let horizontal = std.f64.abs(d.y) <= bc_math.DIST_TOL && std.f64.abs(d.x) > bc_math.DIST_TOL
+        let vertical = std.f64.abs(d.x) <= bc_math.DIST_TOL && std.f64.abs(d.y) > bc_math.DIST_TOL
+        if !horizontal && !vertical { continue }
+        let known = false
+        for rel in sk.constraints {
+            match rel.kind {
+                .Horizontal { line } => { if horizontal && line == c.id { known = true } }
+                .Vertical { line } => { if vertical && line == c.id { known = true } }
+                _ => {}
+            }
+        }
+        if !known {
+            if horizontal { pending.push(.Horizontal { line: c.id }) }
+            else { pending.push(.Vertical { line: c.id }) }
+        }
+    }
+    for i in 0..sk.points.len() {
+        let a = sk.points[i]
+        for j in 0..i {
+            let b = sk.points[j]
+            if bc_math.Vec3.new(a.x - b.x, a.y - b.y, a.z - b.z).len() > bc_math.DIST_TOL { continue }
+            let known = false
+            for rel in sk.constraints {
+                if rel.kind is .Coincident { p1, p2 } {
+                    if (p1 == a.id && p2 == b.id) || (p1 == b.id && p2 == a.id) { known = true }
+                }
+            }
+            if !known { pending.push(.Coincident { p1: a.id, p2: b.id }) }
+            break
+        }
+    }
+    reserve_ids(sk, pending.len())?
+    let ids = created()
+    for k in pending { constrain(mut sk, mut ids, k) }
+    ids
+}

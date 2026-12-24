@@ -1,0 +1,510 @@
+/// Mechanical joints, motion links, and grounded-tree forward kinematic solver.
+namespace bc_assembly
+
+/// Kinematic joint type between two occurrences.
+@derive(Copy, Eq, Show)
+pub enum JointKind {
+    Rigid
+    Revolute
+    Slider
+    Cylindrical
+    PinSlot
+    Planar
+    Ball
+}
+
+/// Optional linear and rotational travel bounds and rest value for a joint.
+@derive(Copy, Eq, Show)
+pub struct JointLimits {
+    pub has_min: bool
+    pub min_val: f64
+    pub has_max: bool
+    pub max_val: f64
+    pub rest_val: f64
+    pub has_rot_min: bool
+    pub rot_min: f64
+    pub has_rot_max: bool
+    pub rot_max: f64
+}
+
+/// Creates unbounded joint limits with rest value zero.
+pub fn JointLimits.unbounded() -> JointLimits {
+    JointLimits {
+        has_min: false
+        min_val: 0.0
+        has_max: false
+        max_val: 0.0
+        rest_val: 0.0
+        has_rot_min: false
+        rot_min: 0.0
+        has_rot_max: false
+        rot_max: 0.0
+    }
+}
+
+/// Creates primary linear limits `[min_val, max_val]` with `rest_val`.
+pub fn JointLimits.linear(min_val: f64, max_val: f64, rest_val: f64) -> JointLimits {
+    let lo = std.f64.min(min_val, max_val)
+    let hi = std.f64.max(min_val, max_val)
+    JointLimits {
+        has_min: true
+        min_val: lo
+        has_max: true
+        max_val: hi
+        rest_val: bc_math.clamp_f64(rest_val, lo, hi)
+        has_rot_min: false
+        rot_min: 0.0
+        has_rot_max: false
+        rot_max: 0.0
+    }
+}
+
+/// Creates rotational limits `[rot_min, rot_max]` with `rest_val`.
+pub fn JointLimits.rotational(rot_min: f64, rot_max: f64, rest_val: f64) -> JointLimits {
+    let lo = std.f64.min(rot_min, rot_max)
+    let hi = std.f64.max(rot_min, rot_max)
+    JointLimits {
+        has_min: false
+        min_val: 0.0
+        has_max: false
+        max_val: 0.0
+        rest_val: bc_math.clamp_f64(rest_val, lo, hi)
+        has_rot_min: true
+        rot_min: lo
+        has_rot_max: true
+        rot_max: hi
+    }
+}
+
+/// Mechanical joint connecting `occ_a` and `occ_b` at local origins and axes.
+pub struct Joint {
+    pub id: u64
+    pub name: str
+    pub kind: JointKind
+    pub occ_a: u64
+    pub occ_b: u64
+    pub origin_a: bc_math.Vec3
+    pub axis_a: bc_math.Vec3
+    pub origin_b: bc_math.Vec3
+    pub axis_b: bc_math.Vec3
+    pub value: f64
+    pub secondary_value: f64
+    pub limits: JointLimits
+    pub suppressed: bool
+}
+
+/// Kinematic coupling type between two joints.
+@derive(Copy, Eq, Show)
+pub enum MotionLinkKind {
+    Gear
+    RackAndPinion
+    Screw
+    Coupler
+    CamFollower
+}
+
+/// Motion link that drives `joint_b` from `joint_a` by a kinematic relation.
+pub struct MotionLink {
+    pub id: u64
+    pub name: str
+    pub kind: MotionLinkKind
+    pub joint_a: u64
+    pub joint_b: u64
+    pub ratio: f64
+    pub reverse: bool
+    pub cam_lift_mm: f64
+}
+
+/// Summary produced by `solve_kinematics`.
+@derive(Copy, Eq, Show)
+pub struct KinReport {
+    pub total_dof: i64
+    pub driven_joints: u64
+    pub limit_clamped_count: u64
+    pub solved_occurrences: u64
+    pub converged: bool
+}
+
+/// Returns the degrees of freedom allowed by `kind`.
+pub fn joint_dof(kind: JointKind) -> u64 {
+    match kind {
+        .Rigid => 0u64
+        .Revolute => 1u64
+        .Slider => 1u64
+        .Cylindrical => 2u64
+        .PinSlot => 2u64
+        .Planar => 3u64
+        .Ball => 3u64
+    }
+}
+
+/// Computes the exact inverse of a rigid SE(3) transform `[R | t; 0 | 1]`.
+pub fn se3_inverse(m: bc_math.Mat4) -> bc_math.Mat4 {
+    let rt = m.upper_mat3().transpose()
+    let t = bc_math.Vec3.new(m.m[3], m.m[7], m.m[11])
+    let inv_t = rt.mul_vec(t).neg()
+    bc_math.Mat4.from_mat3_translation(rt, inv_t)
+}
+
+/// Clamps `v` against linear limits `(has_min/min_val, has_max/max_val)`.
+priv fn clamp_linear_bounds(lim: JointLimits, v: f64) -> (f64, bool) {
+    let out = v
+    let clamped = false
+    if lim.has_min && out < lim.min_val {
+        out = lim.min_val
+        clamped = true
+    }
+    if lim.has_max && out > lim.max_val {
+        out = lim.max_val
+        clamped = true
+    }
+    (out, clamped)
+}
+
+/// Clamps `v` against rotational limits `(has_rot_min/rot_min, has_rot_max/rot_max)`.
+priv fn clamp_rot_bounds(lim: JointLimits, v: f64) -> (f64, bool) {
+    let out = v
+    let clamped = false
+    if lim.has_rot_min && out < lim.rot_min {
+        out = lim.rot_min
+        clamped = true
+    }
+    if lim.has_rot_max && out > lim.rot_max {
+        out = lim.rot_max
+        clamped = true
+    }
+    (out, clamped)
+}
+
+/// Clamps a rotational value against both rotational and primary limits when set.
+priv fn clamp_angle_bounds(lim: JointLimits, v: f64) -> (f64, bool) {
+    let (v1, c1) = clamp_rot_bounds(lim, v)
+    let (v2, c2) = clamp_linear_bounds(lim, v1)
+    (v2, c1 || c2)
+}
+
+/// Clamps `(j.value, j.secondary_value)` according to `j.kind` and `j.limits`.
+priv fn clamp_joint_coords(j: Joint) -> (f64, f64, bool) {
+    match j.kind {
+        .Rigid => (0.0, 0.0, false)
+        .Revolute => {
+            let (v, c) = clamp_angle_bounds(j.limits, j.value)
+            (v, 0.0, c)
+        }
+        .Slider => {
+            let (v, c) = clamp_linear_bounds(j.limits, j.value)
+            (v, 0.0, c)
+        }
+        .Cylindrical => {
+            let (v1, c1) = clamp_linear_bounds(j.limits, j.value)
+            let (v2, c2) = clamp_rot_bounds(j.limits, j.secondary_value)
+            (v1, v2, c1 || c2)
+        }
+        .PinSlot => {
+            let (v1, c1) = clamp_linear_bounds(j.limits, j.value)
+            let (v2, c2) = clamp_rot_bounds(j.limits, j.secondary_value)
+            (v1, v2, c1 || c2)
+        }
+        .Planar => {
+            let (v1, c1) = clamp_linear_bounds(j.limits, j.value)
+            let (v2, c2) = clamp_linear_bounds(j.limits, j.secondary_value)
+            (v1, v2, c1 || c2)
+        }
+        .Ball => {
+            let (v1, c1) = clamp_angle_bounds(j.limits, j.value)
+            let (v2, c2) = clamp_angle_bounds(j.limits, j.secondary_value)
+            (v1, v2, c1 || c2)
+        }
+    }
+}
+
+/// Builds the aligned local frames `(F_a, F_b)` for joint `j`.
+priv fn joint_frames(j: Joint) -> (bc_math.Mat4, bc_math.Mat4) {
+    let za = j.axis_a.try_normalize() ?? bc_math.Vec3.unit_z()
+    let (xa, ya) = za.orthogonal_basis()
+    let ra = bc_math.Mat3.from_cols(xa, ya, za)
+
+    let zb = j.axis_b.try_normalize() ?? bc_math.Vec3.unit_z()
+    let r_align = bc_math.Quat.from_rotation_arc(zb, za).to_mat3()
+    let rb = r_align.transpose().mul(ra)
+
+    let fa = bc_math.Mat4.from_mat3_translation(ra, j.origin_a)
+    let fb = bc_math.Mat4.from_mat3_translation(rb, j.origin_b)
+    (fa, fb)
+}
+
+/// Computes the relative transform `T_ab` with an explicit third coordinate for 3-DOF joints.
+pub fn joint_transform_full(j: Joint, tertiary_value: f64) -> bc_math.Mat4 {
+    let (fa, fb) = joint_frames(j)
+    let (v1, v2, _) = clamp_joint_coords(j)
+
+    let motion = match j.kind {
+        .Rigid => bc_math.Mat4.identity()
+        .Revolute => bc_math.Mat4.rotation_z(v1)
+        .Slider => bc_math.Mat4.translation(bc_math.Vec3.new(0.0, 0.0, v1))
+        .Cylindrical => bc_math.Mat4.translation(bc_math.Vec3.new(0.0, 0.0, v1))
+            .mul(bc_math.Mat4.rotation_z(v2))
+        .PinSlot => bc_math.Mat4.translation(bc_math.Vec3.new(0.0, 0.0, v1))
+            .mul(bc_math.Mat4.rotation_x(v2))
+        .Planar => {
+            let (v3, _) = clamp_rot_bounds(j.limits, tertiary_value)
+            bc_math.Mat4.translation(bc_math.Vec3.new(v1, v2, 0.0))
+                .mul(bc_math.Mat4.rotation_z(v3))
+        }
+        .Ball => {
+            let (v3, _) = clamp_angle_bounds(j.limits, tertiary_value)
+            bc_math.Mat4.rotation_z(v3)
+                .mul(bc_math.Mat4.rotation_y(v2))
+                .mul(bc_math.Mat4.rotation_x(v1))
+        }
+    }
+
+    fa.mul(motion).mul(se3_inverse(fb))
+}
+
+/// Computes the relative transform `T_ab` mapping `occ_b` into `occ_a` space, clamped to limits.
+pub fn joint_transform(j: Joint) -> bc_math.Mat4 {
+    joint_transform_full(j, 0.0)
+}
+
+/// Evaluates the driven value produced by `link` from driver value `val_a`.
+priv fn eval_motion_link_value(link: MotionLink, val_a: f64) -> f64 {
+    let sign = if link.reverse { -1.0 } else { 1.0 }
+    match link.kind {
+        .Gear => sign * link.ratio * val_a
+        .RackAndPinion => sign * link.ratio * val_a
+        .Screw => sign * link.ratio * val_a
+        .Coupler => sign * link.ratio * val_a
+        .CamFollower => {
+            let theta = link.ratio * val_a
+            let lift = 0.5 * link.cam_lift_mm * (1.0 - std.f64.cos(theta))
+            sign * lift
+        }
+    }
+}
+
+/// Applies all active motion links in topological waves and returns the number of driven joints.
+priv fn apply_motion_links(mut asm: Assembly) -> u64 {
+    let nl = asm.motion_links.len()
+    if nl == 0 { return 0u64 }
+
+    let driven: Set<u64> = Set.new()
+    let max_passes = nl + 1
+    for _ in 0..max_passes {
+        let changed = false
+        for i in 0..nl {
+            let link = asm.motion_links[i]
+            let .Some(ia) = asm.joint_index(link.joint_a) else { continue }
+            let .Some(ib) = asm.joint_index(link.joint_b) else { continue }
+            if asm.joints[ia].suppressed || asm.joints[ib].suppressed { continue }
+
+            if ia == ib && link.kind == .Screw {
+                let target = eval_motion_link_value(link, asm.joints[ia].secondary_value)
+                if std.f64.abs(asm.joints[ia].value - target) > 1.0e-12 {
+                    asm.joints[ia].value = target
+                    changed = true
+                }
+                let _ = driven.insert(link.joint_b)
+            } else {
+                let target = eval_motion_link_value(link, asm.joints[ia].value)
+                if std.f64.abs(asm.joints[ib].value - target) > 1.0e-12 {
+                    asm.joints[ib].value = target
+                    changed = true
+                }
+                let _ = driven.insert(link.joint_b)
+            }
+        }
+        if !changed { break }
+    }
+
+    let count: u64 = 0
+    for i in 0..asm.joints.len() {
+        if driven.contains(asm.joints[i].id) {
+            count += 1
+        }
+    }
+    count
+}
+
+/// Clamps all active joints to their limits and returns how many joints were clamped.
+priv fn clamp_all_joints(mut asm: Assembly) -> u64 {
+    let clamped_count: u64 = 0
+    for i in 0..asm.joints.len() {
+        if asm.joints[i].suppressed { continue }
+        let (v1, v2, did_clamp) = clamp_joint_coords(asm.joints[i])
+        if did_clamp {
+            asm.joints[i].value = v1
+            asm.joints[i].secondary_value = v2
+            clamped_count += 1
+        }
+    }
+    clamped_count
+}
+
+/// Propagates motion links, clamps limits, and solves world transforms from grounded roots.
+pub fn solve_kinematics(mut asm: Assembly) -> KinReport {
+    update_world_transforms(mut asm)
+
+    // Clamp driver limits first, propagate motion links, then clamp driven joints.
+    let c1 = clamp_all_joints(mut asm)
+    let driven_joints = apply_motion_links(mut asm)
+    let c2 = clamp_all_joints(mut asm)
+    let limit_clamped_count = c1 + c2
+
+    let n = asm.occurrences.len()
+    if n == 0 {
+        return KinReport {
+            total_dof: 0i64
+            driven_joints
+            limit_clamped_count
+            solved_occurrences: 0u64
+            converged: true
+        }
+    }
+
+    let id_to_idx: Map<u64, u64> = Map.new()
+    let active = Vec.filled<bool>(n, false)
+    let snapshot_world = Vec.with_capacity<bc_math.Mat4>(n)
+    for i in 0..n {
+        let _ = id_to_idx.insert(asm.occurrences[i].id, i)
+        active[i] = !is_occ_effectively_suppressed(asm, i)
+        snapshot_world.push(asm.occurrences[i].world_transform)
+    }
+
+    let solved = Vec.filled<bool>(n, false)
+    let queue: Vec<u64> = []
+    let q_head: u64 = 0
+
+    // Seed BFS from all active grounded occurrences.
+    for i in 0..n {
+        if active[i] && asm.occurrences[i].grounded {
+            solved[i] = true
+            queue.push(i)
+        }
+    }
+
+    // Fall back to the first active root occurrence when no occurrence is grounded.
+    if queue.is_empty() {
+        for i in 0..n {
+            if active[i] && asm.occurrences[i].parent_id is .None {
+                solved[i] = true
+                queue.push(i)
+                break
+            }
+        }
+    }
+    if queue.is_empty() {
+        for i in 0..n {
+            if active[i] {
+                solved[i] = true
+                queue.push(i)
+                break
+            }
+        }
+    }
+
+    while q_head < queue.len() {
+        let u = queue[q_head]
+        q_head += 1
+        let u_id = asm.occurrences[u].id
+        let wu = asm.occurrences[u].world_transform
+
+        // Traverse active joints incident to `u`.
+        for ji in 0..asm.joints.len() {
+            let j = asm.joints[ji]
+            if j.suppressed { continue }
+            if j.occ_a == u_id {
+                if id_to_idx.get_cloned(j.occ_b) is .Some(v) {
+                    if active[v] && !solved[v] {
+                        asm.occurrences[v].world_transform = wu.mul(joint_transform(j))
+                        solved[v] = true
+                        queue.push(v)
+                    }
+                }
+            } else if j.occ_b == u_id {
+                if id_to_idx.get_cloned(j.occ_a) is .Some(v) {
+                    if active[v] && !solved[v] {
+                        asm.occurrences[v].world_transform = wu.mul(se3_inverse(joint_transform(j)))
+                        solved[v] = true
+                        queue.push(v)
+                    }
+                }
+            }
+        }
+
+        // Traverse rigid groups containing `u`, preserving relative offsets.
+        for gi in 0..asm.rigid_groups.len() {
+            let grp = asm.rigid_groups[gi]
+            let in_group = for k in 0..grp.occurrence_ids.len() {
+                if grp.occurrence_ids[k] == u_id { break true }
+            } else {
+                false
+            }
+            if !in_group { continue }
+            let inv_snap_u = se3_inverse(snapshot_world[u])
+            for k in 0..grp.occurrence_ids.len() {
+                let vid = grp.occurrence_ids[k]
+                if vid == u_id { continue }
+                if id_to_idx.get_cloned(vid) is .Some(v) {
+                    if active[v] && !solved[v] {
+                        let rel = inv_snap_u.mul(snapshot_world[v])
+                        asm.occurrences[v].world_transform = wu.mul(rel)
+                        solved[v] = true
+                        queue.push(v)
+                    }
+                }
+            }
+        }
+
+        // Propagate to unconstrained hierarchical children of `u`.
+        for c in 0..n {
+            if !active[c] || solved[c] { continue }
+            if asm.occurrences[c].parent_id is .Some(pid) {
+                if pid == u_id {
+                    asm.occurrences[c].world_transform = wu.mul(asm.occurrences[c].local_transform)
+                    solved[c] = true
+                    queue.push(c)
+                }
+            }
+        }
+    }
+
+    // Recompute consistent `local_transform` values from solved `world_transform` values.
+    let solved_count: u64 = 0
+    for i in 0..n {
+        if !active[i] { continue }
+        if solved[i] {
+            solved_count += 1
+            match asm.occurrences[i].parent_id {
+                .None => {
+                    asm.occurrences[i].local_transform = asm.occurrences[i].world_transform
+                }
+                .Some(pid) => {
+                    match id_to_idx.get_cloned(pid) {
+                        .Some(pidx) => {
+                            asm.occurrences[i].local_transform =
+                                se3_inverse(asm.occurrences[pidx].world_transform)
+                                    .mul(asm.occurrences[i].world_transform)
+                        }
+                        .None => {
+                            asm.occurrences[i].local_transform = asm.occurrences[i].world_transform
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let total_active: u64 = 0
+    for i in 0..n {
+        if active[i] { total_active += 1 }
+    }
+
+    KinReport {
+        total_dof: assembly_mobility_dof(asm)
+        driven_joints
+        limit_clamped_count
+        solved_occurrences: solved_count
+        converged: solved_count == total_active
+    }
+}
