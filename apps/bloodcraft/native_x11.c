@@ -146,6 +146,11 @@ uint64_t bc_win_open(int32_t width, int32_t height, const char *title) {
         XStoreName(dpy, win, "BloodCraft");
     }
 
+    XClassHint class_hint;
+    class_hint.res_name = "bloodcraft";
+    class_hint.res_class = "BloodCraft";
+    XSetClassHint(dpy, win, &class_hint);
+
     GC gc = XCreateGC(dpy, win, 0u, NULL);
     BcX11Window *ctx = (BcX11Window *)calloc(1u, sizeof(BcX11Window));
     if (ctx == NULL) {

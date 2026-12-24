@@ -228,6 +228,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Cloc
             }
             i += 1
             headless_out = .Some(args[i].clone())
+        } else if !arg.starts_with("-") && input_path is .None {
+            input_path = .Some(arg.clone())
         } else {
             std.sys.Stdio.eprintln("BloodCraft: unknown option: $arg")
             return 2u8
