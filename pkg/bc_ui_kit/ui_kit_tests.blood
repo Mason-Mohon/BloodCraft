@@ -1,0 +1,493 @@
+/// Unit and integration tests for bitmap font, 2D primitives, CAD IDE layout, PNG export, and hit-testing.
+namespace bc_ui_kit
+
+priv fn read_png_be_u32(bytes: [u8], offset: u64) -> u32 {
+    (bytes[offset].to_u32() << 24)
+        | (bytes[offset + 1].to_u32() << 16)
+        | (bytes[offset + 2].to_u32() << 8)
+        | bytes[offset + 3].to_u32()
+}
+
+priv fn assert_valid_png(png: [u8], expected_w: u32, expected_h: u32) {
+    assert png.len() > 33
+    assert png[0] == 0x89u8
+    assert png[1] == 0x50u8
+    assert png[2] == 0x4Eu8
+    assert png[3] == 0x47u8
+    assert png[4] == 0x0Du8
+    assert png[5] == 0x0Au8
+    assert png[6] == 0x1Au8
+    assert png[7] == 0x0Au8
+    let w = read_png_be_u32(png, 16)
+    let h = read_png_be_u32(png, 20)
+    assert w == expected_w
+    assert h == expected_h
+}
+
+priv fn rect_center(r: Rect) -> (i32, i32) {
+    (r.x + r.w / 2, r.y + r.h / 2)
+}
+
+priv fn make_sample_model(theme: bc_color.ThemeKind, palette_open: bool) -> CadUiModel {
+    let solid_cmds = bc_catalog.commands_for_tab("SOLID")
+    let ribbon: Vec<bc_catalog.CommandMeta> = []
+    let max_ribbon = if solid_cmds.len() > 8 { 8u64 } else { solid_cmds.len() }
+    for i in 0..max_ribbon {
+        ribbon.push(solid_cmds[i].clone())
+    }
+
+    let palette_raw = bc_catalog.find_commands("extrude", 6)
+    let palette_hits: Vec<bc_catalog.CommandMeta> = []
+    for i in 0..palette_raw.len() {
+        palette_hits.push(palette_raw[i].meta.clone())
+    }
+
+    CadUiModel {
+        app_title: "BloodCraft"
+        tabs: ["Bracket.scad", "Housing.scad"]
+        active_tab: 0
+        workspaces: default_workspaces()
+        active_workspace: "SOLID"
+        ribbon_commands: ribbon
+        browser_items: [
+            BrowserItem { id: "origin", label: "Origin", kind: "origin", depth: 0u32, visible: true, selected: false }
+            BrowserItem { id: "sketch_1", label: "Base Sketch", kind: "sketch", depth: 1u32, visible: true, selected: false }
+            BrowserItem { id: "body_1", label: "Body1", kind: "body", depth: 1u32, visible: true, selected: true }
+            BrowserItem { id: "body_2", label: "Clamp Cover", kind: "body", depth: 1u32, visible: false, selected: false }
+        ]
+        timeline_items: [
+            TimelineItem { id: 1, label: "Sketch1", kind: "sketch", suppressed: false, failed: false, rolled_back: false }
+            TimelineItem { id: 2, label: "Extrude1", kind: "solid", suppressed: false, failed: false, rolled_back: false }
+            TimelineItem { id: 3, label: "Fillet1", kind: "solid", suppressed: true, failed: false, rolled_back: false }
+            TimelineItem { id: 4, label: "Shell1", kind: "solid", suppressed: false, failed: true, rolled_back: true }
+        ]
+        params: [
+            ParamRow { name: "width", expr: "80 mm", value_text: "80.0" }
+            ParamRow { name: "wall", expr: "width / 20", value_text: "4.0" }
+            ParamRow { name: "fillet_r", expr: "3 mm", value_text: "3.0" }
+        ]
+        selected_summary: "Body1 (6 faces, 12 edges)"
+        status_left: "Ready | Units: mm"
+        status_right: "FPS: 60 | 1,223 cmds"
+        assistant_lines: [
+            "User: Add 3mm fillets to outer edges."
+            "AI: Applied Fillet1 (R=3mm)."
+        ]
+        palette_open
+        palette_query: "extrude"
+        palette_hits
+        show_browser: true
+        show_inspector: true
+        show_assistant: true
+        show_params: true
+        display_mode_label: "Shaded with Edges"
+        theme_kind: theme
+    }
+}
+
+priv fn make_sample_viewport_fb(w: u32, h: u32, theme: bc_color.CadTheme) -> bc_render.Framebuffer {
+    let vp = bc_render.Framebuffer.new(w, h)
+    vp.fill_gradient_bg(theme.vp_bg_top, theme.vp_bg_bottom)
+    // Paint a simple centered shaded rectangle as a synthetic viewport body.
+    let bx = (w / 3u32).to_i32()
+    let by = (h / 3u32).to_i32()
+    let bw = (w / 3u32).to_i32()
+    let bh = (h / 3u32).to_i32()
+    fill_rounded_rect(mut vp, Rect.new(bx, by, bw, bh), 8, bc_color.to_rgba8(theme.accent))
+    vp
+}
+
+test "bitmap font glyph table measurement and clipped rendering" {
+    // Space has no ink; every printable non-space ASCII glyph has at least one lit bit.
+    for row in 0..FONT_H {
+        assert glyph_row(32u8, row) == 0u8
+        assert glyph_row(0u8, row) == 0u8
+        assert glyph_row(200u8, row) == 0u8
+    }
+    assert glyph_row('A', FONT_H) == 0u8
+
+    for ch in 33u8..=126u8 {
+        let lit: u8 = 0u8
+        for row in 0..FONT_H {
+            lit = lit | glyph_row(ch, row)
+        }
+        assert lit != 0u8
+    }
+
+    assert measure_text("", 1u32) == (0u32, 0u32)
+    assert measure_text("CAD", 0u32) == (0u32, 0u32)
+    assert measure_text("BloodCraft", 1u32) == (10u32 * FONT_W, FONT_H)
+    assert measure_text("AB", 2u32) == (2u32 * FONT_W * 2u32, FONT_H * 2u32)
+    assert measure_text("Hi\nWorld", 1u32) == (5u32 * FONT_W, 2u32 * FONT_H)
+
+    // Render with alpha blending and clipping across negative and out-of-bounds edges.
+    let fb = bc_render.Framebuffer.new(64u32, 32u32)
+    fill_rect(mut fb, Rect.new(0, 0, 64, 32), bc_color.Rgba8 { r: 20u8, g: 24u8, b: 30u8, a: 255u8 })
+    draw_text(mut fb, 4, 6, "CAD", bc_color.Rgba8 { r: 240u8, g: 240u8, b: 250u8, a: 255u8 }, 1u32)
+    draw_text(mut fb, -6, -4, "CLIP", bc_color.Rgba8 { r: 80u8, g: 180u8, b: 255u8, a: 128u8 }, 1u32)
+    draw_text(mut fb, 54, 24, "EDGE", bc_color.Rgba8 { r: 255u8, g: 200u8, b: 80u8, a: 255u8 }, 1u32)
+
+    let lit_pixels: u64 = 0
+    for y in 0..32u32 {
+        for x in 0..64u32 {
+            let p = fb.get_pixel(x, y)
+            if p.r > 20u8 || p.g > 24u8 || p.b > 30u8 {
+                lit_pixels += 1
+            }
+        }
+    }
+    assert lit_pixels > 40
+
+    assert truncate_text("Extrude Boss", 40, 1u32) == "Ext.."
+    assert truncate_text("Box", 40, 1u32) == "Box"
+}
+
+test "rect geometry helpers and 2d rounded primitives" {
+    let r = Rect.new(10, 20, 100, 50)
+    assert !r.is_empty()
+    assert r.contains(10, 20)
+    assert r.contains(109, 69)
+    assert !r.contains(110, 20)
+    assert !r.contains(10, 70)
+
+    let ins = r.inset(5)
+    assert ins == Rect.new(15, 25, 90, 40)
+    assert r.inset(30).is_empty()
+
+    let (top, rem1) = r.split_top(12)
+    assert top == Rect.new(10, 20, 100, 12)
+    assert rem1 == Rect.new(10, 32, 100, 38)
+    assert top.intersect(rem1).is_empty()
+
+    let (bot, rem2) = rem1.split_bottom(8)
+    assert bot == Rect.new(10, 62, 100, 8)
+    assert rem2 == Rect.new(10, 32, 100, 30)
+    assert bot.intersect(rem2).is_empty()
+
+    let (left, rem3) = rem2.split_left(25)
+    assert left == Rect.new(10, 32, 25, 30)
+    assert rem3 == Rect.new(35, 32, 75, 30)
+
+    let (right, center) = rem3.split_right(20)
+    assert right == Rect.new(90, 32, 20, 30)
+    assert center == Rect.new(35, 32, 55, 30)
+
+    // Verify rounded rectangle corners remain background while center fills solidly.
+    let fb = bc_render.Framebuffer.new(80u32, 60u32)
+    let bg = bc_color.Rgba8 { r: 10u8, g: 10u8, b: 10u8, a: 255u8 }
+    let fill = bc_color.Rgba8 { r: 60u8, g: 140u8, b: 240u8, a: 255u8 }
+    let border = bc_color.Rgba8 { r: 250u8, g: 250u8, b: 250u8, a: 255u8 }
+    fill_rect(mut fb, Rect.new(0, 0, 80, 60), bg)
+    fill_rounded_rect(mut fb, Rect.new(10, 10, 60, 40), 10, fill)
+    stroke_rounded_rect(mut fb, Rect.new(10, 10, 60, 40), 10, 2, border)
+
+    // Outer corner pixel at (10, 10) lies outside radius 10.
+    assert fb.get_pixel(10u32, 10u32) == bg
+    // Center pixel is filled with `fill`.
+    assert fb.get_pixel(40u32, 30u32) == fill
+    // Top straight border pixel is stroked with `border`.
+    assert fb.get_pixel(40u32, 10u32) == border
+
+    // Blit scaling test.
+    let src = bc_render.Framebuffer.new(4u32, 4u32)
+    fill_rect(mut src, Rect.new(0, 0, 4, 4), bc_color.Rgba8 { r: 200u8, g: 50u8, b: 70u8, a: 255u8 })
+    blit_framebuffer(mut fb, Rect.new(2, 2, 8, 8), src)
+    assert fb.get_pixel(5u32, 5u32).r == 200u8
+}
+
+test "view cube renders visible faces and xyz axis triad" {
+    let fb = bc_render.Framebuffer.new(120u32, 120u32)
+    let theme = bc_color.CadTheme.dark()
+    fill_rect(mut fb, Rect.new(0, 0, 120, 120), bc_color.to_rgba8(theme.vp_bg_top))
+    let cam = bc_render.Camera.iso()
+    let vc = Rect.new(16, 16, 88, 88)
+    draw_view_cube(mut fb, vc, cam, theme)
+
+    // Isometric camera shows three cube faces: Front, Right, and Top.
+    let faces = view_cube_face_hits(vc, cam)
+    assert faces.len() == 3
+
+    let changed: u64 = 0
+    let bg = bc_color.to_rgba8(theme.vp_bg_top)
+    for y in 16..104u32 {
+        for x in 16..104u32 {
+            if fb.get_pixel(x, y) != bg {
+                changed += 1
+            }
+        }
+    }
+    assert changed > 1500
+}
+
+test "layout regions satisfy non overlap and exact partition invariants" {
+    let sizes: [(u32, u32); 5] = [
+        (1280u32, 720u32),
+        (1920u32, 1080u32),
+        (800u32, 600u32),
+        (420u32, 320u32),
+        (240u32, 160u32),
+    ]
+    for si in 0..5u64 {
+        let (w, h) = sizes[si]
+        let model = make_sample_model(.Dark, false)
+        let (t, r, b, v, ins, tl, st) = compute_layout(w, h, model)
+        let rects: [Rect; 7] = [t, r, b, v, ins, tl, st]
+        let full = Rect.new(0, 0, w.to_i32(), h.to_i32())
+
+        let area_sum: i64 = 0
+        for i in 0..7u64 {
+            let ri = rects[i]
+            assert ri.w >= 0 && ri.h >= 0
+            if !ri.is_empty() {
+                assert ri.x >= full.x && ri.y >= full.y
+                assert ri.right() <= full.right() && ri.bottom() <= full.bottom()
+            }
+            area_sum += ri.w.to_i64() * ri.h.to_i64()
+            for j in (i + 1)..7u64 {
+                assert ri.intersect(rects[j]).is_empty()
+            }
+        }
+        assert area_sum == w.to_i64() * h.to_i64()
+        assert !v.is_empty()
+    }
+
+    // Hiding browser and inspector gives full width to viewport.
+    let collapsed = make_sample_model(.Dark, false)
+    collapsed.show_browser = false
+    collapsed.show_inspector = false
+    collapsed.show_params = false
+    collapsed.show_assistant = false
+    let layout = compute_layout_struct(1280u32, 720u32, collapsed)
+    assert layout.browser_panel.is_empty()
+    assert layout.inspector_panel.is_empty()
+    assert layout.viewport_rect.w == 1280
+}
+
+test "full 1280x720 cad ide renders dark light and palette frames to valid png" {
+    let cam = bc_render.Camera.iso()
+
+    // Dark theme frame.
+    let dark_model = make_sample_model(.Dark, false)
+    let dark_theme = bc_color.CadTheme.dark()
+    let dark_fb = bc_render.Framebuffer.new(1280u32, 720u32)
+    let dark_vp = make_sample_viewport_fb(640u32, 480u32, dark_theme)
+    let dark_frame = paint_cad_ide(mut dark_fb, dark_vp, cam, dark_model, 640, 360)
+    assert !dark_frame.viewport_rect.is_empty()
+    assert dark_frame.hits.len() > 25
+    let dark_png = dark_fb.to_png()
+    assert_valid_png(dark_png.view_of(), 1280u32, 720u32)
+    assert dark_png.len() > 4000
+
+    // Light theme frame.
+    let light_model = make_sample_model(.Light, false)
+    let light_theme = bc_color.CadTheme.light()
+    let light_fb = bc_render.Framebuffer.new(1280u32, 720u32)
+    let light_vp = make_sample_viewport_fb(640u32, 480u32, light_theme)
+    let light_frame = paint_cad_ide(mut light_fb, light_vp, cam, light_model, 640, 360)
+    assert light_frame.viewport_rect == dark_frame.viewport_rect
+    let light_png = light_fb.to_png()
+    assert_valid_png(light_png.view_of(), 1280u32, 720u32)
+
+    let theme_diff = bc_render.compare_images(dark_fb, light_fb)
+    assert theme_diff.diff_pixel_fraction > 0.85
+
+    // Command Palette open frame.
+    let pal_model = make_sample_model(.Dark, true)
+    let pal_fb = bc_render.Framebuffer.new(1280u32, 720u32)
+    let pal_frame = paint_cad_ide(mut pal_fb, dark_vp, cam, pal_model, 640, 260)
+    assert pal_frame.hits.len() > dark_frame.hits.len()
+    let pal_png = pal_fb.to_png()
+    assert_valid_png(pal_png.view_of(), 1280u32, 720u32)
+
+    let pal_diff = bc_render.compare_images(dark_fb, pal_fb)
+    assert pal_diff.diff_pixel_fraction > 0.50
+}
+
+test "hit testing resolves tabs workspaces ribbon browser timeline viewport viewcube and palette" {
+    let cam = bc_render.Camera.iso()
+    let model = make_sample_model(.Dark, false)
+    let theme = bc_color.CadTheme.dark()
+    let fb = bc_render.Framebuffer.new(1280u32, 720u32)
+    let vp = make_sample_viewport_fb(320u32, 240u32, theme)
+    let frame = paint_cad_ide(mut fb, vp, cam, model, -1, -1)
+
+    let found_tab = false
+    let found_new_tab = false
+    let found_ws = false
+    let found_cmd = false
+    let found_browser_sel = false
+    let found_browser_vis = false
+    let found_timeline = false
+    let found_theme = false
+    let found_panel = false
+    let found_open_palette = false
+    let found_viewcube = false
+
+    for i in 0..frame.hits.len() {
+        let h = frame.hits[i]
+        let (cx, cy) = rect_center(h.rect)
+        match h.action {
+            .SwitchTab(idx) => {
+                if idx == 1 && hit_test(frame, cx, cy) == .SwitchTab(1) {
+                    found_tab = true
+                }
+            }
+            .NewTab => {
+                if hit_test(frame, cx, cy) == .NewTab {
+                    found_new_tab = true
+                }
+            }
+            .SelectWorkspace(ws) => {
+                if ws == "SKETCH" && hit_test(frame, cx, cy) == .SelectWorkspace("SKETCH") {
+                    found_ws = true
+                }
+            }
+            .RunCommand(id) => {
+                if !id.is_empty() && hit_test(frame, cx, cy) == .RunCommand(id.clone()) {
+                    found_cmd = true
+                }
+            }
+            .SelectBrowserItem(id) => {
+                // Click right side of browser row to avoid the left visibility eye toggle.
+                let rx = h.rect.right() - 12
+                if id == "body_1" && hit_test(frame, rx, cy) == .SelectBrowserItem("body_1") {
+                    found_browser_sel = true
+                }
+            }
+            .ToggleBrowserVisibility(id) => {
+                if id == "body_1" && hit_test(frame, cx, cy) == .ToggleBrowserVisibility("body_1") {
+                    found_browser_vis = true
+                }
+            }
+            .SelectTimelineFeature(fid) => {
+                if fid == 2 && hit_test(frame, cx, cy) == .SelectTimelineFeature(2) {
+                    found_timeline = true
+                }
+            }
+            .ToggleTheme => {
+                if hit_test(frame, cx, cy) == .ToggleTheme {
+                    found_theme = true
+                }
+            }
+            .TogglePanel(name) => {
+                if name == "browser" && hit_test(frame, cx, cy) == .TogglePanel("browser") {
+                    found_panel = true
+                }
+            }
+            .OpenPalette => {
+                if hit_test(frame, cx, cy) == .OpenPalette {
+                    found_open_palette = true
+                }
+            }
+            .ClickViewCube(_) => {
+                if hit_test(frame, cx, cy) is .ClickViewCube(_) {
+                    found_viewcube = true
+                }
+            }
+            _ => {}
+        }
+    }
+
+    assert found_tab
+    assert found_new_tab
+    assert found_ws
+    assert found_cmd
+    assert found_browser_sel
+    assert found_browser_vis
+    assert found_timeline
+    assert found_theme
+    assert found_panel
+    assert found_open_palette
+    assert found_viewcube
+
+    // Center of viewport hits viewport orbit target.
+    let (vcx, vcy) = rect_center(frame.viewport_rect)
+    assert hit_test(frame, vcx, vcy) is .OrbitDrag { .. }
+
+    // ViewCube bounding box center hits ViewCube directly.
+    let vc_box = view_cube_rect(frame.viewport_rect)
+    let (cubex, cubey) = rect_center(vc_box)
+    assert hit_test(frame, cubex, cubey) is .ClickViewCube(_)
+
+    // Out-of-bounds coordinates return None.
+    assert hit_test(frame, -10, -10) == .None
+    assert hit_test(frame, 2000, 2000) == .None
+
+    // Open Command Palette intercepts backdrop clicks with ClosePalette and hits command rows.
+    let pal_model = make_sample_model(.Dark, true)
+    let pal_fb = bc_render.Framebuffer.new(1280u32, 720u32)
+    let pal_frame = paint_cad_ide(mut pal_fb, vp, cam, pal_model, -1, -1)
+    assert hit_test(pal_frame, 10, 10) == .ClosePalette
+
+    let found_pal_cmd = false
+    for i in 0..pal_frame.hits.len() {
+        let h = pal_frame.hits[i]
+        if h.action is .RunCommand(cmd_id) {
+            let (cx, cy) = rect_center(h.rect)
+            if hit_test(pal_frame, cx, cy) == .RunCommand(cmd_id.clone()) {
+                found_pal_cmd = true
+            }
+        }
+    }
+    assert found_pal_cmd
+}
+
+test "line primitives stroke rect fallback viewport hover tooltip and nav bar" {
+    // Verify draw_hline, draw_vline, and stroke_rect exact pixels.
+    let fb = bc_render.Framebuffer.new(32u32, 32u32)
+    let red = bc_color.Rgba8 { r: 220u8, g: 40u8, b: 40u8, a: 255u8 }
+    let green = bc_color.Rgba8 { r: 40u8, g: 200u8, b: 60u8, a: 255u8 }
+    let blue = bc_color.Rgba8 { r: 40u8, g: 120u8, b: 240u8, a: 255u8 }
+    draw_hline(mut fb, 4, 6, 10, red)
+    draw_vline(mut fb, 8, 2, 12, green)
+    stroke_rect(mut fb, Rect.new(16, 16, 10, 10), 2, blue)
+
+    assert fb.get_pixel(4u32, 6u32) == red
+    assert fb.get_pixel(13u32, 6u32) == red
+    assert fb.get_pixel(8u32, 2u32) == green
+    assert fb.get_pixel(8u32, 13u32) == green
+    assert fb.get_pixel(16u32, 16u32) == blue
+    assert fb.get_pixel(21u32, 21u32).a == 0u8
+
+    // Empty viewport_fb triggers gradient + CAD grid fallback cleanly.
+    let model = make_sample_model(.Dark, false)
+    let cam = bc_render.Camera.iso()
+    let ide_fb = bc_render.Framebuffer.new(1280u32, 720u32)
+    let empty_vp = bc_render.Framebuffer.new(0u32, 0u32)
+    let frame0 = paint_cad_ide(mut ide_fb, empty_vp, cam, model, -1, -1)
+
+    // Verify floating viewport navigation bar buttons resolve properly.
+    let found_fit = false
+    let found_wire = false
+    let found_shaded = false
+    let fit_x = 0
+    let fit_y = 0
+    for i in 0..frame0.hits.len() {
+        let h = frame0.hits[i]
+        let (cx, cy) = rect_center(h.rect)
+        if h.action == .RunCommand("view.fit") && hit_test(frame0, cx, cy) == .RunCommand("view.fit") {
+            found_fit = true
+            fit_x = cx
+            fit_y = cy
+        }
+        if h.action == .RunCommand("view.wireframe") && hit_test(frame0, cx, cy) == .RunCommand("view.wireframe") {
+            found_wire = true
+        }
+        if h.action == .RunCommand("view.shaded") && hit_test(frame0, cx, cy) == .RunCommand("view.shaded") {
+            found_shaded = true
+        }
+    }
+    assert found_fit
+    assert found_wire
+    assert found_shaded
+
+    // Hovering the Fit button populates hovered_tooltip.
+    let frame_hover = paint_cad_ide(mut ide_fb, empty_vp, cam, model, fit_x, fit_y)
+    assert frame_hover.hovered_tooltip == "Fit model to viewport"
+
+    // Zero-sized framebuffer does not fail or produce non-empty viewport.
+    let zero_fb = bc_render.Framebuffer.new(0u32, 0u32)
+    let zero_frame = paint_cad_ide(mut zero_fb, empty_vp, cam, model, 0, 0)
+    assert zero_frame.viewport_rect.is_empty()
+}
+

@@ -19,5 +19,7 @@ Workspace {
         "pkg/bc_features"
         "pkg/bc_io_cad"
         "pkg/bc_doc"
+        "pkg/bc_ui_kit"
+        "pkg/bc_engine"
     ]
 }

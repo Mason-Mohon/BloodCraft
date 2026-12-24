@@ -1,0 +1,333 @@
+/// Atomic batch execution (with parameter coalescing), sandboxed CAD scripting via
+/// `bc_script.CommandDispatch`, and non-mutating parameter perturbation checks.
+namespace bc_engine
+
+/// Single step in an atomic batch command execution.
+pub struct BatchStep {
+    pub command: str
+    pub params_json: str
+}
+
+/// Summary reply returned by `execute_batch`.
+pub struct BatchReply {
+    pub ok: bool
+    pub completed: u64
+    pub results: Vec<CommandReply>
+    pub failed_step: Option<u64>
+    pub error: Option<str>
+}
+
+priv fn capture_tab_backup(s: Session, tidx: u64) -> DocTab {
+    s.tabs[tidx].clone()
+}
+
+priv fn restore_tab_backup(mut s: Session, tidx: u64, move backup: DocTab) {
+    if tidx < s.tabs.len() {
+        s.tabs[tidx] = move backup
+    }
+}
+
+/// Options controlling `execute_batch` parameter coalescing and delta reporting.
+@derive(Copy, Eq, Show)
+pub struct BatchOptions {
+    pub coalesce_parameters: bool = true
+    pub with_delta: bool = false
+}
+
+/// Default `BatchOptions` (coalesce consecutive `parameters.change` steps, no per-step delta).
+pub fn BatchOptions.default() -> BatchOptions {
+    BatchOptions { coalesce_parameters: true, with_delta: false }
+}
+
+/// Executes `steps` atomically against `s`.
+///
+/// When `opts.coalesce_parameters` is `true`, consecutive `parameters.change` steps are applied
+/// together in a single `ParamTable.set_batch` + single geometric rebuild.
+/// On any step failure, the active tab is atomically rolled back to its pre-batch state.
+pub fn execute_batch(
+    mut s: Session,
+    steps: [BatchStep],
+    options: BatchOptions,
+) -> BatchReply {
+    let coalesce_parameters = options.coalesce_parameters
+    let with_delta = options.with_delta
+    let tidx = ensure_active_tab(mut s)
+    let backup = capture_tab_backup(s, tidx)
+    let hist_len = s.command_history.len()
+    let log_len = s.step_log.len()
+
+    let results: Vec<CommandReply> = Vec.with_capacity(steps.len())
+    let i: u64 = 0
+    while i < steps.len() {
+        // Coalesce consecutive `parameters.change` steps into one atomic DAG update + rebuild.
+        if coalesce_parameters && steps[i].command == "parameters.change" {
+            let run_end = i
+            while run_end < steps.len() && steps[run_end].command == "parameters.change" {
+                run_end += 1
+            }
+            if run_end - i > 1 {
+                let updates: Vec<(str, str)> = Vec.with_capacity(run_end - i)
+                let snap_before: Option<StepSnapshot> = if with_delta {
+                    .Some(capture_step_snapshot(s))
+                } else {
+                    .None
+                }
+                let parse_failed: Option<(u64, str)> = .None
+                for k in i..run_end {
+                    match try parse_params(steps[k].params_json) {
+                        .Ok(cur) => {
+                            let pname = param_str(cur, "name", "")
+                            let expr = param_opt_expr(cur, "expression")
+                                ?? param_opt_expr(cur, "value")
+                                ?? param_expr(cur, "expr", "")
+                            updates.push((pname, expr))
+                        }
+                        .Err(e) => {
+                            parse_failed = .Some((k, e.message))
+                            break
+                        }
+                    }
+                }
+                if parse_failed is .Some((fail_idx, err_msg)) {
+                    restore_tab_backup(mut s, tidx, move backup)
+                    s.command_history.truncate(hist_len)
+                    s.step_log.truncate(log_len)
+                    return BatchReply {
+                        ok: false
+                        completed: results.len()
+                        results
+                        failed_step: .Some(fail_idx)
+                        error: .Some(err_msg)
+                    }
+                }
+                let snap_doc = s.tabs[tidx].doc.snapshot()
+                match try s.tabs[tidx].doc.params.set_batch(updates) {
+                    .Ok(_) => {
+                        bc_doc.push_undo(mut s.tabs[tidx].doc)
+                        s.tabs[tidx].doc.dirty = true
+                        let rep = bc_doc.rebuild(mut s.tabs[tidx].doc)
+                        let delta_opt: Option<StepDelta> = match snap_before {
+                            .Some(b) => .Some(compute_step_delta(b, capture_step_snapshot(s)))
+                            .None => .None
+                        }
+                        for k in i..run_end {
+                            let pname = updates[k - i].0
+                            let pexpr = updates[k - i].1
+                            let pval: f64 = match try s.tabs[tidx].doc.params.get_value(pname) {
+                                .Ok(v) => v
+                                .Err(_) => 0.0
+                            }
+                            let rjson = ok_json("\"name\":\"$pname\",\"expression\":\"$pexpr\",\"value\":$pval,\"coalesced\":true,\"volume\":${rep.total_volume_mm3}")
+                            s.command_history.push((steps[k].command.clone(), steps[k].params_json.clone()))
+                            results.push(CommandReply {
+                                ok: true
+                                command: steps[k].command.clone()
+                                result_json: rjson
+                                error: .None
+                                delta: if k + 1 == run_end { delta_opt.clone() } else { .None }
+                            })
+                        }
+                        i = run_end
+                        continue
+                    }
+                    .Err(e) => {
+                        let _ = snap_doc
+                        restore_tab_backup(mut s, tidx, move backup)
+                        s.command_history.truncate(hist_len)
+                        s.step_log.truncate(log_len)
+                        return BatchReply {
+                            ok: false
+                            completed: results.len()
+                            results
+                            failed_step: .Some(i)
+                            error: .Some(e.message)
+                        }
+                    }
+                }
+            }
+        }
+
+        let reply = execute(mut s, steps[i].command, steps[i].params_json, with_delta)
+        let ok = reply.ok
+        let err_opt = reply.error.clone()
+        results.push(move reply)
+        if !ok {
+            restore_tab_backup(mut s, tidx, move backup)
+            s.command_history.truncate(hist_len)
+            s.step_log.truncate(log_len)
+            return BatchReply {
+                ok: false
+                completed: i
+                results
+                failed_step: .Some(i)
+                error: err_opt
+            }
+        }
+        i += 1
+    }
+
+    BatchReply {
+        ok: true
+        completed: steps.len()
+        results
+        failed_step: .None
+        error: .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sandboxed TypeScript-Like CAD Scripting (`bc_script` Integration)
+// ---------------------------------------------------------------------------
+
+priv struct LiveScriptState {
+    priv session: Session
+}
+
+priv fn live_script_exec(
+    state: view Shared<Mutex<LiveScriptState>>,
+    cmd_id: str,
+    params_json: str,
+) -> str {
+    state.with_mutex { mut st =>
+        let reply = execute(mut st.session, cmd_id, params_json, false)
+        reply.result_json
+    }
+}
+
+priv fn live_script_measure(
+    state: view Shared<Mutex<LiveScriptState>>,
+    body_opt: Option<str>,
+) -> str {
+    state.with_mutex { st =>
+        measure_json(st.session, body_opt)
+    }
+}
+
+priv layer EngineScriptDispatch(move state: Shared<Mutex<LiveScriptState>>): bc_script.CommandDispatch {
+    fn exec(cmd_id: str, params_json: str) -> str fails { bc_script.ScriptError } {
+        live_script_exec(state, cmd_id, params_json)
+    }
+    fn measure(body_opt: Option<str>) -> str fails { bc_script.ScriptError } {
+        live_script_measure(state, body_opt)
+    }
+}
+
+/// Runs a BloodCraft CAD script against `s` using `bc_script.run` and a live
+/// `bc_script.CommandDispatch` layer. Atomically rolls back `s` on any script error
+/// or failed `{expect}` assertion.
+pub fn run_cad_script(mut s: Session, source: str, limits: bc_script.ScriptLimits) -> CommandReply {
+    let _ = ensure_active_tab(mut s)
+    let snap_before = capture_step_snapshot(s)
+    let staged = Shared.new_mutex(LiveScriptState { session: s.clone() })
+    let staged_reader = staged.share()
+    defer Shared.release_mutex(move staged_reader)
+
+    let run_res: Result<bc_script.ScriptResult, bc_script.ScriptError> = provide {
+        EngineScriptDispatch(move staged)
+    } {
+        try bc_script.run(source, limits)
+    }
+
+    match run_res {
+        .Ok(sr) => {
+            // Commit updated session state from sandbox
+            let updated: Session = staged_reader.with_mutex { st => st.session.clone() }
+            s = move updated
+            let delta = compute_step_delta(snap_before, capture_step_snapshot(s))
+            let out = std.bytes.Bytes.with_capacity(256)
+            out.push_str("{\"ok\":true,\"commands_run\":")
+            out.push_u64(sr.commands_run)
+            out.push_str(",\"steps\":")
+            out.push_u64(sr.steps)
+            out.push_str(",\"value\":")
+            out.push_str(bc_script.to_json(sr.value))
+            out.push_str(",\"logs\":")
+            push_str_list_json(mut out, sr.logs.view_of())
+            out.push_str(",\"delta\":")
+            out.push_str(step_delta_to_json(delta))
+            out.push_byte('}')
+            CommandReply {
+                ok: true
+                command: "run_script"
+                result_json: out.into_str_lossy()
+                error: .None
+                delta: .Some(delta)
+            }
+        }
+        .Err(err) => {
+            // Original `s` is untouched — guaranteed atomic rollback!
+            let msg = "script error at ${err.line}:${err.col}: ${err.message}"
+            CommandReply {
+                ok: false
+                command: "run_script"
+                result_json: err_json("script_error", msg)
+                error: .Some(msg)
+                delta: .None
+            }
+        }
+    }
+}
+
+/// Perturbs parameters using `overrides`, rebuilds and measures the resulting design,
+/// then restores the original document cleanly (zero persistent side effects).
+pub fn check_parameters_json(mut s: Session, overrides: Vec<(str, str)>) -> str {
+    let tidx = ensure_active_tab(mut s)
+    let backup = capture_tab_backup(s, tidx)
+
+    let failed_msg: Option<str> = .None
+    if !overrides.is_empty() {
+        let existing_updates: Vec<(str, str)> = []
+        for i in 0..overrides.len() {
+            let (pname, pexpr) = overrides[i]
+            if s.tabs[tidx].doc.params.contains(pname) {
+                existing_updates.push((pname.clone(), pexpr.clone()))
+            } else {
+                let dim = infer_param_dim(s.tabs[tidx].doc, pexpr, .None)
+                if (try s.tabs[tidx].doc.params.add(pname, pexpr, dim, "")) is .Err(e) {
+                    failed_msg = .Some("override `$pname`: ${e.message}")
+                    break
+                }
+            }
+        }
+        if failed_msg.is_none() && !existing_updates.is_empty() {
+            if (try s.tabs[tidx].doc.params.set_batch(existing_updates)) is .Err(e) {
+                failed_msg = .Some(e.message)
+            }
+        }
+    }
+
+    if failed_msg is .Some(msg) {
+        restore_tab_backup(mut s, tidx, move backup)
+        return err_json("param_check_failed", msg)
+    }
+
+    let rep = bc_doc.rebuild(mut s.tabs[tidx].doc)
+    let mjson = measure_json(s, .None)
+    let out = std.bytes.Bytes.with_capacity(mjson.len() + 256)
+    out.push_str("{\"ok\":")
+    push_bool_json(mut out, rep.features_failed == 0)
+    out.push_str(",\"features_evaluated\":")
+    out.push_u64(rep.features_evaluated)
+    out.push_str(",\"features_failed\":")
+    out.push_u64(rep.features_failed)
+    out.push_str(",\"body_count\":")
+    out.push_u64(rep.body_count)
+    out.push_str(",\"total_volume_mm3\":")
+    push_f64_json(mut out, rep.total_volume_mm3)
+    out.push_str(",\"errors\":[")
+    for i in 0..rep.errors.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"feature_id\":")
+        out.push_u64(rep.errors[i].0)
+        out.push_str(",\"message\":")
+        push_json_str(mut out, rep.errors[i].1)
+        out.push_byte('}')
+    }
+    out.push_str("],\"measure\":")
+    out.push_str(mjson)
+    out.push_byte('}')
+
+    // Always restore original document state cleanly!
+    restore_tab_backup(mut s, tidx, move backup)
+    out.into_str_lossy()
+}

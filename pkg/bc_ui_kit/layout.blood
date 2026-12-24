@@ -1,0 +1,1346 @@
+/// SolidCraft-parity desktop CAD IDE layout engine, widget chrome painter, and hit-tester.
+namespace bc_ui_kit
+
+/// One row in the left CAD feature browser tree.
+pub struct BrowserItem {
+    pub id: str
+    pub label: str
+    pub kind: str
+    pub depth: u32
+    pub visible: bool
+    pub selected: bool
+}
+
+/// One feature chip in the bottom parametric timeline strip.
+pub struct TimelineItem {
+    pub id: u64
+    pub label: str
+    pub kind: str
+    pub suppressed: bool
+    pub failed: bool
+    pub rolled_back: bool
+}
+
+/// One row in the right-side parametric expressions table.
+pub struct ParamRow {
+    pub name: str
+    pub expr: str
+    pub value_text: str
+}
+
+/// Complete immutable UI state model rendered into a CAD workbench frame.
+pub struct CadUiModel {
+    pub app_title: str
+    pub tabs: Vec<str>
+    pub active_tab: u64
+    pub workspaces: Vec<str>
+    pub active_workspace: str
+    pub ribbon_commands: Vec<bc_catalog.CommandMeta>
+    pub browser_items: Vec<BrowserItem>
+    pub timeline_items: Vec<TimelineItem>
+    pub params: Vec<ParamRow>
+    pub selected_summary: str
+    pub status_left: str
+    pub status_right: str
+    pub assistant_lines: Vec<str>
+    pub palette_open: bool
+    pub palette_query: str
+    pub palette_hits: Vec<bc_catalog.CommandMeta>
+    pub show_browser: bool
+    pub show_inspector: bool
+    pub show_assistant: bool
+    pub show_params: bool
+    pub display_mode_label: str
+    pub theme_kind: bc_color.ThemeKind
+}
+
+/// Interactive action emitted when a user clicks or drags a UI element.
+@derive(Eq, Show)
+pub enum UiAction {
+    None
+    SwitchTab(u64)
+    NewTab
+    SelectWorkspace(str)
+    RunCommand(str)
+    SelectBrowserItem(str)
+    ToggleBrowserVisibility(str)
+    SelectTimelineFeature(u64)
+    OrbitDrag { dx: f64, dy: f64 }
+    PanDrag { dx: f64, dy: f64 }
+    ZoomWheel { delta: f64 }
+    ClickViewCube(str)
+    ToggleTheme
+    TogglePanel(str)
+    OpenPalette
+    ClosePalette
+    SubmitCommandInput(str)
+}
+
+/// One interactive hit-test region produced while painting a frame.
+pub struct HitTarget {
+    pub rect: Rect
+    pub action: UiAction
+    pub tooltip: str
+}
+
+/// Computed layout rectangles for the seven main CAD IDE regions.
+@derive(Eq, Show)
+pub struct CadUiLayout {
+    pub title_bar: Rect
+    pub ribbon_bar: Rect
+    pub browser_panel: Rect
+    pub viewport_rect: Rect
+    pub inspector_panel: Rect
+    pub timeline_bar: Rect
+    pub status_bar: Rect
+}
+
+/// Output frame metadata returned by `paint_cad_ide`.
+pub struct CadUiFrame {
+    pub viewport_rect: Rect
+    pub hits: Vec<HitTarget>
+    pub hovered_tooltip: str
+}
+
+/// Returns the ten default SolidCraft workspace tabs.
+pub fn default_workspaces() -> Vec<str> {
+    [
+        "SOLID",
+        "SKETCH",
+        "SURFACE",
+        "SHEET METAL",
+        "PLASTIC",
+        "WELDMENT",
+        "ASSEMBLY",
+        "DRAWING",
+        "RENDER",
+        "CAM",
+    ]
+}
+
+/// Computes the ViewCube bounding rectangle inside `viewport_rect`.
+pub fn view_cube_rect(viewport_rect: Rect) -> Rect {
+    if viewport_rect.w < 110 || viewport_rect.h < 110 {
+        return Rect.empty()
+    }
+    let size = 88
+    let pad = 12
+    Rect.new(viewport_rect.right() - size - pad, viewport_rect.y + pad, size, size)
+}
+
+/// Computes non-overlapping IDE rectangles `(title_bar, ribbon_bar, browser_panel, viewport_rect, inspector_panel, timeline_bar, status_bar)`.
+pub fn compute_layout(
+    width: u32,
+    height: u32,
+    model: CadUiModel,
+) -> (Rect, Rect, Rect, Rect, Rect, Rect, Rect) {
+    let root = Rect.new(0, 0, width.to_i32(), height.to_i32())
+    if root.is_empty() {
+        let e = Rect.empty()
+        return (e, e, e, e, e, e, e)
+    }
+
+    // Scale chrome heights down gracefully on compact windows.
+    let title_h = if root.h >= 240 { 34 } else { root.h / 8 }
+    let ribbon_h = if root.h >= 300 { 74 } else if root.h >= 180 { 52 } else { 0 }
+    let status_h = if root.h >= 200 { 24 } else { 0 }
+    let timeline_h = if root.h >= 260 { 40 } else { 0 }
+
+    let (title_bar, rest_after_title) = root.split_top(title_h)
+    let (ribbon_bar, rest_after_ribbon) = rest_after_title.split_top(ribbon_h)
+    let (status_bar, rest_above_status) = rest_after_ribbon.split_bottom(status_h)
+    let (timeline_bar, middle) = rest_above_status.split_bottom(timeline_h)
+
+    let has_right = model.show_inspector || model.show_params || model.show_assistant
+    let want_browser: i32 = if model.show_browser { 232 } else { 0 }
+    let want_inspector: i32 = if has_right { 272 } else { 0 }
+    let max_side: i32 = middle.w / 2
+    let total_want: i32 = want_browser + want_inspector
+
+    let (browser_w, inspector_w) = if total_want <= max_side {
+        (want_browser, want_inspector)
+    } else if total_want == 0 {
+        (0i32, 0i32)
+    } else {
+        let bw: i32 = (want_browser * max_side) / total_want
+        let iw: i32 = max_side - bw
+        (bw, iw)
+    }
+
+    let (browser_panel, rest_after_browser) = middle.split_left(browser_w)
+    let (inspector_panel, viewport_rect) = rest_after_browser.split_right(inspector_w)
+
+    (title_bar, ribbon_bar, browser_panel, viewport_rect, inspector_panel, timeline_bar, status_bar)
+}
+
+/// Computes the seven CAD IDE layout regions as a named struct.
+pub fn compute_layout_struct(width: u32, height: u32, model: CadUiModel) -> CadUiLayout {
+    let (title_bar, ribbon_bar, browser_panel, viewport_rect, inspector_panel, timeline_bar, status_bar) =
+        compute_layout(width, height, model)
+    CadUiLayout {
+        title_bar
+        ribbon_bar
+        browser_panel
+        viewport_rect
+        inspector_panel
+        timeline_bar
+        status_bar
+    }
+}
+
+/// Returns `c` with its alpha channel replaced by `a`.
+priv fn with_alpha(c: bc_color.Rgba8, a: u8) -> bc_color.Rgba8 {
+    bc_color.Rgba8 { r: c.r, g: c.g, b: c.b, a }
+}
+
+/// Blends two normalized colors in sRGB space and quantizes to `Rgba8`.
+priv fn mix_rgba8(a: bc_color.Rgba, b: bc_color.Rgba, t: f32) -> bc_color.Rgba8 {
+    bc_color.to_rgba8(bc_color.lerp(a, b, t))
+}
+
+/// Appends a non-empty hit target to `hits`.
+priv fn push_hit(mut hits: Vec<HitTarget>, rect: Rect, action: UiAction, tooltip: str) {
+    if rect.is_empty() { return }
+    hits.push(HitTarget { rect, action: action.clone(), tooltip: tooltip.clone() })
+}
+
+/// Draws single-line text vertically centered inside `r`.
+priv fn draw_label_vcenter(
+    mut fb: bc_render.Framebuffer,
+    r: Rect,
+    x: i32,
+    text: str,
+    color: bc_color.Rgba8,
+) {
+    let ty = r.y + (r.h - FONT_H.to_i32()) / 2
+    draw_text_clipped(mut fb, r, x, ty, text, color, 1u32)
+}
+
+/// Draws single-line text centered horizontally and vertically inside `r`.
+priv fn draw_label_center(
+    mut fb: bc_render.Framebuffer,
+    r: Rect,
+    text: str,
+    color: bc_color.Rgba8,
+) {
+    let clipped = truncate_text(text, r.w - 4, 1u32)
+    let (tw, _) = measure_text(clipped, 1u32)
+    let tx = r.x + (r.w - tw.to_i32()) / 2
+    let ty = r.y + (r.h - FONT_H.to_i32()) / 2
+    draw_text_clipped(mut fb, r, tx, ty, clipped, color, 1u32)
+}
+
+/// Paints a rounded pill button and registers its hit target.
+priv fn paint_pill_button(
+    mut fb: bc_render.Framebuffer,
+    mut hits: Vec<HitTarget>,
+    rect: Rect,
+    label: str,
+    active: bool,
+    mouse_x: i32,
+    mouse_y: i32,
+    theme: bc_color.CadTheme,
+    action: UiAction,
+    tooltip: str,
+) {
+    if rect.is_empty() { return }
+    let hovered = rect.contains(mouse_x, mouse_y)
+    let bg = if active {
+        mix_rgba8(theme.bg_elevated, theme.accent, 0.25)
+    } else if hovered {
+        mix_rgba8(theme.bg_elevated, theme.accent, 0.14)
+    } else {
+        bc_color.to_rgba8(theme.bg_elevated)
+    }
+    let border = if active || hovered {
+        bc_color.to_rgba8(theme.accent)
+    } else {
+        bc_color.to_rgba8(theme.border)
+    }
+    let fg = if active {
+        bc_color.to_rgba8(theme.text_primary)
+    } else {
+        bc_color.to_rgba8(theme.text_secondary)
+    }
+    fill_rounded_rect(mut fb, rect, 4, bg)
+    stroke_rounded_rect(mut fb, rect, 4, 1, border)
+    draw_label_center(mut fb, rect, label, fg)
+    push_hit(mut hits, rect, action, tooltip)
+}
+
+/// Paints the top title bar with app badge, document tabs, theme switch, and panel toggles.
+priv fn paint_title_bar(
+    mut fb: bc_render.Framebuffer,
+    mut hits: Vec<HitTarget>,
+    bar: Rect,
+    model: CadUiModel,
+    mouse_x: i32,
+    mouse_y: i32,
+    theme: bc_color.CadTheme,
+) {
+    if bar.is_empty() { return }
+    fill_rect(mut fb, bar, bc_color.to_rgba8(theme.bg_window))
+    draw_hline(mut fb, bar.x, bar.bottom() - 1, bar.w, bc_color.to_rgba8(theme.border))
+
+    let accent = bc_color.to_rgba8(theme.accent)
+    let text_pri = bc_color.to_rgba8(theme.text_primary)
+    let text_sec = bc_color.to_rgba8(theme.text_secondary)
+    let border = bc_color.to_rgba8(theme.border)
+
+    // Reserve right-side utility controls from right to left.
+    let rx = bar.right() - 8
+    let py = bar.y + 5
+    let ph = if bar.h > 10 { bar.h - 10 } else { bar.h }
+
+    let theme_label = if model.theme_kind == .Dark { "Light" } else { "Dark" }
+    let theme_w = 54
+    rx -= theme_w
+    paint_pill_button(
+        mut fb,
+        mut hits,
+        Rect.new(rx, py, theme_w, ph),
+        theme_label,
+        false,
+        mouse_x,
+        mouse_y,
+        theme,
+        .ToggleTheme,
+        "Toggle Dark and Light theme",
+    )
+
+    rx -= 6
+    let pal_w = 58
+    rx -= pal_w
+    paint_pill_button(
+        mut fb,
+        mut hits,
+        Rect.new(rx, py, pal_w, ph),
+        "Cmd+K",
+        model.palette_open,
+        mouse_x,
+        mouse_y,
+        theme,
+        .OpenPalette,
+        "Open Command Palette",
+    )
+
+    rx -= 8
+    let ai_w = 34
+    rx -= ai_w
+    paint_pill_button(
+        mut fb,
+        mut hits,
+        Rect.new(rx, py, ai_w, ph),
+        "AI",
+        model.show_assistant,
+        mouse_x,
+        mouse_y,
+        theme,
+        .TogglePanel("assistant"),
+        "Toggle Assistant panel",
+    )
+
+    rx -= 4
+    let fx_w = 34
+    rx -= fx_w
+    paint_pill_button(
+        mut fb,
+        mut hits,
+        Rect.new(rx, py, fx_w, ph),
+        "fx",
+        model.show_params,
+        mouse_x,
+        mouse_y,
+        theme,
+        .TogglePanel("params"),
+        "Toggle Parameters panel",
+    )
+
+    rx -= 4
+    let insp_w = 46
+    rx -= insp_w
+    paint_pill_button(
+        mut fb,
+        mut hits,
+        Rect.new(rx, py, insp_w, ph),
+        "Insp",
+        model.show_inspector,
+        mouse_x,
+        mouse_y,
+        theme,
+        .TogglePanel("inspector"),
+        "Toggle Inspector panel",
+    )
+
+    rx -= 4
+    let tree_w = 46
+    rx -= tree_w
+    paint_pill_button(
+        mut fb,
+        mut hits,
+        Rect.new(rx, py, tree_w, ph),
+        "Tree",
+        model.show_browser,
+        mouse_x,
+        mouse_y,
+        theme,
+        .TogglePanel("browser"),
+        "Toggle Browser panel",
+    )
+
+    let tabs_limit = rx - 10
+
+    // Brand badge and title on the left.
+    let cx = bar.x + 10
+    let badge_rect = Rect.new(cx, bar.y + (bar.h - 14) / 2, 14, 14)
+    fill_rounded_rect(mut fb, badge_rect, 3, accent)
+    cx += 20
+
+    let title = if model.app_title.is_empty() { "BloodCraft" } else { model.app_title }
+    let (title_w, _) = measure_text(title, 1u32)
+    let title_box = Rect.new(cx, bar.y, title_w.to_i32() + 4, bar.h)
+    draw_label_vcenter(mut fb, title_box, cx, title, text_pri)
+    cx += title_w.to_i32() + 14
+
+    // Document tabs.
+    let tab_y = bar.y + 4
+    let tab_h = if bar.h > 5 { bar.h - 5 } else { bar.h }
+    for i in 0..model.tabs.len() {
+        if cx + 48 > tabs_limit { break }
+        let label = model.tabs[i]
+        let (lw, _) = measure_text(label, 1u32)
+        let raw_w = lw.to_i32() + 24
+        let tab_w = if raw_w < 72 { 72 } else if raw_w > 160 { 160 } else { raw_w }
+        let avail = tabs_limit - 30 - cx
+        if avail < 40 { break }
+        let final_w = if tab_w > avail { avail } else { tab_w }
+        let tab_rect = Rect.new(cx, tab_y, final_w, tab_h)
+        let is_active = i == model.active_tab
+        let hovered = tab_rect.contains(mouse_x, mouse_y)
+
+        let bg = if is_active {
+            bc_color.to_rgba8(theme.bg_ribbon)
+        } else if hovered {
+            mix_rgba8(theme.bg_window, theme.bg_ribbon, 0.6)
+        } else {
+            bc_color.to_rgba8(theme.bg_window)
+        }
+        fill_rounded_rect(mut fb, tab_rect, 4, bg)
+        if is_active {
+            fill_rect(mut fb, Rect.new(tab_rect.x + 2, tab_rect.y, tab_rect.w - 4, 2), accent)
+            stroke_rect(mut fb, tab_rect, 1, border)
+        }
+        let clipped = truncate_text(label, final_w - 14, 1u32)
+        draw_label_vcenter(
+            mut fb,
+            tab_rect,
+            tab_rect.x + 8,
+            clipped,
+            if is_active { text_pri } else { text_sec },
+        )
+        push_hit(mut hits, tab_rect, .SwitchTab(i), "Switch to tab: $label")
+        cx += final_w + 4
+    }
+
+    // New tab "+" button.
+    if cx + 26 <= tabs_limit {
+        let plus_rect = Rect.new(cx, py, 24, ph)
+        paint_pill_button(
+            mut fb,
+            mut hits,
+            plus_rect,
+            "+",
+            false,
+            mouse_x,
+            mouse_y,
+            theme,
+            .NewTab,
+            "New document tab",
+        )
+    }
+}
+
+/// Paints the workspace switcher strip and command ribbon buttons.
+priv fn paint_ribbon_bar(
+    mut fb: bc_render.Framebuffer,
+    mut hits: Vec<HitTarget>,
+    bar: Rect,
+    model: CadUiModel,
+    mouse_x: i32,
+    mouse_y: i32,
+    theme: bc_color.CadTheme,
+) {
+    if bar.is_empty() { return }
+    let (ws_strip, cmd_strip) = bar.split_top(if bar.h >= 60 { 26 } else { bar.h / 2 })
+
+    let bg_ribbon = bc_color.to_rgba8(theme.bg_ribbon)
+    let border = bc_color.to_rgba8(theme.border)
+    let accent = bc_color.to_rgba8(theme.accent)
+    let text_pri = bc_color.to_rgba8(theme.text_primary)
+    let text_sec = bc_color.to_rgba8(theme.text_secondary)
+    let text_mut = bc_color.to_rgba8(theme.text_muted)
+
+    // Workspace switcher strip.
+    fill_rect(mut fb, ws_strip, bc_color.to_rgba8(theme.bg_panel))
+    draw_hline(mut fb, ws_strip.x, ws_strip.bottom() - 1, ws_strip.w, border)
+
+    let ws_list = if model.workspaces.is_empty() { default_workspaces() } else { model.workspaces.clone() }
+    let wx = ws_strip.x + 10
+    for i in 0..ws_list.len() {
+        let ws = ws_list[i]
+        let (lw, _) = measure_text(ws, 1u32)
+        let w = lw.to_i32() + 18
+        if wx + w > ws_strip.right() - 6 { break }
+        let ws_rect = Rect.new(wx, ws_strip.y + 2, w, ws_strip.h - 3)
+        let is_active = bc_catalog.to_ascii_lower(ws) == bc_catalog.to_ascii_lower(model.active_workspace)
+        let hovered = ws_rect.contains(mouse_x, mouse_y)
+        if is_active {
+            fill_rounded_rect(mut fb, ws_rect, 3, bg_ribbon)
+            fill_rect(mut fb, Rect.new(ws_rect.x + 3, ws_rect.bottom() - 2, ws_rect.w - 6, 2), accent)
+        } else if hovered {
+            fill_rounded_rect(mut fb, ws_rect, 3, mix_rgba8(theme.bg_panel, theme.accent, 0.14))
+        }
+        draw_label_center(mut fb, ws_rect, ws, if is_active { text_pri } else { text_sec })
+        push_hit(mut hits, ws_rect, .SelectWorkspace(ws.clone()), "Switch workspace: $ws")
+        wx += w + 4
+    }
+
+    // Command ribbon buttons.
+    fill_rect(mut fb, cmd_strip, bg_ribbon)
+    draw_hline(mut fb, cmd_strip.x, cmd_strip.bottom() - 1, cmd_strip.w, border)
+
+    let bx = cmd_strip.x + 10
+    let by = cmd_strip.y + 5
+    let bh = if cmd_strip.h > 10 { cmd_strip.h - 10 } else { cmd_strip.h }
+    let prev_panel: str = ""
+
+    for i in 0..model.ribbon_commands.len() {
+        let cmd = model.ribbon_commands[i]
+        if i > 0 && !prev_panel.is_empty() && cmd.panel != prev_panel {
+            if bx + 10 < cmd_strip.right() - 8 {
+                draw_vline(mut fb, bx + 2, by + 2, bh - 4, border)
+                bx += 10
+            }
+        }
+        prev_panel = cmd.panel.clone()
+
+        let (lw, _) = measure_text(cmd.label, 1u32)
+        let btn_w = lw.to_i32() + 30
+        let clamped_w = if btn_w < 68 { 68 } else if btn_w > 136 { 136 } else { btn_w }
+        if bx + clamped_w > cmd_strip.right() - 8 { break }
+
+        let btn_rect = Rect.new(bx, by, clamped_w, bh)
+        let hovered = btn_rect.contains(mouse_x, mouse_y)
+        let bg = if hovered {
+            mix_rgba8(theme.bg_elevated, theme.accent, 0.22)
+        } else {
+            bc_color.to_rgba8(theme.bg_elevated)
+        }
+        fill_rounded_rect(mut fb, btn_rect, 5, bg)
+        stroke_rounded_rect(mut fb, btn_rect, 5, 1, if hovered { accent } else { border })
+
+        // Compact colored icon glyph box.
+        let icon_rect = Rect.new(btn_rect.x + 6, btn_rect.y + (btn_rect.h - 14) / 2, 14, 14)
+        fill_rounded_rect(mut fb, icon_rect, 3, mix_rgba8(theme.bg_panel, theme.accent, 0.35))
+        stroke_rounded_rect(mut fb, icon_rect, 3, 1, accent)
+
+        let text_x = icon_rect.right() + 6
+        let text_max = btn_rect.right() - text_x - 4
+        let lbl = truncate_text(cmd.label, text_max, 1u32)
+        if !cmd.shortcut.is_empty() && bh >= 32 {
+            draw_text_clipped(mut fb, btn_rect, text_x, btn_rect.y + 4, lbl, text_pri, 1u32)
+            draw_text_clipped(
+                mut fb,
+                btn_rect,
+                text_x,
+                btn_rect.y + 18,
+                truncate_text(cmd.shortcut, text_max, 1u32),
+                text_mut,
+                1u32,
+            )
+        } else {
+            draw_label_vcenter(mut fb, btn_rect, text_x, lbl, text_pri)
+        }
+
+        let tip = if cmd.shortcut.is_empty() {
+            cmd.label.clone()
+        } else {
+            "${cmd.label} (${cmd.shortcut})"
+        }
+        push_hit(mut hits, btn_rect, .RunCommand(cmd.id.clone()), tip)
+        bx += clamped_w + 6
+    }
+}
+
+/// Returns a single-character kind glyph for a browser tree item.
+priv fn browser_kind_glyph(kind: str) -> str {
+    let k = bc_catalog.to_ascii_lower(kind)
+    if k.contains("body") || k.contains("solid") { "B" }
+    else if k.contains("sketch") { "S" }
+    else if k.contains("plane") || k.contains("origin") { "P" }
+    else if k.contains("comp") || k.contains("asm") { "C" }
+    else if k.contains("axis") { "A" }
+    else { "N" }
+}
+
+/// Paints the left Browser Tree panel with hierarchy indentation and visibility toggles.
+priv fn paint_browser_panel(
+    mut fb: bc_render.Framebuffer,
+    mut hits: Vec<HitTarget>,
+    panel: Rect,
+    model: CadUiModel,
+    mouse_x: i32,
+    mouse_y: i32,
+    theme: bc_color.CadTheme,
+) {
+    if panel.is_empty() { return }
+    let border = bc_color.to_rgba8(theme.border)
+    let text_pri = bc_color.to_rgba8(theme.text_primary)
+    let text_sec = bc_color.to_rgba8(theme.text_secondary)
+    let text_mut = bc_color.to_rgba8(theme.text_muted)
+    let accent = bc_color.to_rgba8(theme.accent)
+
+    fill_rect(mut fb, panel, bc_color.to_rgba8(theme.bg_panel))
+    draw_vline(mut fb, panel.right() - 1, panel.y, panel.h, border)
+
+    let (header, body) = panel.split_top(26)
+    fill_rect(mut fb, header, bc_color.to_rgba8(theme.bg_ribbon))
+    draw_hline(mut fb, header.x, header.bottom() - 1, header.w, border)
+    draw_label_vcenter(mut fb, header, header.x + 10, "BROWSER", text_sec)
+
+    let close_rect = Rect.new(header.right() - 24, header.y + 4, 18, 18)
+    paint_pill_button(
+        mut fb,
+        mut hits,
+        close_rect,
+        "x",
+        false,
+        mouse_x,
+        mouse_y,
+        theme,
+        .TogglePanel("browser"),
+        "Hide Browser panel",
+    )
+
+    let row_h = 24
+    let ry = body.y + 4
+    for i in 0..model.browser_items.len() {
+        if ry + row_h > body.bottom() { break }
+        let item = model.browser_items[i]
+        let row_rect = Rect.new(body.x + 4, ry, body.w - 9, row_h)
+        let hovered = row_rect.contains(mouse_x, mouse_y)
+
+        if item.selected {
+            fill_rounded_rect(mut fb, row_rect, 4, mix_rgba8(theme.bg_panel, theme.selection, 0.28))
+            fill_rect(mut fb, Rect.new(row_rect.x, row_rect.y + 3, 3, row_rect.h - 6), accent)
+        } else if hovered {
+            fill_rounded_rect(mut fb, row_rect, 4, mix_rgba8(theme.bg_panel, theme.accent, 0.12))
+        }
+
+        // Row selection target goes before the eye toggle so eye clicks take priority.
+        push_hit(
+            mut hits,
+            row_rect,
+            .SelectBrowserItem(item.id.clone()),
+            "Select ${item.label}",
+        )
+
+        // Visibility eye toggle button.
+        let eye_rect = Rect.new(row_rect.x + 6, row_rect.y + 3, 18, 18)
+        let eye_hovered = eye_rect.contains(mouse_x, mouse_y)
+        if eye_hovered {
+            fill_rounded_rect(mut fb, eye_rect, 3, mix_rgba8(theme.bg_elevated, theme.accent, 0.25))
+        }
+        let eye_glyph = if item.visible { "o" } else { "-" }
+        draw_label_center(mut fb, eye_rect, eye_glyph, if item.visible { accent } else { text_mut })
+        push_hit(
+            mut hits,
+            eye_rect,
+            .ToggleBrowserVisibility(item.id.clone()),
+            "Toggle visibility: ${item.label}",
+        )
+
+        let indent = (item.depth * 12u32).to_i32()
+        let badge_x = eye_rect.right() + 4 + indent
+        if badge_x + 16 < row_rect.right() {
+            let kind_rect = Rect.new(badge_x, row_rect.y + 4, 15, 16)
+            fill_rounded_rect(mut fb, kind_rect, 3, bc_color.to_rgba8(theme.bg_elevated))
+            draw_label_center(mut fb, kind_rect, browser_kind_glyph(item.kind), text_sec)
+
+            let label_x = kind_rect.right() + 6
+            let label_max = row_rect.right() - label_x - 4
+            let clipped = truncate_text(item.label, label_max, 1u32)
+            let fg = if !item.visible { text_mut } else if item.selected { text_pri } else { text_sec }
+            draw_label_vcenter(mut fb, row_rect, label_x, clipped, fg)
+        }
+
+        ry += row_h + 2
+    }
+}
+
+/// Paints a fallback viewport gradient and CAD grid when `viewport_fb` is empty.
+priv fn paint_fallback_viewport(
+    mut fb: bc_render.Framebuffer,
+    vp: Rect,
+    theme: bc_color.CadTheme,
+) {
+    let denom = if vp.h > 1 { (vp.h - 1).to_f64() } else { 1.0 }
+    for dy in 0..vp.h {
+        let t = (dy.to_f64() / denom).to_f32()
+        let col = mix_rgba8(theme.vp_bg_top, theme.vp_bg_bottom, t)
+        draw_hline(mut fb, vp.x, vp.y + dy, vp.w, col)
+    }
+    let grid_minor = bc_color.to_rgba8(theme.vp_grid_minor)
+    let grid_major = bc_color.to_rgba8(theme.vp_grid_major)
+    let step = 32
+    let gx = vp.x + step
+    let idx: i32 = 1
+    while gx < vp.right() {
+        let col = if (idx % 4) == 0 { grid_major } else { grid_minor }
+        draw_vline(mut fb, gx, vp.y, vp.h, col)
+        gx += step
+        idx += 1
+    }
+    let gy = vp.y + step
+    let idy: i32 = 1
+    while gy < vp.bottom() {
+        let col = if (idy % 4) == 0 { grid_major } else { grid_minor }
+        draw_hline(mut fb, vp.x, gy, vp.w, col)
+        gy += step
+        idy += 1
+    }
+}
+
+/// Paints the center 3D viewport, HUD badge, ViewCube, and floating navigation bar.
+priv fn paint_viewport(
+    mut fb: bc_render.Framebuffer,
+    mut hits: Vec<HitTarget>,
+    vp: Rect,
+    viewport_fb: bc_render.Framebuffer,
+    cam: bc_render.Camera,
+    model: CadUiModel,
+    mouse_x: i32,
+    mouse_y: i32,
+    theme: bc_color.CadTheme,
+) {
+    if vp.is_empty() { return }
+
+    // Base viewport orbit/interact target (lowest z-order inside viewport).
+    push_hit(
+        mut hits,
+        vp,
+        .OrbitDrag { dx: 0.0, dy: 0.0 },
+        "3D Viewport (drag to orbit, wheel to zoom)",
+    )
+
+    if viewport_fb.width > 0u32 && viewport_fb.height > 0u32 {
+        blit_framebuffer(mut fb, vp, viewport_fb)
+    } else {
+        paint_fallback_viewport(mut fb, vp, theme)
+    }
+
+    // Top-left display mode HUD badge.
+    let mode_text = if model.display_mode_label.is_empty() {
+        "Shaded"
+    } else {
+        model.display_mode_label
+    }
+    let hud_text = "${model.active_workspace} | $mode_text"
+    let (hw, _) = measure_text(hud_text, 1u32)
+    let hud_w = if hw.to_i32() + 18 > vp.w - 120 { vp.w - 120 } else { hw.to_i32() + 18 }
+    if hud_w >= 64 && vp.h >= 40 {
+        let hud_rect = Rect.new(vp.x + 12, vp.y + 12, hud_w, 24)
+        let bg = with_alpha(bc_color.to_rgba8(theme.bg_elevated), 210u8)
+        fill_rounded_rect(mut fb, hud_rect, 6, bg)
+        stroke_rounded_rect(mut fb, hud_rect, 6, 1, bc_color.to_rgba8(theme.border))
+        draw_label_vcenter(
+            mut fb,
+            hud_rect,
+            hud_rect.x + 9,
+            truncate_text(hud_text, hud_rect.w - 16, 1u32),
+            bc_color.to_rgba8(theme.text_secondary),
+        )
+    }
+
+    // Top-right ViewCube widget and clickable face targets.
+    let vc = view_cube_rect(vp)
+    if !vc.is_empty() {
+        draw_view_cube(mut fb, vc, cam, theme)
+        push_hit(mut hits, vc, .ClickViewCube("Iso"), "ViewCube: Isometric view")
+        let face_hits = view_cube_face_hits(vc, cam)
+        for fi in 0..face_hits.len() {
+            let (face_name, frect) = face_hits[fi]
+            push_hit(
+                mut hits,
+                frect,
+                .ClickViewCube(face_name.clone()),
+                "ViewCube: $face_name view",
+            )
+        }
+    }
+
+    // Bottom-center floating navigation bar.
+    let nav_items: [(str, UiAction, str); 7] = [
+        ("Iso", .ClickViewCube("Iso"), "Isometric view"),
+        ("Front", .ClickViewCube("Front"), "Front view"),
+        ("Top", .ClickViewCube("Top"), "Top view"),
+        ("Right", .ClickViewCube("Right"), "Right view"),
+        ("Fit", .RunCommand("view.fit"), "Fit model to viewport"),
+        ("Shaded", .RunCommand("view.shaded"), "Shaded display mode"),
+        ("Wire", .RunCommand("view.wireframe"), "Wireframe display mode"),
+    ]
+    let nav_btn_w = 54
+    let nav_gap = 4
+    let nav_total_w = 7 * nav_btn_w + 6 * nav_gap + 12
+    let nav_h = 30
+    if vp.w >= nav_total_w + 16 && vp.h >= 60 {
+        let nav_x = vp.x + (vp.w - nav_total_w) / 2
+        let nav_y = vp.bottom() - nav_h - 10
+        let nav_rect = Rect.new(nav_x, nav_y, nav_total_w, nav_h)
+        let bg = with_alpha(bc_color.to_rgba8(theme.bg_elevated), 230u8)
+        fill_rounded_rect(mut fb, nav_rect, 7, bg)
+        stroke_rounded_rect(mut fb, nav_rect, 7, 1, bc_color.to_rgba8(theme.border))
+
+        let mode_lower = bc_catalog.to_ascii_lower(mode_text)
+        let nx = nav_rect.x + 6
+        for ni in 0..7u64 {
+            let (label, action, tip) = nav_items[ni]
+            let is_active = (label == "Shaded" && mode_lower.contains("shad"))
+                || (label == "Wire" && mode_lower.contains("wire"))
+            let b_rect = Rect.new(nx, nav_rect.y + 4, nav_btn_w, nav_rect.h - 8)
+            paint_pill_button(
+                mut fb,
+                mut hits,
+                b_rect,
+                label,
+                is_active,
+                mouse_x,
+                mouse_y,
+                theme,
+                action,
+                tip,
+            )
+            nx += nav_btn_w + nav_gap
+        }
+    }
+}
+
+/// Paints a section header strip inside the right panel.
+priv fn paint_section_header(
+    mut fb: bc_render.Framebuffer,
+    mut hits: Vec<HitTarget>,
+    rect: Rect,
+    title: str,
+    panel_key: str,
+    mouse_x: i32,
+    mouse_y: i32,
+    theme: bc_color.CadTheme,
+) {
+    fill_rect(mut fb, rect, bc_color.to_rgba8(theme.bg_ribbon))
+    draw_hline(mut fb, rect.x, rect.bottom() - 1, rect.w, bc_color.to_rgba8(theme.border))
+    draw_label_vcenter(mut fb, rect, rect.x + 10, title, bc_color.to_rgba8(theme.text_secondary))
+    let close_rect = Rect.new(rect.right() - 24, rect.y + 4, 18, 18)
+    paint_pill_button(
+        mut fb,
+        mut hits,
+        close_rect,
+        "x",
+        false,
+        mouse_x,
+        mouse_y,
+        theme,
+        .TogglePanel(panel_key.clone()),
+        "Hide $title panel",
+    )
+}
+
+/// Paints the right docked Inspector, Parameters, and Assistant sections.
+priv fn paint_inspector_panel(
+    mut fb: bc_render.Framebuffer,
+    mut hits: Vec<HitTarget>,
+    panel: Rect,
+    model: CadUiModel,
+    mouse_x: i32,
+    mouse_y: i32,
+    theme: bc_color.CadTheme,
+) {
+    if panel.is_empty() { return }
+    let border = bc_color.to_rgba8(theme.border)
+    let text_pri = bc_color.to_rgba8(theme.text_primary)
+    let text_sec = bc_color.to_rgba8(theme.text_secondary)
+    let text_mut = bc_color.to_rgba8(theme.text_muted)
+    let accent = bc_color.to_rgba8(theme.accent)
+
+    fill_rect(mut fb, panel, bc_color.to_rgba8(theme.bg_panel))
+    draw_vline(mut fb, panel.x, panel.y, panel.h, border)
+
+    let inner = Rect.new(panel.x + 1, panel.y, panel.w - 1, panel.h)
+    let count: i32 = (if model.show_inspector { 1 } else { 0 })
+        + (if model.show_params { 1 } else { 0 })
+        + (if model.show_assistant { 1 } else { 0 })
+    if count == 0 { return }
+
+    let rem = inner
+    let left_sections = count
+
+    // Inspector section.
+    if model.show_inspector {
+        let sec_h = if left_sections == 1 { rem.h } else { rem.h / left_sections }
+        let (sec, next_rem) = rem.split_top(sec_h)
+        rem = next_rem
+        left_sections -= 1
+
+        let (hdr, body) = sec.split_top(26)
+        paint_section_header(mut fb, mut hits, hdr, "INSPECTOR", "inspector", mouse_x, mouse_y, theme)
+
+        let summary = if model.selected_summary.is_empty() {
+            "No entity selected"
+        } else {
+            model.selected_summary
+        }
+        let card = Rect.new(body.x + 8, body.y + 8, body.w - 16, if body.h > 48 { 40 } else { body.h - 12 })
+        if !card.is_empty() {
+            fill_rounded_rect(mut fb, card, 4, bc_color.to_rgba8(theme.bg_elevated))
+            stroke_rounded_rect(mut fb, card, 4, 1, border)
+            draw_text_clipped(
+                mut fb,
+                card.inset(6),
+                card.x + 8,
+                card.y + 6,
+                truncate_text(summary, card.w - 16, 1u32),
+                text_pri,
+                1u32,
+            )
+            if card.h >= 34 {
+                draw_text_clipped(
+                    mut fb,
+                    card.inset(4),
+                    card.x + 8,
+                    card.y + 22,
+                    truncate_text("Mode: ${model.display_mode_label}", card.w - 16, 1u32),
+                    text_mut,
+                    1u32,
+                )
+            }
+        }
+        draw_hline(mut fb, sec.x, sec.bottom() - 1, sec.w, border)
+    }
+
+    // Parameters table section.
+    if model.show_params {
+        let sec_h = if left_sections == 1 { rem.h } else { rem.h / left_sections }
+        let (sec, next_rem) = rem.split_top(sec_h)
+        rem = next_rem
+        left_sections -= 1
+
+        let (hdr, body) = sec.split_top(26)
+        paint_section_header(mut fb, mut hits, hdr, "PARAMETERS", "params", mouse_x, mouse_y, theme)
+
+        let col1_w = (body.w * 34) / 100
+        let col2_w = (body.w * 36) / 100
+        let col3_x = body.x + col1_w + col2_w
+
+        let (thdr, rows_rect) = body.split_top(20)
+        if !thdr.is_empty() {
+            draw_label_vcenter(mut fb, thdr, thdr.x + 8, "Name", text_mut)
+            draw_label_vcenter(mut fb, thdr, thdr.x + col1_w + 4, "Expr", text_mut)
+            draw_label_vcenter(mut fb, thdr, col3_x + 4, "Val", text_mut)
+            draw_hline(mut fb, thdr.x, thdr.bottom() - 1, thdr.w, border)
+        }
+
+        let ry = rows_rect.y + 2
+        let row_h = 20
+        for i in 0..model.params.len() {
+            if ry + row_h > rows_rect.bottom() { break }
+            let p = model.params[i]
+            let rrect = Rect.new(rows_rect.x + 4, ry, rows_rect.w - 8, row_h)
+            if (i % 2) == 1 {
+                fill_rect(mut fb, rrect, mix_rgba8(theme.bg_panel, theme.bg_elevated, 0.55))
+            }
+            draw_label_vcenter(
+                mut fb,
+                Rect.new(rrect.x, rrect.y, col1_w - 4, row_h),
+                rrect.x + 4,
+                truncate_text(p.name, col1_w - 10, 1u32),
+                text_pri,
+            )
+            draw_label_vcenter(
+                mut fb,
+                Rect.new(rrect.x + col1_w, rrect.y, col2_w - 4, row_h),
+                rrect.x + col1_w + 2,
+                truncate_text(p.expr, col2_w - 8, 1u32),
+                text_sec,
+            )
+            let val_w = rrect.right() - col3_x - 2
+            draw_label_vcenter(
+                mut fb,
+                Rect.new(col3_x, rrect.y, val_w, row_h),
+                col3_x + 2,
+                truncate_text(p.value_text, val_w - 6, 1u32),
+                accent,
+            )
+            ry += row_h
+        }
+        draw_hline(mut fb, sec.x, sec.bottom() - 1, sec.w, border)
+    }
+
+    // Assistant chat section.
+    if model.show_assistant {
+        let sec = rem
+        let (hdr, body) = sec.split_top(26)
+        paint_section_header(mut fb, mut hits, hdr, "ASSISTANT", "assistant", mouse_x, mouse_y, theme)
+
+        let (input_band, chat_area) = body.split_bottom(32)
+        let ly = chat_area.y + 6
+        let line_h = 18
+        for i in 0..model.assistant_lines.len() {
+            if ly + line_h > chat_area.bottom() { break }
+            let line = model.assistant_lines[i]
+            let row = Rect.new(chat_area.x + 8, ly, chat_area.w - 16, line_h)
+            fill_rounded_rect(mut fb, row, 4, bc_color.to_rgba8(theme.bg_elevated))
+            draw_label_vcenter(
+                mut fb,
+                row,
+                row.x + 6,
+                truncate_text(line, row.w - 12, 1u32),
+                text_sec,
+            )
+            ly += line_h + 4
+        }
+
+        if !input_band.is_empty() {
+            let inp = input_band.inset_xy(8, 4)
+            fill_rounded_rect(mut fb, inp, 4, bc_color.to_rgba8(theme.bg_input))
+            stroke_rounded_rect(mut fb, inp, 4, 1, border)
+            draw_label_vcenter(
+                mut fb,
+                inp,
+                inp.x + 8,
+                truncate_text("Ask BloodCraft...", inp.w - 14, 1u32),
+                text_mut,
+            )
+            push_hit(
+                mut hits,
+                inp,
+                .SubmitCommandInput(""),
+                "Prompt BloodCraft assistant",
+            )
+        }
+    }
+}
+
+/// Paints the bottom Parametric Timeline strip with feature chips and rollback bar.
+priv fn paint_timeline_bar(
+    mut fb: bc_render.Framebuffer,
+    mut hits: Vec<HitTarget>,
+    bar: Rect,
+    model: CadUiModel,
+    mouse_x: i32,
+    mouse_y: i32,
+    theme: bc_color.CadTheme,
+) {
+    if bar.is_empty() { return }
+    let border = bc_color.to_rgba8(theme.border)
+    let accent = bc_color.to_rgba8(theme.accent)
+    let danger = bc_color.to_rgba8(theme.danger)
+    let text_pri = bc_color.to_rgba8(theme.text_primary)
+    let text_sec = bc_color.to_rgba8(theme.text_secondary)
+    let text_mut = bc_color.to_rgba8(theme.text_muted)
+
+    fill_rect(mut fb, bar, bc_color.to_rgba8(theme.bg_ribbon))
+    draw_hline(mut fb, bar.x, bar.y, bar.w, border)
+
+    let cx = bar.x + 10
+    draw_label_vcenter(mut fb, bar, cx, "TIMELINE", text_sec)
+    cx += 74
+
+    let chip_h = if bar.h > 14 { bar.h - 14 } else { bar.h }
+    let chip_y = bar.y + (bar.h - chip_h) / 2
+    let drew_rollback = false
+
+    for i in 0..model.timeline_items.len() {
+        let item = model.timeline_items[i]
+        if item.rolled_back && !drew_rollback {
+            if cx + 6 < bar.right() - 8 {
+                fill_rect(mut fb, Rect.new(cx, bar.y + 5, 3, bar.h - 10), accent)
+                cx += 9
+            }
+            drew_rollback = true
+        }
+
+        let (lw, _) = measure_text(item.label, 1u32)
+        let raw_w = lw.to_i32() + 20
+        let chip_w = if raw_w < 64 { 64 } else if raw_w > 128 { 128 } else { raw_w }
+        if cx + chip_w > bar.right() - 16 { break }
+
+        let chip_rect = Rect.new(cx, chip_y, chip_w, chip_h)
+        let hovered = chip_rect.contains(mouse_x, mouse_y)
+        let bg = if item.rolled_back {
+            bc_color.to_rgba8(theme.bg_window)
+        } else if hovered {
+            mix_rgba8(theme.bg_elevated, theme.accent, 0.22)
+        } else {
+            bc_color.to_rgba8(theme.bg_elevated)
+        }
+        let bcol = if item.failed {
+            danger
+        } else if hovered {
+            accent
+        } else {
+            border
+        }
+        fill_rounded_rect(mut fb, chip_rect, 4, bg)
+        stroke_rounded_rect(mut fb, chip_rect, 4, 1, bcol)
+
+        let fg = if item.failed {
+            danger
+        } else if item.suppressed || item.rolled_back {
+            text_mut
+        } else {
+            text_pri
+        }
+        draw_label_center(mut fb, chip_rect, item.label, fg)
+        if item.suppressed {
+            draw_hline(mut fb, chip_rect.x + 6, chip_rect.y + chip_rect.h / 2, chip_rect.w - 12, text_mut)
+        }
+
+        push_hit(
+            mut hits,
+            chip_rect,
+            .SelectTimelineFeature(item.id),
+            "Feature #${item.id}: ${item.label}",
+        )
+        cx += chip_w + 6
+    }
+
+    if !drew_rollback && cx + 6 < bar.right() - 4 {
+        fill_rect(mut fb, Rect.new(cx, bar.y + 5, 3, bar.h - 10), accent)
+    }
+}
+
+/// Paints the bottom status bar.
+priv fn paint_status_bar(
+    mut fb: bc_render.Framebuffer,
+    bar: Rect,
+    model: CadUiModel,
+    hovered_tooltip: str,
+    theme: bc_color.CadTheme,
+) {
+    if bar.is_empty() { return }
+    fill_rect(mut fb, bar, bc_color.to_rgba8(theme.bg_window))
+    draw_hline(mut fb, bar.x, bar.y, bar.w, bc_color.to_rgba8(theme.border))
+
+    let text_sec = bc_color.to_rgba8(theme.text_secondary)
+    let text_mut = bc_color.to_rgba8(theme.text_muted)
+
+    let left_text = if !hovered_tooltip.is_empty() {
+        hovered_tooltip
+    } else {
+        model.status_left
+    }
+    let (rw, _) = measure_text(model.status_right, 1u32)
+    let right_w = rw.to_i32() + 16
+    let left_max = bar.w - right_w - 20
+    if left_max > 24 && !left_text.is_empty() {
+        draw_label_vcenter(
+            mut fb,
+            bar,
+            bar.x + 10,
+            truncate_text(left_text, left_max, 1u32),
+            text_sec,
+        )
+    }
+    if !model.status_right.is_empty() && right_w < bar.w {
+        draw_label_vcenter(
+            mut fb,
+            bar,
+            bar.right() - rw.to_i32() - 10,
+            model.status_right,
+            text_mut,
+        )
+    }
+}
+
+/// Paints the modal Command Palette overlay when `model.palette_open` is `true`.
+priv fn paint_command_palette(
+    mut fb: bc_render.Framebuffer,
+    mut hits: Vec<HitTarget>,
+    model: CadUiModel,
+    mouse_x: i32,
+    mouse_y: i32,
+    theme: bc_color.CadTheme,
+) {
+    let full = Rect.new(0, 0, fb.width.to_i32(), fb.height.to_i32())
+    if full.w < 120 || full.h < 120 { return }
+
+    // Semi-transparent backdrop scrim blocks underlying clicks and closes palette.
+    fill_rect(mut fb, full, bc_color.Rgba8 { r: 8u8, g: 10u8, b: 14u8, a: 145u8 })
+    push_hit(mut hits, full, .ClosePalette, "Close Command Palette")
+
+    let modal_w = if full.w - 40 < 540 { full.w - 40 } else { 540 }
+    let modal_h = if full.h - 60 < 360 { full.h - 60 } else { 360 }
+    let mx = (full.w - modal_w) / 2
+    let my = (full.h - modal_h) / 4
+    let modal = Rect.new(mx, my, modal_w, modal_h)
+
+    let bg_elev = bc_color.to_rgba8(theme.bg_elevated)
+    let bg_input = bc_color.to_rgba8(theme.bg_input)
+    let border = bc_color.to_rgba8(theme.border)
+    let accent = bc_color.to_rgba8(theme.border_focus)
+    let text_pri = bc_color.to_rgba8(theme.text_primary)
+    let text_sec = bc_color.to_rgba8(theme.text_secondary)
+    let text_mut = bc_color.to_rgba8(theme.text_muted)
+
+    fill_rounded_rect(mut fb, modal, 8, bg_elev)
+    stroke_rounded_rect(mut fb, modal, 8, 2, accent)
+    push_hit(mut hits, modal, .None, "")
+
+    // Query input row and close button.
+    let (top_band, list_area) = modal.split_top(48)
+    let close_rect = Rect.new(top_band.right() - 36, top_band.y + 12, 24, 24)
+    let input_rect = Rect.new(top_band.x + 12, top_band.y + 10, top_band.w - 56, 28)
+
+    fill_rounded_rect(mut fb, input_rect, 5, bg_input)
+    stroke_rounded_rect(mut fb, input_rect, 5, 1, accent)
+    let prompt = if model.palette_query.is_empty() {
+        "> Type a command..."
+    } else {
+        "> ${model.palette_query}_"
+    }
+    draw_label_vcenter(
+        mut fb,
+        input_rect,
+        input_rect.x + 10,
+        truncate_text(prompt, input_rect.w - 16, 1u32),
+        if model.palette_query.is_empty() { text_mut } else { text_pri },
+    )
+    paint_pill_button(
+        mut fb,
+        mut hits,
+        close_rect,
+        "x",
+        false,
+        mouse_x,
+        mouse_y,
+        theme,
+        .ClosePalette,
+        "Close Command Palette",
+    )
+    draw_hline(mut fb, modal.x + 2, top_band.bottom() - 1, modal.w - 4, border)
+
+    // Matching command rows.
+    let row_h = 30
+    let ry = list_area.y + 6
+    for i in 0..model.palette_hits.len() {
+        if ry + row_h > list_area.bottom() - 6 { break }
+        let cmd = model.palette_hits[i]
+        let row = Rect.new(list_area.x + 10, ry, list_area.w - 20, row_h)
+        let hovered = row.contains(mouse_x, mouse_y)
+        let is_first = i == 0
+        if hovered || is_first {
+            let tint = if hovered { 0.24 } else { 0.14 }
+            fill_rounded_rect(mut fb, row, 5, mix_rgba8(theme.bg_elevated, theme.accent, tint))
+        }
+
+        draw_label_vcenter(
+            mut fb,
+            row,
+            row.x + 10,
+            truncate_text(cmd.label, row.w / 2, 1u32),
+            text_pri,
+        )
+
+        let id_x = row.x + row.w / 2 + 4
+        let id_max = row.w / 3
+        draw_label_vcenter(
+            mut fb,
+            row,
+            id_x,
+            truncate_text(cmd.id, id_max, 1u32),
+            text_mut,
+        )
+
+        if !cmd.shortcut.is_empty() {
+            let (sw, _) = measure_text(cmd.shortcut, 1u32)
+            draw_label_vcenter(
+                mut fb,
+                row,
+                row.right() - sw.to_i32() - 10,
+                cmd.shortcut,
+                text_sec,
+            )
+        }
+
+        let tip = if cmd.params_doc.is_empty() { cmd.label.clone() } else { cmd.params_doc.clone() }
+        push_hit(mut hits, row, .RunCommand(cmd.id.clone()), tip)
+        ry += row_h + 2
+    }
+}
+
+/// Finds the top-most hovered tooltip from `hits` at `(mouse_x, mouse_y)`.
+priv fn find_hovered_tooltip(hits: [HitTarget], mouse_x: i32, mouse_y: i32) -> str {
+    let idx = hits.len()
+    while idx > 0 {
+        idx -= 1
+        if hits[idx].rect.contains(mouse_x, mouse_y) {
+            return hits[idx].tooltip.clone()
+        }
+    }
+    ""
+}
+
+/// Paints the full desktop CAD IDE into `fb` and returns viewport geometry and hit targets.
+pub fn paint_cad_ide(
+    mut fb: bc_render.Framebuffer,
+    viewport_fb: bc_render.Framebuffer,
+    cam: bc_render.Camera,
+    model: CadUiModel,
+    mouse_x: i32,
+    mouse_y: i32,
+) -> CadUiFrame {
+    let theme = bc_color.CadTheme.for_kind(model.theme_kind)
+    let (title_bar, ribbon_bar, browser_panel, viewport_rect, inspector_panel, timeline_bar, status_bar) =
+        compute_layout(fb.width, fb.height, model)
+
+    fill_rect(
+        mut fb,
+        Rect.new(0, 0, fb.width.to_i32(), fb.height.to_i32()),
+        bc_color.to_rgba8(theme.bg_window),
+    )
+
+    let hits: Vec<HitTarget> = Vec.with_capacity<HitTarget>(96)
+
+    paint_title_bar(mut fb, mut hits, title_bar, model, mouse_x, mouse_y, theme)
+    paint_ribbon_bar(mut fb, mut hits, ribbon_bar, model, mouse_x, mouse_y, theme)
+    paint_browser_panel(mut fb, mut hits, browser_panel, model, mouse_x, mouse_y, theme)
+    paint_viewport(mut fb, mut hits, viewport_rect, viewport_fb, cam, model, mouse_x, mouse_y, theme)
+    paint_inspector_panel(mut fb, mut hits, inspector_panel, model, mouse_x, mouse_y, theme)
+    paint_timeline_bar(mut fb, mut hits, timeline_bar, model, mouse_x, mouse_y, theme)
+
+    let base_tooltip = find_hovered_tooltip(hits.view_of(), mouse_x, mouse_y)
+    paint_status_bar(mut fb, status_bar, model, base_tooltip, theme)
+
+    if model.palette_open {
+        paint_command_palette(mut fb, mut hits, model, mouse_x, mouse_y, theme)
+    }
+
+    let hovered_tooltip = find_hovered_tooltip(hits.view_of(), mouse_x, mouse_y)
+
+    CadUiFrame {
+        viewport_rect
+        hits
+        hovered_tooltip
+    }
+}
+
+/// Returns the top-most `UiAction` at pixel `(x, y)`, or `UiAction.None`.
+pub fn hit_test(frame: CadUiFrame, x: i32, y: i32) -> UiAction {
+    let idx = frame.hits.len()
+    while idx > 0 {
+        idx -= 1
+        if frame.hits[idx].rect.contains(x, y) {
+            return frame.hits[idx].action.clone()
+        }
+    }
+    .None
+}

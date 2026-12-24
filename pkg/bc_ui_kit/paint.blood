@@ -1,0 +1,632 @@
+/// Rectangle geometry, 2D framebuffer primitives, blitting, and 3D ViewCube painting.
+namespace bc_ui_kit
+
+/// Axis-aligned integer pixel rectangle with top-left origin.
+@derive(Copy, Eq, Show)
+pub struct Rect {
+    pub x: i32
+    pub y: i32
+    pub w: i32
+    pub h: i32
+}
+
+/// Creates a rectangle with non-negative width and height.
+pub fn Rect.new(x: i32, y: i32, w: i32, h: i32) -> Rect {
+    Rect {
+        x
+        y
+        w: if w < 0 { 0 } else { w }
+        h: if h < 0 { 0 } else { h }
+    }
+}
+
+/// Returns an empty zero-sized rectangle at the origin.
+pub fn Rect.empty() -> Rect {
+    Rect { x: 0, y: 0, w: 0, h: 0 }
+}
+
+/// Returns the exclusive right X coordinate.
+pub fn Rect.right(r: Rect) -> i32 {
+    r.x + r.w
+}
+
+/// Returns the exclusive bottom Y coordinate.
+pub fn Rect.bottom(r: Rect) -> i32 {
+    r.y + r.h
+}
+
+/// Returns `true` when width or height is zero or negative.
+pub fn Rect.is_empty(r: Rect) -> bool {
+    r.w <= 0 || r.h <= 0
+}
+
+/// Returns `true` when pixel `(px, py)` lies inside `r`.
+pub fn Rect.contains(r: Rect, px: i32, py: i32) -> bool {
+    !r.is_empty() && px >= r.x && py >= r.y && px < r.x + r.w && py < r.y + r.h
+}
+
+/// Shrinks `r` on all four sides by `pad` pixels, clamping dimensions to zero.
+pub fn Rect.inset(r: Rect, pad: i32) -> Rect {
+    r.inset_xy(pad, pad)
+}
+
+/// Shrinks `r` horizontally by `pad_x` and vertically by `pad_y`.
+pub fn Rect.inset_xy(r: Rect, pad_x: i32, pad_y: i32) -> Rect {
+    let nw = r.w - pad_x * 2
+    let nh = r.h - pad_y * 2
+    Rect {
+        x: r.x + pad_x
+        y: r.y + pad_y
+        w: if nw < 0 { 0 } else { nw }
+        h: if nh < 0 { 0 } else { nh }
+    }
+}
+
+/// Returns the overlapping region of `a` and `b`, or an empty rectangle.
+pub fn Rect.intersect(a: Rect, b: Rect) -> Rect {
+    if a.is_empty() || b.is_empty() {
+        return Rect.empty()
+    }
+    let x0 = if a.x > b.x { a.x } else { b.x }
+    let y0 = if a.y > b.y { a.y } else { b.y }
+    let ar = a.x + a.w
+    let br = b.x + b.w
+    let x1 = if ar < br { ar } else { br }
+    let ab = a.y + a.h
+    let bb = b.y + b.h
+    let y1 = if ab < bb { ab } else { bb }
+    if x1 <= x0 || y1 <= y0 {
+        Rect.empty()
+    } else {
+        Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+    }
+}
+
+/// Splits `amount` pixels off the top of `r` and returns `(top, remainder)`.
+pub fn Rect.split_top(r: Rect, amount: i32) -> (Rect, Rect) {
+    let rh = if r.h < 0 { 0 } else { r.h }
+    let take = if amount < 0 { 0 } else if amount > rh { rh } else { amount }
+    let top = Rect { x: r.x, y: r.y, w: r.w, h: take }
+    let rest = Rect { x: r.x, y: r.y + take, w: r.w, h: rh - take }
+    (top, rest)
+}
+
+/// Splits `amount` pixels off the bottom of `r` and returns `(bottom, remainder)`.
+pub fn Rect.split_bottom(r: Rect, amount: i32) -> (Rect, Rect) {
+    let rh = if r.h < 0 { 0 } else { r.h }
+    let take = if amount < 0 { 0 } else if amount > rh { rh } else { amount }
+    let rem_h = rh - take
+    let bottom = Rect { x: r.x, y: r.y + rem_h, w: r.w, h: take }
+    let rest = Rect { x: r.x, y: r.y, w: r.w, h: rem_h }
+    (bottom, rest)
+}
+
+/// Splits `amount` pixels off the left of `r` and returns `(left, remainder)`.
+pub fn Rect.split_left(r: Rect, amount: i32) -> (Rect, Rect) {
+    let rw = if r.w < 0 { 0 } else { r.w }
+    let take = if amount < 0 { 0 } else if amount > rw { rw } else { amount }
+    let left = Rect { x: r.x, y: r.y, w: take, h: r.h }
+    let rest = Rect { x: r.x + take, y: r.y, w: rw - take, h: r.h }
+    (left, rest)
+}
+
+/// Splits `amount` pixels off the right of `r` and returns `(right, remainder)`.
+pub fn Rect.split_right(r: Rect, amount: i32) -> (Rect, Rect) {
+    let rw = if r.w < 0 { 0 } else { r.w }
+    let take = if amount < 0 { 0 } else if amount > rw { rw } else { amount }
+    let rem_w = rw - take
+    let right = Rect { x: r.x + rem_w, y: r.y, w: take, h: r.h }
+    let rest = Rect { x: r.x, y: r.y, w: rem_w, h: r.h }
+    (right, rest)
+}
+
+/// Clamps `rect` to the bounds of `fb`.
+priv fn clip_to_fb(fb: bc_render.Framebuffer, rect: Rect) -> Rect {
+    rect.intersect(Rect.new(0, 0, fb.width.to_i32(), fb.height.to_i32()))
+}
+
+/// Fills an axis-aligned rectangle on `fb` with alpha blending.
+pub fn fill_rect(mut fb: bc_render.Framebuffer, rect: Rect, color: bc_color.Rgba8) {
+    if color.a == 0u8 || rect.is_empty() { return }
+    let bounds = clip_to_fb(fb, rect)
+    if bounds.is_empty() { return }
+    let x0 = bounds.x.to_u64()
+    let x1 = bounds.right().to_u64()
+    let y0 = bounds.y.to_u64()
+    let y1 = bounds.bottom().to_u64()
+    let stride = fb.width.to_u64()
+
+    if color.a == 255u8 {
+        for y in y0..y1 {
+            let row_base = y * stride * 4
+            for x in x0..x1 {
+                let idx = row_base + x * 4
+                fb.rgba[idx] = color.r
+                fb.rgba[idx + 1] = color.g
+                fb.rgba[idx + 2] = color.b
+                fb.rgba[idx + 3] = 255u8
+            }
+        }
+    } else {
+        for y in y0..y1 {
+            let yu = y.to_u32()
+            for x in x0..x1 {
+                fb.blend_pixel(x.to_u32(), yu, color)
+            }
+        }
+    }
+}
+
+/// Draws a 1-pixel horizontal line segment.
+pub fn draw_hline(mut fb: bc_render.Framebuffer, x: i32, y: i32, len: i32, color: bc_color.Rgba8) {
+    if len <= 0 { return }
+    fill_rect(mut fb, Rect.new(x, y, len, 1), color)
+}
+
+/// Draws a 1-pixel vertical line segment.
+pub fn draw_vline(mut fb: bc_render.Framebuffer, x: i32, y: i32, len: i32, color: bc_color.Rgba8) {
+    if len <= 0 { return }
+    fill_rect(mut fb, Rect.new(x, y, 1, len), color)
+}
+
+/// Draws an inner border of `thickness` pixels around `rect`.
+pub fn stroke_rect(mut fb: bc_render.Framebuffer, rect: Rect, thickness: i32, color: bc_color.Rgba8) {
+    if rect.is_empty() || thickness <= 0 || color.a == 0u8 { return }
+    let t = if thickness * 2 >= rect.w || thickness * 2 >= rect.h {
+        fill_rect(mut fb, rect, color)
+        return
+    } else {
+        thickness
+    }
+    fill_rect(mut fb, Rect.new(rect.x, rect.y, rect.w, t), color)
+    fill_rect(mut fb, Rect.new(rect.x, rect.bottom() - t, rect.w, t), color)
+    let mid_h = rect.h - t * 2
+    if mid_h > 0 {
+        fill_rect(mut fb, Rect.new(rect.x, rect.y + t, t, mid_h), color)
+        fill_rect(mut fb, Rect.new(rect.right() - t, rect.y + t, t, mid_h), color)
+    }
+}
+
+/// Evaluates the signed distance from point `(px, py)` to a rounded rectangle boundary.
+priv fn rounded_rect_sdf(rect: Rect, rf: f64, px: f64, py: f64) -> f64 {
+    let cx = rect.x.to_f64() + rect.w.to_f64() * 0.5
+    let cy = rect.y.to_f64() + rect.h.to_f64() * 0.5
+    let bx = rect.w.to_f64() * 0.5 - rf
+    let by = rect.h.to_f64() * 0.5 - rf
+    let dx = std.f64.abs(px - cx) - bx
+    let dy = std.f64.abs(py - cy) - by
+    let qx = std.f64.max(dx, 0.0)
+    let qy = std.f64.max(dy, 0.0)
+    std.f64.hypot(qx, qy) + std.f64.min(std.f64.max(dx, dy), 0.0) - rf
+}
+
+/// Fills a rounded rectangle with anti-aliased corners.
+pub fn fill_rounded_rect(
+    mut fb: bc_render.Framebuffer,
+    rect: Rect,
+    radius: i32,
+    color: bc_color.Rgba8,
+) {
+    if color.a == 0u8 || rect.is_empty() { return }
+    let min_dim = if rect.w < rect.h { rect.w } else { rect.h }
+    let max_r = min_dim / 2
+    let r = if radius < 0 { 0 } else if radius > max_r { max_r } else { radius }
+    if r == 0 {
+        fill_rect(mut fb, rect, color)
+        return
+    }
+    let bounds = clip_to_fb(fb, rect)
+    if bounds.is_empty() { return }
+
+    let rf = r.to_f64()
+    let inner_x0 = rect.x + r
+    let inner_x1 = rect.right() - r
+    let inner_y0 = rect.y + r
+    let inner_y1 = rect.bottom() - r
+    let base_a = color.a.to_f64()
+
+    for py in bounds.y..bounds.bottom() {
+        let in_mid_y = py >= inner_y0 && py < inner_y1
+        let pyf = py.to_f64() + 0.5
+        let yu = py.to_u32()
+        for px in bounds.x..bounds.right() {
+            if in_mid_y || (px >= inner_x0 && px < inner_x1) {
+                fb.blend_pixel(px.to_u32(), yu, color)
+            } else {
+                let d = rounded_rect_sdf(rect, rf, px.to_f64() + 0.5, pyf)
+                let cov = std.f64.clamp(0.5 - d, 0.0, 1.0)
+                if cov > 0.0 {
+                    let a = std.f64.round(cov * base_a).to_u8()
+                    if a > 0u8 {
+                        fb.blend_pixel(
+                            px.to_u32(),
+                            yu,
+                            bc_color.Rgba8 { r: color.r, g: color.g, b: color.b, a },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Draws an anti-aliased inner border around a rounded rectangle.
+pub fn stroke_rounded_rect(
+    mut fb: bc_render.Framebuffer,
+    rect: Rect,
+    radius: i32,
+    thickness: i32,
+    color: bc_color.Rgba8,
+) {
+    if color.a == 0u8 || rect.is_empty() || thickness <= 0 { return }
+    let min_dim = if rect.w < rect.h { rect.w } else { rect.h }
+    let max_r = min_dim / 2
+    let r = if radius < 0 { 0 } else if radius > max_r { max_r } else { radius }
+    if r == 0 {
+        stroke_rect(mut fb, rect, thickness, color)
+        return
+    }
+    let bounds = clip_to_fb(fb, rect)
+    if bounds.is_empty() { return }
+
+    let rf = r.to_f64()
+    let tf = thickness.to_f64()
+    let base_a = color.a.to_f64()
+    let skip_x0 = rect.x + r + thickness + 1
+    let skip_x1 = rect.right() - r - thickness - 1
+    let skip_y0 = rect.y + r + thickness + 1
+    let skip_y1 = rect.bottom() - r - thickness - 1
+
+    for py in bounds.y..bounds.bottom() {
+        let pyf = py.to_f64() + 0.5
+        let yu = py.to_u32()
+        let in_skip_y = py >= skip_y0 && py < skip_y1
+        for px in bounds.x..bounds.right() {
+            if in_skip_y && px >= skip_x0 && px < skip_x1 {
+                continue
+            }
+            let d = rounded_rect_sdf(rect, rf, px.to_f64() + 0.5, pyf)
+            let cov_out = std.f64.clamp(0.5 - d, 0.0, 1.0)
+            let cov_in = std.f64.clamp(0.5 - (d + tf), 0.0, 1.0)
+            let cov = cov_out * (1.0 - cov_in)
+            if cov > 0.0 {
+                let a = std.f64.round(cov * base_a).to_u8()
+                if a > 0u8 {
+                    fb.blend_pixel(
+                        px.to_u32(),
+                        yu,
+                        bc_color.Rgba8 { r: color.r, g: color.g, b: color.b, a },
+                    )
+                }
+            }
+        }
+    }
+}
+
+/// Blits `src` into `dst_rect` on `dst`, scaling cleanly when sizes differ.
+pub fn blit_framebuffer(
+    mut dst: bc_render.Framebuffer,
+    dst_rect: Rect,
+    src: bc_render.Framebuffer,
+) {
+    if dst_rect.is_empty() || src.width == 0u32 || src.height == 0u32 { return }
+    let bounds = clip_to_fb(dst, dst_rect)
+    if bounds.is_empty() { return }
+
+    let same_size = src.width.to_i32() == dst_rect.w && src.height.to_i32() == dst_rect.h
+    let src_w = src.width.to_u64()
+    let dst_w = dst.width.to_u64()
+    let sw_i = src.width.to_i64()
+    let sh_i = src.height.to_i64()
+    let dw_i = dst_rect.w.to_i64()
+    let dh_i = dst_rect.h.to_i64()
+
+    for py in bounds.y..bounds.bottom() {
+        let ly = (py - dst_rect.y).to_i64()
+        let sy = if same_size { ly } else { (ly * sh_i) / dh_i }
+        let sy_clamped = if sy < 0 { 0u64 } else if sy >= sh_i { (sh_i - 1).to_u64() } else { sy.to_u64() }
+        let src_row = sy_clamped * src_w * 4
+        let dst_row = py.to_u64() * dst_w * 4
+        let py_u = py.to_u32()
+
+        for px in bounds.x..bounds.right() {
+            let lx = (px - dst_rect.x).to_i64()
+            let sx = if same_size { lx } else { (lx * sw_i) / dw_i }
+            let sx_clamped = if sx < 0 { 0u64 } else if sx >= sw_i { (sw_i - 1).to_u64() } else { sx.to_u64() }
+            let si = src_row + sx_clamped * 4
+            let a = src.rgba[si + 3]
+            if a == 255u8 {
+                let di = dst_row + px.to_u64() * 4
+                dst.rgba[di] = src.rgba[si]
+                dst.rgba[di + 1] = src.rgba[si + 1]
+                dst.rgba[di + 2] = src.rgba[si + 2]
+                dst.rgba[di + 3] = 255u8
+            } else if a > 0u8 {
+                dst.blend_pixel(
+                    px.to_u32(),
+                    py_u,
+                    bc_color.Rgba8 {
+                        r: src.rgba[si]
+                        g: src.rgba[si + 1]
+                        b: src.rgba[si + 2]
+                        a
+                    },
+                )
+            }
+        }
+    }
+}
+
+/// Extracts camera basis `(right, up, toward_eye)` from `cam.view_matrix()`.
+priv fn camera_view_basis(cam: bc_render.Camera) -> (bc_math.Vec3, bc_math.Vec3, bc_math.Vec3) {
+    let vm = cam.view_matrix()
+    let right = bc_math.Vec3.new(vm.m[0], vm.m[1], vm.m[2])
+    let up = bc_math.Vec3.new(vm.m[4], vm.m[5], vm.m[6])
+    let toward_eye = bc_math.Vec3.new(vm.m[8], vm.m[9], vm.m[10])
+    (right, up, toward_eye)
+}
+
+/// Projects a unit-cube vertex to 2D coordinates inside `rect`.
+priv fn project_cube_pt(
+    v: bc_math.Vec3,
+    right: bc_math.Vec3,
+    up: bc_math.Vec3,
+    cx: f64,
+    cy: f64,
+    scale: f64,
+) -> bc_math.Vec2 {
+    bc_math.Vec2.new(cx + v.dot(right) * scale, cy - v.dot(up) * scale)
+}
+
+/// Computes the 2D edge cross product `(b - a) x (p - a)`.
+priv fn edge_fn(a: bc_math.Vec2, b: bc_math.Vec2, px: f64, py: f64) -> f64 {
+    (b.x - a.x) * (py - a.y) - (b.y - a.y) * (px - a.x)
+}
+
+/// Fills a convex 2D triangle clipped to `clip`.
+priv fn fill_tri(
+    mut fb: bc_render.Framebuffer,
+    clip: Rect,
+    a: bc_math.Vec2,
+    b: bc_math.Vec2,
+    c: bc_math.Vec2,
+    color: bc_color.Rgba8,
+) {
+    let area = edge_fn(a, b, c.x, c.y)
+    if std.f64.abs(area) < 1.0e-6 { return }
+    let (v0, v1, v2) = if area > 0.0 { (a, b, c) } else { (a, c, b) }
+    let min_x = std.f64.floor(std.f64.min(v0.x, std.f64.min(v1.x, v2.x))).to_i32()
+    let max_x = std.f64.ceil(std.f64.max(v0.x, std.f64.max(v1.x, v2.x))).to_i32()
+    let min_y = std.f64.floor(std.f64.min(v0.y, std.f64.min(v1.y, v2.y))).to_i32()
+    let max_y = std.f64.ceil(std.f64.max(v0.y, std.f64.max(v1.y, v2.y))).to_i32()
+    let tri_box = Rect.new(min_x, min_y, max_x - min_x + 1, max_y - min_y + 1).intersect(clip)
+    if tri_box.is_empty() { return }
+
+    for py in tri_box.y..tri_box.bottom() {
+        let pyf = py.to_f64() + 0.5
+        let yu = py.to_u32()
+        for px in tri_box.x..tri_box.right() {
+            let pxf = px.to_f64() + 0.5
+            let e0 = edge_fn(v0, v1, pxf, pyf)
+            let e1 = edge_fn(v1, v2, pxf, pyf)
+            let e2 = edge_fn(v2, v0, pxf, pyf)
+            if e0 >= 0.0 && e1 >= 0.0 && e2 >= 0.0 {
+                fb.blend_pixel(px.to_u32(), yu, color)
+            }
+        }
+    }
+}
+
+/// Fills a convex 2D quad as two triangles.
+priv fn fill_quad(
+    mut fb: bc_render.Framebuffer,
+    clip: Rect,
+    p0: bc_math.Vec2,
+    p1: bc_math.Vec2,
+    p2: bc_math.Vec2,
+    p3: bc_math.Vec2,
+    color: bc_color.Rgba8,
+) {
+    fill_tri(mut fb, clip, p0, p1, p2, color)
+    fill_tri(mut fb, clip, p0, p2, p3, color)
+}
+
+/// Returns the face normal, four corner vertices, short glyph, and view name for face `idx` in `0..6`.
+priv fn cube_face_def(idx: u64) -> (bc_math.Vec3, [bc_math.Vec3; 4], str, str) {
+    if idx == 0 {
+        // Front (-Y)
+        (
+            bc_math.Vec3.new(0.0, -1.0, 0.0),
+            [
+                bc_math.Vec3.new(-1.0, -1.0, -1.0),
+                bc_math.Vec3.new(1.0, -1.0, -1.0),
+                bc_math.Vec3.new(1.0, -1.0, 1.0),
+                bc_math.Vec3.new(-1.0, -1.0, 1.0),
+            ],
+            "F",
+            "Front",
+        )
+    } else if idx == 1 {
+        // Back (+Y)
+        (
+            bc_math.Vec3.new(0.0, 1.0, 0.0),
+            [
+                bc_math.Vec3.new(1.0, 1.0, -1.0),
+                bc_math.Vec3.new(-1.0, 1.0, -1.0),
+                bc_math.Vec3.new(-1.0, 1.0, 1.0),
+                bc_math.Vec3.new(1.0, 1.0, 1.0),
+            ],
+            "B",
+            "Back",
+        )
+    } else if idx == 2 {
+        // Right (+X)
+        (
+            bc_math.Vec3.new(1.0, 0.0, 0.0),
+            [
+                bc_math.Vec3.new(1.0, -1.0, -1.0),
+                bc_math.Vec3.new(1.0, 1.0, -1.0),
+                bc_math.Vec3.new(1.0, 1.0, 1.0),
+                bc_math.Vec3.new(1.0, -1.0, 1.0),
+            ],
+            "R",
+            "Right",
+        )
+    } else if idx == 3 {
+        // Left (-X)
+        (
+            bc_math.Vec3.new(-1.0, 0.0, 0.0),
+            [
+                bc_math.Vec3.new(-1.0, 1.0, -1.0),
+                bc_math.Vec3.new(-1.0, -1.0, -1.0),
+                bc_math.Vec3.new(-1.0, -1.0, 1.0),
+                bc_math.Vec3.new(-1.0, 1.0, 1.0),
+            ],
+            "L",
+            "Left",
+        )
+    } else if idx == 4 {
+        // Top (+Z)
+        (
+            bc_math.Vec3.new(0.0, 0.0, 1.0),
+            [
+                bc_math.Vec3.new(-1.0, -1.0, 1.0),
+                bc_math.Vec3.new(1.0, -1.0, 1.0),
+                bc_math.Vec3.new(1.0, 1.0, 1.0),
+                bc_math.Vec3.new(-1.0, 1.0, 1.0),
+            ],
+            "T",
+            "Top",
+        )
+    } else {
+        // Bottom (-Z)
+        (
+            bc_math.Vec3.new(0.0, 0.0, -1.0),
+            [
+                bc_math.Vec3.new(-1.0, 1.0, -1.0),
+                bc_math.Vec3.new(1.0, 1.0, -1.0),
+                bc_math.Vec3.new(1.0, -1.0, -1.0),
+                bc_math.Vec3.new(-1.0, -1.0, -1.0),
+            ],
+            "D",
+            "Bottom",
+        )
+    }
+}
+
+/// Computes projected clickable bounding rectangles for visible ViewCube faces.
+pub fn view_cube_face_hits(rect: Rect, cam: bc_render.Camera) -> Vec<(str, Rect)> {
+    let out: Vec<(str, Rect)> = []
+    if rect.w < 24 || rect.h < 24 { return out }
+    let (right, up, toward_eye) = camera_view_basis(cam)
+    let min_side = (if rect.w < rect.h { rect.w } else { rect.h }).to_f64()
+    let cx = rect.x.to_f64() + rect.w.to_f64() * 0.54
+    let cy = rect.y.to_f64() + rect.h.to_f64() * 0.44
+    let scale = min_side * 0.24
+
+    for fi in 0..6u64 {
+        let (normal, corners, _, view_name) = cube_face_def(fi)
+        let facing = normal.dot(toward_eye)
+        if facing <= 0.12 { continue }
+        let p0 = project_cube_pt(corners[0], right, up, cx, cy, scale)
+        let p1 = project_cube_pt(corners[1], right, up, cx, cy, scale)
+        let p2 = project_cube_pt(corners[2], right, up, cx, cy, scale)
+        let p3 = project_cube_pt(corners[3], right, up, cx, cy, scale)
+        let fcx = (p0.x + p1.x + p2.x + p3.x) * 0.25
+        let fcy = (p0.y + p1.y + p2.y + p3.y) * 0.25
+        let half = std.f64.max(8.0, scale * 0.52 * facing)
+        let hr = Rect.new(
+            std.f64.round(fcx - half).to_i32(),
+            std.f64.round(fcy - half).to_i32(),
+            std.f64.round(half * 2.0).to_i32(),
+            std.f64.round(half * 2.0).to_i32(),
+        ).intersect(rect)
+        if !hr.is_empty() {
+            out.push((view_name, hr))
+        }
+    }
+    out
+}
+
+/// Renders an interactive projected 3D orientation ViewCube and XYZ triad inside `rect`.
+pub fn draw_view_cube(
+    mut fb: bc_render.Framebuffer,
+    rect: Rect,
+    cam: bc_render.Camera,
+    theme: bc_color.CadTheme,
+) {
+    if rect.w < 24 || rect.h < 24 { return }
+    let clip = clip_to_fb(fb, rect)
+    if clip.is_empty() { return }
+
+    // Draw subtle translucent container card.
+    let bg_base = bc_color.to_rgba8(theme.bg_elevated)
+    let card_bg = bc_color.Rgba8 { r: bg_base.r, g: bg_base.g, b: bg_base.b, a: 215u8 }
+    let border_col = bc_color.to_rgba8(theme.border)
+    fill_rounded_rect(mut fb, rect, 8, card_bg)
+    stroke_rounded_rect(mut fb, rect, 8, 1, border_col)
+
+    let (right, up, toward_eye) = camera_view_basis(cam)
+    let min_side = (if rect.w < rect.h { rect.w } else { rect.h }).to_f64()
+    let cx = rect.x.to_f64() + rect.w.to_f64() * 0.54
+    let cy = rect.y.to_f64() + rect.h.to_f64() * 0.44
+    let scale = min_side * 0.24
+
+    let is_dark = theme.kind == .Dark
+    let light_dir = bc_math.Vec3.new(0.45, -0.55, 0.70).normalize()
+    let edge_col = bc_color.to_rgba8(theme.border_focus)
+    let text_col = bc_color.to_rgba8(theme.text_primary)
+
+    // Draw visible cube faces shaded by orientation.
+    for fi in 0..6u64 {
+        let (normal, corners, glyph, _) = cube_face_def(fi)
+        let facing = normal.dot(toward_eye)
+        if facing <= 0.02 { continue }
+
+        let p0 = project_cube_pt(corners[0], right, up, cx, cy, scale)
+        let p1 = project_cube_pt(corners[1], right, up, cx, cy, scale)
+        let p2 = project_cube_pt(corners[2], right, up, cx, cy, scale)
+        let p3 = project_cube_pt(corners[3], right, up, cx, cy, scale)
+
+        let ndotl = std.f64.clamp(normal.dot(light_dir) * 0.5 + 0.5, 0.0, 1.0)
+        let shade = if is_dark {
+            bc_color.lerp(theme.bg_window, theme.bg_elevated, (0.35 + ndotl * 0.65).to_f32())
+        } else {
+            bc_color.lerp(theme.border, theme.bg_elevated, (0.30 + ndotl * 0.70).to_f32())
+        }
+        let face_col = bc_color.to_rgba8(shade)
+        fill_quad(mut fb, clip, p0, p1, p2, p3, face_col)
+
+        fb.draw_line_aa(p0.x, p0.y, p1.x, p1.y, edge_col)
+        fb.draw_line_aa(p1.x, p1.y, p2.x, p2.y, edge_col)
+        fb.draw_line_aa(p2.x, p2.y, p3.x, p3.y, edge_col)
+        fb.draw_line_aa(p3.x, p3.y, p0.x, p0.y, edge_col)
+
+        if facing > 0.25 {
+            let fcx = (p0.x + p1.x + p2.x + p3.x) * 0.25
+            let fcy = (p0.y + p1.y + p2.y + p3.y) * 0.25
+            let tx = std.f64.round(fcx).to_i32() - (FONT_W / 2u32).to_i32()
+            let ty = std.f64.round(fcy).to_i32() - (FONT_H / 2u32).to_i32()
+            draw_text_clipped(mut fb, clip, tx, ty, glyph, text_col, 1u32)
+        }
+    }
+
+    // Draw XYZ axis triad in the bottom-left corner of the ViewCube widget.
+    let ox = rect.x.to_f64() + 16.0
+    let oy = rect.bottom().to_f64() - 16.0
+    let axis_len = min_side * 0.16
+    let axes: [(bc_math.Vec3, bc_color.Rgba8, str); 3] = [
+        (bc_math.Vec3.unit_x(), bc_color.to_rgba8(theme.axis_x), "X"),
+        (bc_math.Vec3.unit_y(), bc_color.to_rgba8(theme.axis_y), "Y"),
+        (bc_math.Vec3.unit_z(), bc_color.to_rgba8(theme.axis_z), "Z"),
+    ]
+    for ai in 0..3u64 {
+        let (dir, col, label) = axes[ai]
+        let ex = ox + dir.dot(right) * axis_len
+        let ey = oy - dir.dot(up) * axis_len
+        fb.draw_line_aa(ox, oy, ex, ey, col)
+        let lx = std.f64.round(ex).to_i32() - 3
+        let ly = std.f64.round(ey).to_i32() - 6
+        draw_text_clipped(mut fb, clip, lx, ly, label, col, 1u32)
+    }
+}

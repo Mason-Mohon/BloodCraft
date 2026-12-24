@@ -1,0 +1,10 @@
+Package {
+    name: "bc_ui_kit"
+    caps: []
+    deps: [
+        Dep { name: "bc_math", source: .Path { path: "../bc_math" } }
+        Dep { name: "bc_color", source: .Path { path: "../bc_color" } }
+        Dep { name: "bc_catalog", source: .Path { path: "../bc_catalog" } }
+        Dep { name: "bc_render", source: .Path { path: "../bc_render" } }
+    ]
+}

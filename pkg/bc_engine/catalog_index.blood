@@ -1,0 +1,795 @@
+/// Zero-allocation exact lookup table covering all 1,223 SolidCraft/BloodCraft catalog commands.
+namespace bc_engine
+
+/// Extracts the domain prefix before the first `.` in a command ID.
+pub fn command_prefix(cmd_id: str) -> str {
+    let bytes: [u8] = cmd_id
+    for i in 0..bytes.len() {
+        if bytes[i] == '.' {
+            let pre: view str = cmd_id[0..i]
+            return pre.to_owned()
+        }
+    }
+    cmd_id.clone()
+}
+
+priv fn is_cat_annotation(cmd_id: str) -> bool {
+    match cmd_id {
+        "annotation.begin" | "annotation.cancel" | "annotation.check" | "annotation.choices" => true
+        "annotation.datum.add" | "annotation.datum.delete" | "annotation.datum.edit" | "annotation.datum.inspect" => true
+        "annotation.finish" | "annotation.frame.add" | "annotation.frame.delete" | "annotation.frame.edit" => true
+        "annotation.frame.inspect" | "annotation.list" | "annotation.plane.add" | "annotation.plane.delete" => true
+        "annotation.plane.edit" | "annotation.plane.list" | "annotation.standard" => true
+        _ => false
+    }
+}
+
+priv fn is_cat_appearance(cmd_id: str) -> bool {
+    match cmd_id {
+        "appearance.assign" | "appearance.chain" | "appearance.copy" | "appearance.favorite" => true
+        "appearance.library" | "appearance.list" | "appearance.paint" | "appearance.paste" => true
+        "appearance.pick_up" | "appearance.replace" => true
+        _ => false
+    }
+}
+
+priv fn is_cat_assemble(cmd_id: str) -> bool {
+    match cmd_id {
+        "assemble.begin" | "assemble.cancel" | "assemble.finish" => true
+        _ => false
+    }
+}
+
+priv fn is_cat_assembly(cmd_id: str) -> bool {
+    match cmd_id {
+        "assembly.bom" | "assembly.bom.item.set" | "assembly.bom.renumber" | "assembly.constraint.create" => true
+        "assembly.constraint.edit" | "assembly.drag_scope" | "assembly.intended_contact.add" | "assembly.intended_contact.list" => true
+        "assembly.intended_contact.remove" | "assembly.mass_properties" | "assembly.propagate" | "assembly.stability" => true
+        _ => false
+    }
+}
+
+priv fn is_cat_bend_note(cmd_id: str) -> bool {
+    match cmd_id {
+        "bend_note.delete" | "bend_note.list" | "bend_note.place" => true
+        _ => false
+    }
+}
+
+priv fn is_cat_body(cmd_id: str) -> bool {
+    match cmd_id {
+        "body.collision" | "body.edge_lines" | "body.mass" | "body.print_face" => true
+        "body.print_faces" | "body.remove_history" | "body.rename" | "body.repair" => true
+        "body.triangle_edges" => true
+        _ => false
+    }
+}
+
+priv fn is_cat_browser(cmd_id: str) -> bool {
+    match cmd_id {
+        "browser.collapse_all" | "browser.expand_all" | "browser.expand_visible" | "browser.find" => true
+        "browser.group" | "browser.isolate" | "browser.move" | "browser.opacity" => true
+        "browser.order" | "browser.rename_group" | "browser.reparent" | "browser.show_all" => true
+        "browser.show_hidden_at" | "browser.swap_visibility" | "browser.toggle_planes" | "browser.toggle_reference" => true
+        "browser.ungroup" | "browser.unisolate" | "browser.visibility" => true
+        _ => false
+    }
+}
+
+priv fn is_cat_canvas(cmd_id: str) -> bool {
+    match cmd_id {
+        "canvas.calibrate" | "canvas.decal" | "canvas.delete" | "canvas.edit" => true
+        "canvas.frame_sketch" | "canvas.insert" | "canvas.straighten" | "canvas.to_sketch" => true
+        _ => false
+    }
+}
+
+priv fn is_cat_component(cmd_id: str) -> bool {
+    match cmd_id {
+        "component.activate" | "component.activate.parent" | "component.break_link" | "component.capture_position" => true
+        "component.copies" | "component.copy_bodies" | "component.create" | "component.cycle_color" => true
+        "component.delete" | "component.edit_in_place" | "component.extract" | "component.finish_edit" => true
+        "component.from_bodies" | "component.hide_history" | "component.insert_design" | "component.link_mode" => true
+        "component.links" | "component.list" | "component.metadata" | "component.metadata.set" => true
+        "component.mirror" | "component.move_bodies" | "component.move_features" | "component.move_sketches" => true
+        "component.move_sketches.to_parts" | "component.paste_from_design" | "component.paste_new" | "component.physical_override" => true
+        "component.properties" | "component.relink" | "component.rename" | "component.replace_with_link" => true
+        "component.revert_position" | "component.save_part" | "component.set_color" | "component.set_link_parameters" => true
+        "component.show_history" | "component.split_all" | "component.unlock" | "component.update_links" => true
+        _ => false
+    }
+}
+
+priv fn is_cat_config(cmd_id: str) -> bool {
+    match cmd_id {
+        "config.activate" | "config.column" | "config.configure" | "config.preview" => true
+        "config.rebuild_all" | "config.row" | "config.rule" | "config.rules" => true
+        "config.table" | "config.update_from_design" => true
+        _ => false
+    }
+}
+
+priv fn is_cat_construct(cmd_id: str) -> bool {
+    match cmd_id {
+        "construct.axis" | "construct.axis.edge" | "construct.axis.normal_to_face" | "construct.axis.through_cylinder" => true
+        "construct.axis.two_planes" | "construct.axis.two_points" | "construct.plane" | "construct.plane.along_path" => true
+        "construct.plane.at_angle" | "construct.plane.axis_point" | "construct.plane.midplane" | "construct.plane.offset" => true
+        "construct.plane.perpendicular" | "construct.plane.square_to_line" | "construct.plane.tangent" | "construct.plane.three_points" => true
+        "construct.plane.two_edges" | "construct.point" | "construct.point.along_path" | "construct.point.average" => true
+        "construct.point.center" | "construct.point.edge_plane" | "construct.point.three_planes" | "construct.point.two_edges" => true
+        "construct.point.vertex" => true
+        _ => false
+    }
+}
+
+priv fn is_cat_contact(cmd_id: str) -> bool {
+    match cmd_id {
+        "contact.check" | "contact.create" | "contact.disable_all" | "contact.edit" => true
+        "contact.enable_all" | "contact.enable_sets" | "contact.list" => true
+        _ => false
+    }
+}
+
+priv fn is_cat_diagnostics(cmd_id: str) -> bool {
+    match cmd_id {
+        "diagnostics.crash_report" | "diagnostics.crash_reports" | "diagnostics.crash_reports.clear" | "diagnostics.crash_test" => true
+        "diagnostics.profile" | "diagnostics.report_issue" | "diagnostics.report_issue_status" | "diagnostics.validation" => true
+        _ => false
+    }
+}
+
+priv fn is_cat_doc(cmd_id: str) -> bool {
+    match cmd_id {
+        "doc.info" | "doc.open" | "doc.recover" | "doc.recovery_discard" => true
+        "doc.recovery_list" => true
+        _ => false
+    }
+}
+
+priv fn is_cat_document(cmd_id: str) -> bool {
+    match cmd_id {
+        "document.activate" | "document.certify_geometry" | "document.close" | "document.inspect" => true
+        "document.list" | "document.metadata" | "document.metadata.remove" | "document.metadata.set" => true
+        "document.revision" | "document.units" => true
+        _ => false
+    }
+}
+
+priv fn is_cat_drawing(cmd_id: str) -> bool {
+    match cmd_id {
+        "drawing.annotations.align" | "drawing.annotations.space" | "drawing.auto_center_mark.exclude" | "drawing.auto_center_mark.include" => true
+        "drawing.auto_center_mark.inspect" | "drawing.auto_center_mark.set" | "drawing.balloon" | "drawing.balloon.add" => true
+        "drawing.balloon.auto" | "drawing.balloon.delete" | "drawing.balloon.edit" | "drawing.balloon.inspect" => true
+        "drawing.balloon.repair" | "drawing.break.preview" | "drawing.center_circle.add" | "drawing.center_circle.edit" => true
+        "drawing.center_circle.inspect" | "drawing.center_circle.remove" | "drawing.center_line.add" | "drawing.center_line.edit" => true
+        "drawing.center_line.inspect" | "drawing.center_line.remove" | "drawing.center_mark.add" | "drawing.center_mark.edit" => true
+        "drawing.center_mark.inspect" | "drawing.center_mark.remove" | "drawing.center_marks.from_holes" | "drawing.centre_line" => true
+        "drawing.centre_mark" | "drawing.check" | "drawing.check.planned" | "drawing.close" => true
+        "drawing.create" | "drawing.datum" | "drawing.delete" | "drawing.dimension" => true
+        "drawing.dimension.add" | "drawing.dimension.attach" | "drawing.dimension.chain" | "drawing.dimension.edit" => true
+        "drawing.dimension.from_model" | "drawing.dimension.from_model.planned" | "drawing.dimension.inspect" | "drawing.dimension.repair" => true
+        "drawing.dimension.snaps" | "drawing.dimension.suggest" | "drawing.dimension.tidy" | "drawing.dimension_spacing.set" => true
+        "drawing.export" | "drawing.fill.delete" | "drawing.fill.edit" | "drawing.fill.inspect" => true
+        "drawing.fill.profiles" | "drawing.gdt" | "drawing.gdt.choices" | "drawing.gdt.datum.add" => true
+        "drawing.gdt.datum.edit" | "drawing.gdt.datum.inspect" | "drawing.gdt.datum.remove" | "drawing.gdt.frame.add" => true
+        "drawing.gdt.frame.edit" | "drawing.gdt.frame.inspect" | "drawing.gdt.frame.remove" | "drawing.gdt.standard" => true
+        "drawing.hardware_callout.add" | "drawing.hatch" | "drawing.hole_callout" | "drawing.hole_callout.planned" => true
+        "drawing.image" | "drawing.image.add" | "drawing.inspect" | "drawing.leader" => true
+        "drawing.line" | "drawing.list" | "drawing.note" | "drawing.note.add" => true
+        "drawing.note.chamfer" | "drawing.note.delete" | "drawing.note.edit" | "drawing.note.inspect" => true
+        "drawing.object.move" | "drawing.open" | "drawing.open_file" | "drawing.parts_list" => true
+        "drawing.parts_list.renumber" | "drawing.pattern.delete" | "drawing.pattern.import" | "drawing.pattern.inspect" => true
+        "drawing.print" | "drawing.properties" | "drawing.properties.remove" | "drawing.properties.set" => true
+        "drawing.replace_model" | "drawing.resources" | "drawing.revise" | "drawing.revise.planned" => true
+        "drawing.revision" | "drawing.revision.add" | "drawing.revision.delete" | "drawing.revision.edit" => true
+        "drawing.revision.tag.add" | "drawing.revision.tag.add.planned" | "drawing.revision.tag.delete" | "drawing.revision.tag.edit" => true
+        "drawing.revision_table" | "drawing.save_file" | "drawing.scene" | "drawing.scene.hit" => true
+        "drawing.scene.line" | "drawing.set" | "drawing.sheet.add" | "drawing.sheet.delete" => true
+        "drawing.sheet.reorder" | "drawing.sheet.set" | "drawing.sheet_sketch" | "drawing.sketch.create" => true
+        "drawing.sketch.edit" | "drawing.sketch.fill" | "drawing.sketch.inspect" | "drawing.status" => true
+        "drawing.surface_texture" | "drawing.symbol.define" | "drawing.symbol.delete" | "drawing.symbol.edit" => true
+        "drawing.symbol.place" | "drawing.symbol.placed.delete" | "drawing.symbol.placed.edit" | "drawing.symbol.placed.inspect" => true
+        "drawing.table.add" | "drawing.table.delete" | "drawing.table.edit" | "drawing.table.edit.planned" => true
+        "drawing.table.inspect" | "drawing.template.apply" | "drawing.template.import" | "drawing.template.list" => true
+        "drawing.template.save" | "drawing.title_block.logo" | "drawing.update" | "drawing.update.planned" => true
+        "drawing.view.auxiliary" | "drawing.view.auxiliary.planned" | "drawing.view.base" | "drawing.view.base.planned" => true
+        "drawing.view.break" | "drawing.view.copy_to_sheet" | "drawing.view.copy_to_sheet.planned" | "drawing.view.detail" => true
+        "drawing.view.detail.planned" | "drawing.view.draft" | "drawing.view.edit" | "drawing.view.flat" => true
+        "drawing.view.flat_pattern" | "drawing.view.inspect" | "drawing.view.move" | "drawing.view.move_to_sheet" => true
+        "drawing.view.move_to_sheet.planned" | "drawing.view.pictorial" | "drawing.view.projected" | "drawing.view.projected.planned" => true
+        "drawing.view.projection_for" | "drawing.view.section" | "drawing.view.section.planned" | "drawing.view.snapshot" => true
+        "drawing.view.standard" | "drawing.views.align" | "drawing.weld" => true
+        _ => false
+    }
+}
+
+priv fn is_cat_edit(cmd_id: str) -> bool {
+    match cmd_id {
+        "edit.checkpoint" | "edit.redo" | "edit.repeat" | "edit.restore_checkpoint" => true
+        "edit.undo" => true
+        _ => false
+    }
+}
+
+priv fn is_cat_engine(cmd_id: str) -> bool {
+    match cmd_id {
+        "engine.commands" | "engine.describe" | "engine.script_types" => true
+        _ => false
+    }
+}
+
+priv fn is_cat_explode(cmd_id: str) -> bool {
+    match cmd_id {
+        "explode.create" | "explode.delete" | "explode.list" | "explode.show" => true
+        _ => false
+    }
+}
+
+priv fn is_cat_expr(cmd_id: str) -> bool {
+    match cmd_id {
+        "expr.evaluate" => true
+        _ => false
+    }
+}
+
+priv fn is_cat_face(cmd_id: str) -> bool {
+    match cmd_id {
+        "face.delete" => true
+        _ => false
+    }
+}
+
+priv fn is_cat_file(cmd_id: str) -> bool {
+    match cmd_id {
+        "file.apps" | "file.copy" | "file.export" | "file.export_3mf" => true
+        "file.export_face_dxf" | "file.export_mjcf" | "file.export_obj" | "file.export_sdf" => true
+        "file.export_step" | "file.export_stl" | "file.export_urdf" | "file.export_urdf_options" => true
+        "file.export_view_dxf" | "file.gerber_files" | "file.gpg_keys" | "file.import" => true
+        "file.import_cache_clear" | "file.insert_gerber" | "file.insert_mesh" | "file.insert_step" => true
+        "file.locks" | "file.move" | "file.new" | "file.open_in_easyprint" => true
+        "file.package" | "file.revert_saved" | "file.save" | "file.save_all" => true
+        "file.save_as" | "file.save_mesh" | "file.send_to_app" | "file.send_to_slicer" => true
+        "file.slicers" | "file.stl_to_step" | "file.trash" | "file.verify" => true
+        "file.verify_export" => true
+        _ => false
+    }
+}
+
+priv fn is_cat_form(cmd_id: str) -> bool {
+    match cmd_id {
+        "form.blend.export" | "form.blend.import" | "form.edit" | "form.edit_face" => true
+        "form.extrude" | "form.pipe" | "form.prototype.close" | "form.prototype.commit" => true
+        "form.prototype.create" | "form.prototype.detach_surface" | "form.prototype.extrude_drag" | "form.prototype.finish_options" => true
+        "form.prototype.freeze" | "form.prototype.insert_edge" | "form.prototype.insert_loop" | "form.prototype.insert_points" => true
+        "form.prototype.inspect" | "form.prototype.isolate" | "form.prototype.make_circular" | "form.prototype.make_symmetric" => true
+        "form.prototype.match" | "form.prototype.parameters" | "form.prototype.project" | "form.prototype.pull" => true
+        "form.prototype.quality" | "form.prototype.redo" | "form.prototype.refine" | "form.prototype.set_surface_vertices" => true
+        "form.prototype.set_vertices" | "form.prototype.smooth" | "form.prototype.symmetry" | "form.prototype.tool.apply" => true
+        "form.prototype.tool.begin" | "form.prototype.tool.cancel" | "form.prototype.tool.preview" | "form.prototype.topology" => true
+        "form.prototype.transform" | "form.prototype.undo" | "form.prototype.unweld" | "form.prototype.validate" => true
+        "form.prototype.weld" | "form.refined_weld" | "form.refined_weld.remove" | "form.repair" => true
+        "form.surface" => true
+        _ => false
+    }
+}
+
+priv fn is_cat_frame(cmd_id: str) -> bool {
+    match cmd_id {
+        "frame.cope" | "frame.end_cap" | "frame.end_plate" | "frame.end_plate.inspect" => true
+        "frame.end_plate.split" | "frame.export_cope_dxf" | "frame.gusset" | "frame.joint_plate" => true
+        "frame.joint_plate.check" | "frame.member" | "frame.multi_trim" | "frame.plate" => true
+        "frame.profile.insert" | "frame.profile.list" | "frame.profile.properties" | "frame.remove_member" => true
+        "frame.rotate_member" | "frame.trim" => true
+        _ => false
+    }
+}
+
+priv fn is_cat_gear(cmd_id: str) -> bool {
+    match cmd_id {
+        "gear.edit" | "gear.insert" => true
+        _ => false
+    }
+}
+
+priv fn is_cat_generator(cmd_id: str) -> bool {
+    match cmd_id {
+        "generator.check" | "generator.code" | "generator.insert" | "generator.list" => true
+        "generator.parse" | "generator.template" => true
+        _ => false
+    }
+}
+
+priv fn is_cat_inspect(cmd_id: str) -> bool {
+    match cmd_id {
+        "inspect.accessibility" | "inspect.analysis" | "inspect.center_of_mass" | "inspect.classify_points" => true
+        "inspect.clearance" | "inspect.colored_components" | "inspect.compare" | "inspect.compare_picture" => true
+        "inspect.continuity" | "inspect.control_net" | "inspect.control_net_check" | "inspect.curvature_comb" => true
+        "inspect.curvature_map" | "inspect.distance_to_body" | "inspect.draft" | "inspect.environment_map" => true
+        "inspect.face_kernel_info" | "inspect.fastener_rationalize" | "inspect.free_occurrences" | "inspect.hole_stacks" => true
+        "inspect.holes" | "inspect.interference" | "inspect.isocurve" | "inspect.machinability" => true
+        "inspect.measure" | "inspect.minimum_radius" | "inspect.overhang" | "inspect.overhang.report" => true
+        "inspect.parameter_sweep" | "inspect.parameter_variants" | "inspect.section" | "inspect.section.delete" => true
+        "inspect.section.list" | "inspect.section.rename" | "inspect.section.save" | "inspect.section.show" => true
+        "inspect.silhouette" | "inspect.socket_reach" | "inspect.surface_types" | "inspect.sweep_clearance" => true
+        "inspect.thickness" | "inspect.tolerance_stack" | "inspect.where_used" | "inspect.zebra" => true
+        _ => false
+    }
+}
+
+priv fn is_cat_joint(cmd_id: str) -> bool {
+    match cmd_id {
+        "joint.as_built" | "joint.cam" | "joint.create" | "joint.delete" => true
+        "joint.drive" | "joint.dynamics" | "joint.edit" | "joint.find_limits" => true
+        "joint.gear" | "joint.inspect" | "joint.limits" | "joint.list" => true
+        "joint.motion_link" | "joint.origin" | "joint.origin_frame" | "joint.rack_pinion" => true
+        "joint.reach" | "joint.rigid_group" | "joint.screw" | "joint.solve" => true
+        "joint.sweep" => true
+        _ => false
+    }
+}
+
+priv fn is_cat_layout(cmd_id: str) -> bool {
+    match cmd_id {
+        "layout.apply" | "layout.delete" | "layout.get" | "layout.reset" => true
+        "layout.save" | "layout.workspace.select" => true
+        _ => false
+    }
+}
+
+priv fn is_cat_library(cmd_id: str) -> bool {
+    match cmd_id {
+        "library.apply" | "library.create" | "library.entry.add" | "library.entry.copy" => true
+        "library.entry.edit" | "library.entry.favorite" | "library.entry.list" | "library.entry.picks" => true
+        "library.entry.remove" | "library.entry.status" | "library.entry.update" | "library.export" => true
+        "library.inspect" | "library.places.add" | "library.places.list" | "library.places.refresh" => true
+        "library.places.remove" | "library.places.set" => true
+        _ => false
+    }
+}
+
+priv fn is_cat_markup(cmd_id: str) -> bool {
+    match cmd_id {
+        "markup.add" | "markup.delete" | "markup.edit" | "markup.image" => true
+        "markup.list" | "markup.reject" | "markup.reopen" | "markup.reply" => true
+        "markup.resolve" => true
+        _ => false
+    }
+}
+
+priv fn is_cat_material(cmd_id: str) -> bool {
+    match cmd_id {
+        "material.assign" | "material.create" | "material.delete" | "material.edit" => true
+        "material.inspect" | "material.list" | "material.properties.directional" | "material.properties.validate" => true
+        _ => false
+    }
+}
+
+priv fn is_cat_mesh(cmd_id: str) -> bool {
+    match cmd_id {
+        "mesh.convert" | "mesh.reduce" | "mesh.section_stack" => true
+        _ => false
+    }
+}
+
+priv fn is_cat_model(cmd_id: str) -> bool {
+    match cmd_id {
+        "model.body_features" | "model.control_net" | "model.edges" | "model.faces" => true
+        "model.mesh" | "model.select" | "model.threads" => true
+        _ => false
+    }
+}
+
+priv fn is_cat_motion(cmd_id: str) -> bool {
+    match cmd_id {
+        "motion.delete" | "motion.export" | "motion.export_animation" | "motion.interference" => true
+        "motion.list" | "motion.load_case" | "motion.play" | "motion.plot" => true
+        "motion.simulate" | "motion.study" | "motion.trace" | "motion.trace.edit" => true
+        "motion.trace.keep" => true
+        _ => false
+    }
+}
+
+priv fn is_cat_named_selection(cmd_id: str) -> bool {
+    match cmd_id {
+        "named_selection.apply" | "named_selection.delete" | "named_selection.list" | "named_selection.rename" => true
+        "named_selection.save" | "named_selection.update" => true
+        _ => false
+    }
+}
+
+priv fn is_cat_note(cmd_id: str) -> bool {
+    match cmd_id {
+        "note.add" | "note.delete" | "note.list" | "note.update" => true
+        _ => false
+    }
+}
+
+priv fn is_cat_occurrence(cmd_id: str) -> bool {
+    match cmd_id {
+        "occurrence.align" | "occurrence.bom_type" | "occurrence.copy" | "occurrence.drag" => true
+        "occurrence.enable" | "occurrence.ground" | "occurrence.move" | "occurrence.properties" => true
+        "occurrence.reparent" => true
+        _ => false
+    }
+}
+
+priv fn is_cat_panel(cmd_id: str) -> bool {
+    match cmd_id {
+        "panel.action" | "panel.activate" | "panel.close" | "panel.collapse" => true
+        "panel.dismiss" | "panel.float" | "panel.focus" | "panel.focus.next" => true
+        "panel.focus.previous" | "panel.list" | "panel.move" | "panel.move.next_zone" => true
+        "panel.native_close" | "panel.open" | "panel.peek" | "panel.popout" => true
+        "panel.reset_pair" | "panel.resize" | "panel.resize_pair" | "panel.sash.down" => true
+        "panel.sash.left" | "panel.sash.reset" | "panel.sash.right" | "panel.sash.up" => true
+        "panel.toggle" => true
+        _ => false
+    }
+}
+
+priv fn is_cat_parameters(cmd_id: str) -> bool {
+    match cmd_id {
+        "parameters.add" | "parameters.change" | "parameters.comment" | "parameters.complete" => true
+        "parameters.delete" | "parameters.export" | "parameters.favorite" | "parameters.graph" => true
+        "parameters.group.assign" | "parameters.group.create" | "parameters.group.delete" | "parameters.group.rename" => true
+        "parameters.import" | "parameters.list" | "parameters.move" | "parameters.name_driven" => true
+        "parameters.rename" | "parameters.users" => true
+        _ => false
+    }
+}
+
+priv fn is_cat_parts(cmd_id: str) -> bool {
+    match cmd_id {
+        "parts.fastener" | "parts.hole_size" | "parts.insert" | "parts.library" => true
+        "parts.resize" | "parts.seats" => true
+        _ => false
+    }
+}
+
+priv fn is_cat_plastic(cmd_id: str) -> bool {
+    match cmd_id {
+        "plastic.assign_rule" | "plastic.boss" | "plastic.lip" | "plastic.manage_rules" => true
+        "plastic.rest" | "plastic.rules" | "plastic.snap_fit" => true
+        _ => false
+    }
+}
+
+priv fn is_cat_plugin(cmd_id: str) -> bool {
+    match cmd_id {
+        "plugin.check" | "plugin.edit" | "plugin.grants" | "plugin.inspect" => true
+        "plugin.install" | "plugin.last_failure" | "plugin.list" | "plugin.precompile" => true
+        "plugin.preview" | "plugin.remove" | "plugin.revoke" | "plugin.run" => true
+        "plugin.screen" | "plugin.screen_run" | "plugin.screens" | "plugin.tools" => true
+        _ => false
+    }
+}
+
+priv fn is_cat_pointcloud(cmd_id: str) -> bool {
+    match cmd_id {
+        "pointcloud.delete" | "pointcloud.deviation" | "pointcloud.edit" | "pointcloud.insert" => true
+        "pointcloud.list" | "pointcloud.reload" => true
+        _ => false
+    }
+}
+
+priv fn is_cat_pulley(cmd_id: str) -> bool {
+    match cmd_id {
+        "pulley.insert" => true
+        _ => false
+    }
+}
+
+priv fn is_cat_render(cmd_id: str) -> bool {
+    match cmd_id {
+        "render.aging.describe" | "render.backends" | "render.batch" | "render.camera.fit" => true
+        "render.camera.get" | "render.camera.set" | "render.cancel" | "render.coat.bind" => true
+        "render.coat.unbind" | "render.compare" | "render.compare.divider" | "render.effects.describe" => true
+        "render.environment.set" | "render.export" | "render.hdr.inspect" | "render.library.appearance.apply" => true
+        "render.library.describe" | "render.library.environment.apply" | "render.library.list" | "render.library.physical.prepare" => true
+        "render.library.preview" | "render.library.studio.apply" | "render.library.studio.prepare" | "render.library.surface.bind" => true
+        "render.library.surface.prepare" | "render.library.surface.unbind" | "render.library.targets" | "render.lights.add" => true
+        "render.lights.duplicate" | "render.lights.list" | "render.lights.mute" | "render.lights.remove" => true
+        "render.lights.set" | "render.lights.solo" | "render.optics.bind" | "render.optics.unbind" => true
+        "render.output.size" | "render.preflight" | "render.preflight.copy" | "render.preset.apply" => true
+        "render.preset.resolve" | "render.quality.prepare" | "render.result.close" | "render.result.copy" => true
+        "render.result.discard" | "render.result.pin" | "render.result.regrade" | "render.result.select" => true
+        "render.result.view" | "render.scene" | "render.settings.apply" | "render.settings.capture_hdr" => true
+        "render.settings.get" | "render.settings.set" | "render.shot.duplicate" | "render.shot.remove" => true
+        "render.shot.rename" | "render.stage.backdrop" | "render.stage.clear" | "render.stage.ground" => true
+        "render.start" | "render.status" | "render.surface.import" | "render.texture.list" => true
+        "render.texture.remove" => true
+        _ => false
+    }
+}
+
+priv fn is_cat_route(cmd_id: str) -> bool {
+    match cmd_id {
+        "route.accept" | "route.body" | "route.check" | "route.create" => true
+        "route.delete" | "route.edit" | "route.list" => true
+        _ => false
+    }
+}
+
+priv fn is_cat_scan(cmd_id: str) -> bool {
+    match cmd_id {
+        "scan.align" => true
+        _ => false
+    }
+}
+
+priv fn is_cat_select(cmd_id: str) -> bool {
+    match cmd_id {
+        "select.all" | "select.boundary" | "select.clear" | "select.dimensions_on_click" => true
+        "select.edge_loop" | "select.filter" | "select.invert" | "select.mode" => true
+        "select.parallel_edges" | "select.same_look" | "select.set" | "select.sharp_edges" => true
+        _ => false
+    }
+}
+
+priv fn is_cat_selection(cmd_id: str) -> bool {
+    match cmd_id {
+        "selection.delete" | "selection.get" => true
+        _ => false
+    }
+}
+
+priv fn is_cat_settings(cmd_id: str) -> bool {
+    match cmd_id {
+        "settings.profile.apply" | "settings.profile.delete" | "settings.profile.export" | "settings.profile.import" => true
+        "settings.profile.list" | "settings.profile.rename" | "settings.profile.save" => true
+        _ => false
+    }
+}
+
+priv fn is_cat_shaft_spline(cmd_id: str) -> bool {
+    match cmd_id {
+        "shaft_spline.insert" => true
+        _ => false
+    }
+}
+
+priv fn is_cat_sheet(cmd_id: str) -> bool {
+    match cmd_id {
+        "sheet.bead" | "sheet.bend_notes.add" | "sheet.convert" | "sheet.corner_join" => true
+        "sheet.export_bend_table" | "sheet.export_dxf" | "sheet.flange" | "sheet.flat_pattern" => true
+        "sheet.fold" | "sheet.hardware" | "sheet.hem" | "sheet.jog" => true
+        "sheet.manage_rules" | "sheet.measure_body" | "sheet.path_flange" | "sheet.perforate" => true
+        "sheet.recognize" | "sheet.refold" | "sheet.rule_library" | "sheet.rules" => true
+        "sheet.tab" | "sheet.unfold" => true
+        _ => false
+    }
+}
+
+priv fn is_cat_sketch(cmd_id: str) -> bool {
+    match cmd_id {
+        "sketch.arc.center_point" | "sketch.arc.tangent" | "sketch.arc.three_point" | "sketch.arc3d" => true
+        "sketch.auto_constrain" | "sketch.auto_constrain_from_datum" | "sketch.auto_project" | "sketch.blend_curve" => true
+        "sketch.blend_curve3d" | "sketch.break" | "sketch.break_link" | "sketch.brush_3d" => true
+        "sketch.cancel" | "sketch.centerline" | "sketch.chain" | "sketch.chamfer.distance_angle" => true
+        "sketch.chamfer.equal_distance" | "sketch.chamfer.two_distance" | "sketch.circle.center" | "sketch.circle.three_point" => true
+        "sketch.circle.three_tangent" | "sketch.circle.two_point" | "sketch.circle.two_tangent" | "sketch.conic" => true
+        "sketch.constrainer" | "sketch.constraint.along_axis" | "sketch.constraint.coincident" | "sketch.constraint.collinear" => true
+        "sketch.constraint.concentric" | "sketch.constraint.curvature" | "sketch.constraint.equal" | "sketch.constraint.fix" => true
+        "sketch.constraint.horizontal" | "sketch.constraint.horizontal_vertical" | "sketch.constraint.midpoint" | "sketch.constraint.on_plane" => true
+        "sketch.constraint.parallel" | "sketch.constraint.perpendicular" | "sketch.constraint.pierce" | "sketch.constraint.polygon" => true
+        "sketch.constraint.symmetry" | "sketch.constraint.tangent" | "sketch.constraint.vertical" | "sketch.construction" => true
+        "sketch.construction_line" | "sketch.construction_line.angle" | "sketch.construction_line.bisector" | "sketch.construction_line.horizontal" => true
+        "sketch.construction_line.parallel" | "sketch.construction_line.perpendicular" | "sketch.construction_line.tangent_at" | "sketch.construction_line.tangent_external" => true
+        "sketch.construction_line.tangent_two" | "sketch.construction_line.vertical" | "sketch.copy" | "sketch.create" => true
+        "sketch.create3d" | "sketch.crosshairs" | "sketch.cut" | "sketch.delete" => true
+        "sketch.detach_point" | "sketch.dimension" | "sketch.dimension_text" | "sketch.dimension_tolerance" => true
+        "sketch.drag" | "sketch.drag_end" | "sketch.draw.dimensioned" | "sketch.drawing_bounds" => true
+        "sketch.edit" | "sketch.edit_ink" | "sketch.edit_text" | "sketch.ellipse" => true
+        "sketch.equation_curve" | "sketch.equation_curve.edit" | "sketch.erase_ink" | "sketch.export_dxf" => true
+        "sketch.export_svg" | "sketch.extend" | "sketch.fillet" | "sketch.finish" => true
+        "sketch.finish_auto_constrain" | "sketch.fit_curves_to_section" | "sketch.freeze_link" | "sketch.glyphs" => true
+        "sketch.group.close" | "sketch.group.make" | "sketch.group.open" | "sketch.group.properties" => true
+        "sketch.group.ungroup" | "sketch.helix" | "sketch.include_3d" | "sketch.infinite" => true
+        "sketch.insert_airfoil" | "sketch.insert_dxf" | "sketch.insert_svg" | "sketch.inspect" => true
+        "sketch.intersect" | "sketch.intersection_curve" | "sketch.isoparametric_curve" | "sketch.line" => true
+        "sketch.line.midpoint" | "sketch.line3d" | "sketch.link_visibility" | "sketch.loose_ends" => true
+        "sketch.loose_ends.tie" | "sketch.merge_lines" | "sketch.mirror" | "sketch.move" => true
+        "sketch.move3d" | "sketch.move_ink" | "sketch.move_point" | "sketch.move_points" => true
+        "sketch.offset" | "sketch.offset.break" | "sketch.options" | "sketch.paste" => true
+        "sketch.paste_ink" | "sketch.pattern.circular" | "sketch.pattern.rectangular" | "sketch.point" => true
+        "sketch.point.divide" | "sketch.point3d" | "sketch.polygon.circumscribed" | "sketch.polygon.edge" => true
+        "sketch.polygon.inscribed" | "sketch.project" | "sketch.project_to_surface" | "sketch.rectangle.center" => true
+        "sketch.rectangle.edge_center" | "sketch.rectangle.rounded" | "sketch.rectangle.three_point" | "sketch.rectangle.two_point" => true
+        "sketch.redefine" | "sketch.references" | "sketch.remove_link" | "sketch.repair_link" => true
+        "sketch.replace" | "sketch.resume_link" | "sketch.scale" | "sketch.scale_ink" => true
+        "sketch.set_color" | "sketch.slot.arc_center" | "sketch.slot.arc_three_point" | "sketch.slot.center_point" => true
+        "sketch.slot.center_to_center" | "sketch.slot.overall" | "sketch.snap" | "sketch.solve" => true
+        "sketch.spline.control_knots" | "sketch.spline.control_point" | "sketch.spline.control_point_5" | "sketch.spline.control_polygon" => true
+        "sketch.spline.fit_point" | "sketch.spline.fit_tolerance" | "sketch.spline.handles" | "sketch.spline.insert_point" => true
+        "sketch.spline.remove_point" | "sketch.spline.reset_handles" | "sketch.spline.reverse" | "sketch.spline3d" => true
+        "sketch.spline3d.control_point" | "sketch.spun_profile" | "sketch.text" | "sketch.toggle_diameter" => true
+        "sketch.toggle_driven" | "sketch.transform" | "sketch.trim" | "sketch.trim.path" => true
+        "sketch.unlink_curve_group" | "sketch.update_references" => true
+        _ => false
+    }
+}
+
+priv fn is_cat_solid(cmd_id: str) -> bool {
+    match cmd_id {
+        "solid.align" | "solid.boundary_fill" | "solid.bounding_solid" | "solid.box" => true
+        "solid.cam" | "solid.cell_grid" | "solid.chamfer" | "solid.coil" => true
+        "solid.combine" | "solid.cone" | "solid.convert_blend" | "solid.cylinder" => true
+        "solid.dogbone" | "solid.dome" | "solid.draft" | "solid.emboss" => true
+        "solid.extrude" | "solid.fillet" | "solid.finger_joint" | "solid.hole" => true
+        "solid.living_hinge" | "solid.loft" | "solid.loft.handles" | "solid.mirror" => true
+        "solid.move" | "solid.offset_face" | "solid.parting_draft" | "solid.pattern.circular" => true
+        "solid.pattern.path" | "solid.pattern.rectangular" | "solid.pipe" | "solid.press_pull" => true
+        "solid.remove" | "solid.replace_face" | "solid.revolve" | "solid.rib" => true
+        "solid.scale" | "solid.shell" | "solid.solid_sweep" | "solid.sphere" => true
+        "solid.split_body" | "solid.split_face" | "solid.sweep" | "solid.tab_slot" => true
+        "solid.thread" | "solid.torus" | "solid.transform_face" | "solid.vertex_chamfer" => true
+        "solid.web" | "solid.wedge" => true
+        _ => false
+    }
+}
+
+priv fn is_cat_storage(cmd_id: str) -> bool {
+    match cmd_id {
+        "storage.delete_blob" | "storage.get" | "storage.list" | "storage.patch" => true
+        "storage.set" => true
+        _ => false
+    }
+}
+
+priv fn is_cat_surface(cmd_id: str) -> bool {
+    match cmd_id {
+        "surface.blend" | "surface.boundary" | "surface.chamfer" | "surface.edit_face" => true
+        "surface.extend" | "surface.extrude" | "surface.fair" | "surface.fillet" => true
+        "surface.from_net" | "surface.loft" | "surface.loft.handles" | "surface.match" => true
+        "surface.midsurface" | "surface.midsurface_analyze" | "surface.morph" | "surface.offset" => true
+        "surface.offset_curve" | "surface.patch" | "surface.rebuild" | "surface.reverse_normal" => true
+        "surface.revolve" | "surface.ruled" | "surface.stitch" | "surface.sweep" => true
+        "surface.thicken" | "surface.trim" | "surface.tspline" | "surface.tspline.merge" => true
+        "surface.tspline.move_points" | "surface.tspline.net" | "surface.tspline.split" | "surface.unstitch" => true
+        "surface.untrim" => true
+        _ => false
+    }
+}
+
+priv fn is_cat_tab(cmd_id: str) -> bool {
+    match cmd_id {
+        "tab.layout.apply" | "tab.layout.list" | "tab.layout.remove" | "tab.layout.rename" => true
+        "tab.layout.save" | "tab.view.activate" | "tab.view.beside" | "tab.view.close" => true
+        "tab.view.close_others" | "tab.view.close_right" | "tab.view.collapse" | "tab.view.duplicate" => true
+        "tab.view.equal_sizes" | "tab.view.layout" | "tab.view.link" | "tab.view.list" => true
+        "tab.view.move" | "tab.view.move_to_window" | "tab.view.open" | "tab.view.pop_out" => true
+        "tab.view.rename" | "tab.view.reopen" | "tab.view.reset_cameras" | "tab.window.clean" => true
+        "tab.window.close" | "tab.window.focus" | "tab.window.list" | "tab.window.move_to_display" => true
+        "tab.window.options" | "tab.window.rename" | "tab.window.set_options" => true
+        _ => false
+    }
+}
+
+priv fn is_cat_timeline(cmd_id: str) -> bool {
+    match cmd_id {
+        "timeline.add" | "timeline.compute_all" | "timeline.copy" | "timeline.delete" => true
+        "timeline.dependents" | "timeline.edit" | "timeline.export_script" | "timeline.group" => true
+        "timeline.inspect" | "timeline.move_many" | "timeline.move_to_group" | "timeline.paste" => true
+        "timeline.play" | "timeline.redefine" | "timeline.rename" | "timeline.rename_group" => true
+        "timeline.reorder" | "timeline.reorder_many" | "timeline.roll_to" | "timeline.roll_to_end" => true
+        "timeline.roll_to_start" | "timeline.rollback" | "timeline.step_back" | "timeline.step_forward" => true
+        "timeline.suppress" | "timeline.ungroup" | "timeline.use_rebuilt" => true
+        _ => false
+    }
+}
+
+priv fn is_cat_ui(cmd_id: str) -> bool {
+    match cmd_id {
+        "ui.appBarCustomize" | "ui.appBarReset" | "ui.assistant" | "ui.dialog_ok" => true
+        "ui.palette" | "ui.toggle_visibility" => true
+        _ => false
+    }
+}
+
+priv fn is_cat_view(cmd_id: str) -> bool {
+    match cmd_id {
+        "view.ambient_occlusion" | "view.angle_readout" | "view.apply" | "view.back" => true
+        "view.bottom" | "view.browser" | "view.delete" | "view.fit" => true
+        "view.frame" | "view.front" | "view.graphics_preset" | "view.grid" => true
+        "view.ground_shadow" | "view.history_layout" | "view.home" | "view.isolate_others" => true
+        "view.isometric" | "view.layout" | "view.left" | "view.level" => true
+        "view.list" | "view.navigate" | "view.navigation_bar" | "view.navigator" => true
+        "view.next_tab" | "view.normal_to" | "view.orbit_mode" | "view.origin_axes_across_view" => true
+        "view.pan_mode" | "view.parts_library" | "view.perspective" | "view.pick" => true
+        "view.plane_size" | "view.previous_tab" | "view.quick_measure" | "view.rename" => true
+        "view.render_browser" | "view.render_dock" | "view.render_focus" | "view.render_frame" => true
+        "view.render_inspector" | "view.render_live" | "view.render_select" | "view.render_stage" => true
+        "view.reset_home" | "view.review" | "view.ribbon_tabs_only" | "view.right" => true
+        "view.save" | "view.scale_bar" | "view.set_compass" | "view.set_home" => true
+        "view.shots_strip" | "view.spin" | "view.status_details" | "view.status_items" => true
+        "view.timeline" | "view.tool" | "view.tool.zoom" | "view.toolbar_reset_all" => true
+        "view.top" | "view.visual_style" | "view.wireframe" | "view.zoom_mode" => true
+        _ => false
+    }
+}
+
+priv fn is_cat_weld(cmd_id: str) -> bool {
+    match cmd_id {
+        "weld.create" | "weld.delete" | "weld.edit" | "weld.execution_class" => true
+        "weld.export" | "weld.import_points" | "weld.sequence" | "weld.size_up_to" => true
+        "weld.status" | "weld.suppress" | "weld.symbol.delete" | "weld.symbol.look" => true
+        "weld.symbol.place" | "weld.symbol.visibility" | "weld.to_bodies" => true
+        _ => false
+    }
+}
+
+priv fn is_cat_window(cmd_id: str) -> bool {
+    match cmd_id {
+        "window.options.use_as_default" => true
+        _ => false
+    }
+}
+
+/// Returns `true` if `cmd_id` is one of the 1,223 registered `bc_catalog` commands.
+pub fn is_catalog_command(cmd_id: str) -> bool {
+    match command_prefix(cmd_id) {
+        "annotation" => is_cat_annotation(cmd_id)
+        "appearance" => is_cat_appearance(cmd_id)
+        "assemble" => is_cat_assemble(cmd_id)
+        "assembly" => is_cat_assembly(cmd_id)
+        "bend_note" => is_cat_bend_note(cmd_id)
+        "body" => is_cat_body(cmd_id)
+        "browser" => is_cat_browser(cmd_id)
+        "canvas" => is_cat_canvas(cmd_id)
+        "component" => is_cat_component(cmd_id)
+        "config" => is_cat_config(cmd_id)
+        "construct" => is_cat_construct(cmd_id)
+        "contact" => is_cat_contact(cmd_id)
+        "diagnostics" => is_cat_diagnostics(cmd_id)
+        "doc" => is_cat_doc(cmd_id)
+        "document" => is_cat_document(cmd_id)
+        "drawing" => is_cat_drawing(cmd_id)
+        "edit" => is_cat_edit(cmd_id)
+        "engine" => is_cat_engine(cmd_id)
+        "explode" => is_cat_explode(cmd_id)
+        "expr" => is_cat_expr(cmd_id)
+        "face" => is_cat_face(cmd_id)
+        "file" => is_cat_file(cmd_id)
+        "form" => is_cat_form(cmd_id)
+        "frame" => is_cat_frame(cmd_id)
+        "gear" => is_cat_gear(cmd_id)
+        "generator" => is_cat_generator(cmd_id)
+        "inspect" => is_cat_inspect(cmd_id)
+        "joint" => is_cat_joint(cmd_id)
+        "layout" => is_cat_layout(cmd_id)
+        "library" => is_cat_library(cmd_id)
+        "markup" => is_cat_markup(cmd_id)
+        "material" => is_cat_material(cmd_id)
+        "mesh" => is_cat_mesh(cmd_id)
+        "model" => is_cat_model(cmd_id)
+        "motion" => is_cat_motion(cmd_id)
+        "named_selection" => is_cat_named_selection(cmd_id)
+        "note" => is_cat_note(cmd_id)
+        "occurrence" => is_cat_occurrence(cmd_id)
+        "panel" => is_cat_panel(cmd_id)
+        "parameters" => is_cat_parameters(cmd_id)
+        "parts" => is_cat_parts(cmd_id)
+        "plastic" => is_cat_plastic(cmd_id)
+        "plugin" => is_cat_plugin(cmd_id)
+        "pointcloud" => is_cat_pointcloud(cmd_id)
+        "pulley" => is_cat_pulley(cmd_id)
+        "render" => is_cat_render(cmd_id)
+        "route" => is_cat_route(cmd_id)
+        "scan" => is_cat_scan(cmd_id)
+        "select" => is_cat_select(cmd_id)
+        "selection" => is_cat_selection(cmd_id)
+        "settings" => is_cat_settings(cmd_id)
+        "shaft_spline" => is_cat_shaft_spline(cmd_id)
+        "sheet" => is_cat_sheet(cmd_id)
+        "sketch" => is_cat_sketch(cmd_id)
+        "solid" => is_cat_solid(cmd_id)
+        "storage" => is_cat_storage(cmd_id)
+        "surface" => is_cat_surface(cmd_id)
+        "tab" => is_cat_tab(cmd_id)
+        "timeline" => is_cat_timeline(cmd_id)
+        "ui" => is_cat_ui(cmd_id)
+        "view" => is_cat_view(cmd_id)
+        "weld" => is_cat_weld(cmd_id)
+        "window" => is_cat_window(cmd_id)
+        _ => false
+    }
+}

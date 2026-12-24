@@ -1,0 +1,744 @@
+/// Allocation-light, hostile-input-safe JSON parameter extractors and JSON response builders.
+namespace bc_engine
+
+// ---------------------------------------------------------------------------
+// JSON Parameter Extraction Helpers (Zero-Panic over `std.json.Cursor`)
+// ---------------------------------------------------------------------------
+
+/// Parses `json_str` as a JSON object and returns a `std.json.Cursor` positioned at the root object.
+/// Empty or whitespace-only input is treated as `{}`. Never traps on malformed input.
+pub fn parse_params(json_str: str) -> std.json.Cursor from { json_str } fails { EngineError } {
+    let trimmed: view str = json_str.trim_view()
+    if trimmed.is_empty() {
+        return std.json.Cursor.new("{}")
+    }
+    let validator = std.json.Cursor.new(trimmed)
+    let kind: std.json.Kind = try {
+        validator.kind()?
+    } catch {
+        e => fail EngineError.new("invalid_json", "invalid JSON root: ${e.format()}")
+    }
+    if kind != .Object {
+        fail EngineError.new("invalid_json", "command parameters must be a JSON object")
+    }
+    try {
+        validator.skip_value()?
+    } catch {
+        e => fail EngineError.new("invalid_json", "malformed JSON object: ${e.format()}")
+    }
+    if !validator.at_end() {
+        fail EngineError.new("invalid_json", "unexpected trailing tokens in JSON parameters")
+    }
+    std.json.Cursor.new(trimmed)
+}
+
+/// Returns the sub-cursor for `key` inside object cursor `cur`, or `.None` if absent, null, or invalid.
+pub fn param_opt_field(cur: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    let field_res: Result<Option<std.json.Cursor>, std.json.Bad> = try cur.opt_field(key)
+    let .Ok(opt_c) = field_res else { return .None }
+    let .Some(c) = opt_c else { return .None }
+    let k_res: Result<std.json.Kind, std.json.Bad> = try c.kind()
+    match k_res {
+        .Ok(.Null) => .None
+        .Ok(_) => .Some(c)
+        .Err(_) => .None
+    }
+}
+
+priv fn cursor_to_f64(c: std.json.Cursor) -> Option<f64> {
+    let k_res: Result<std.json.Kind, std.json.Bad> = try c.kind()
+    let .Ok(k) = k_res else { return .None }
+    match k {
+        .Number => {
+            let v_res: Result<f64, std.json.Bad> = try c.as_f64()
+            match v_res {
+                .Ok(v) => if std.f64.is_finite(v) { .Some(v) } else { .None }
+                .Err(_) => .None
+            }
+        }
+        .Str => {
+            let s_res: Result<str, std.json.Bad> = try c.as_str()
+            let .Ok(s) = s_res else { return .None }
+            let p_res: Option<f64> = try std.num.parse_f64(s.trim_view().to_owned())
+            match p_res {
+                .Some(v) => if std.f64.is_finite(v) { .Some(v) } else { .None }
+                .None => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn cursor_to_expr(c: std.json.Cursor) -> Option<str> {
+    let k_res: Result<std.json.Kind, std.json.Bad> = try c.kind()
+    let .Ok(k) = k_res else { return .None }
+    match k {
+        .Str => {
+            let s_res: Result<str, std.json.Bad> = try c.as_str()
+            match s_res {
+                .Ok(s) => .Some(s)
+                .Err(_) => .None
+            }
+        }
+        .Number => {
+            let v_res: Result<f64, std.json.Bad> = try c.as_f64()
+            match v_res {
+                .Ok(v) => {
+                    if !std.f64.is_finite(v) {
+                        return .None
+                    }
+                    let s: str = ""
+                    std.text.push_f64_shortest_compact(mut s, v)
+                    .Some(s)
+                }
+                .Err(_) => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn cursor_to_id_str(c: std.json.Cursor) -> Option<str> {
+    let k_res: Result<std.json.Kind, std.json.Bad> = try c.kind()
+    let .Ok(k) = k_res else { return .None }
+    match k {
+        .Str => {
+            let s_res: Result<str, std.json.Bad> = try c.as_str()
+            match s_res {
+                .Ok(s) => .Some(s)
+                .Err(_) => .None
+            }
+        }
+        .Number => {
+            let u_res: Result<u64, std.json.Bad> = try c.as_u64()
+            if u_res is .Ok(u) {
+                return .Some("$u")
+            }
+            let f_res: Result<f64, std.json.Bad> = try c.as_f64()
+            if f_res is .Ok(v) && std.f64.is_finite(v) {
+                let s: str = ""
+                std.text.push_f64_shortest_compact(mut s, v)
+                return .Some(s)
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// Extracts an optional string field `key` from `cur`.
+pub fn param_opt_str(cur: std.json.Cursor, key: str) -> Option<str> {
+    let .Some(c) = param_opt_field(cur, key) else { return .None }
+    let k_res: Result<std.json.Kind, std.json.Bad> = try c.kind()
+    if k_res is .Ok(.Str) {
+        let s_res: Result<str, std.json.Bad> = try c.as_str()
+        if s_res is .Ok(s) {
+            return .Some(s)
+        }
+    }
+    .None
+}
+
+/// Extracts a string field `key` from `cur`, returning `default` if absent or non-string.
+pub fn param_str(cur: std.json.Cursor, key: str, default: str) -> str {
+    param_opt_str(cur, key) ?? default.clone()
+}
+
+/// Extracts an ID or name field `key` accepting either a JSON string or integer/number.
+pub fn param_opt_id(cur: std.json.Cursor, key: str) -> Option<str> {
+    let .Some(c) = param_opt_field(cur, key) else { return .None }
+    cursor_to_id_str(c)
+}
+
+/// Extracts an optional finite `f64` field `key` (accepting JSON numbers or numeric strings).
+pub fn param_opt_f64(cur: std.json.Cursor, key: str) -> Option<f64> {
+    let .Some(c) = param_opt_field(cur, key) else { return .None }
+    cursor_to_f64(c)
+}
+
+/// Extracts a finite `f64` field `key`, returning `default` if missing or invalid.
+pub fn param_f64(cur: std.json.Cursor, key: str, default: f64) -> f64 {
+    param_opt_f64(cur, key) ?? default
+}
+
+/// Extracts an optional `u64` field `key` (accepting non-negative JSON integers, floats, or numeric strings).
+pub fn param_opt_u64(cur: std.json.Cursor, key: str) -> Option<u64> {
+    let .Some(c) = param_opt_field(cur, key) else { return .None }
+    let k_res: Result<std.json.Kind, std.json.Bad> = try c.kind()
+    let .Ok(k) = k_res else { return .None }
+    match k {
+        .Number => {
+            let u_res: Result<u64, std.json.Bad> = try c.as_u64()
+            if u_res is .Ok(u) {
+                return .Some(u)
+            }
+            let f_res: Result<f64, std.json.Bad> = try c.as_f64()
+            if f_res is .Ok(v) && std.f64.is_finite(v) && v >= 0.0 && v <= 9007199254740991.0 {
+                return .Some(v.to_u64())
+            }
+            .None
+        }
+        .Str => {
+            let s_res: Result<str, std.json.Bad> = try c.as_str()
+            let .Ok(s) = s_res else { return .None }
+            let p_res: Option<u64> = try std.num.parse_u64(s.trim_view().to_owned())
+            p_res
+        }
+        _ => .None
+    }
+}
+
+/// Extracts a `u64` field `key`, returning `default` if missing or invalid.
+pub fn param_u64(cur: std.json.Cursor, key: str, default: u64) -> u64 {
+    param_opt_u64(cur, key) ?? default
+}
+
+/// Extracts an optional `bool` field `key`.
+pub fn param_opt_bool(cur: std.json.Cursor, key: str) -> Option<bool> {
+    let .Some(c) = param_opt_field(cur, key) else { return .None }
+    let k_res: Result<std.json.Kind, std.json.Bad> = try c.kind()
+    let .Ok(k) = k_res else { return .None }
+    match k {
+        .Bool => {
+            let b_res: Result<bool, std.json.Bad> = try c.as_bool()
+            match b_res {
+                .Ok(b) => .Some(b)
+                .Err(_) => .None
+            }
+        }
+        .Str => {
+            let s_res: Result<str, std.json.Bad> = try c.as_str()
+            let .Ok(s) = s_res else { return .None }
+            let low = std.text.ascii_lower_str(s.trim_view().to_owned())
+            if low == "true" || low == "1" || low == "yes" { .Some(true) }
+            else if low == "false" || low == "0" || low == "no" { .Some(false) }
+            else { .None }
+        }
+        _ => .None
+    }
+}
+
+/// Extracts a `bool` field `key`, returning `default` if missing or invalid.
+pub fn param_bool(cur: std.json.Cursor, key: str, default: bool) -> bool {
+    param_opt_bool(cur, key) ?? default
+}
+
+/// Extracts an optional CAD expression string from `key`, accepting either a JSON number (`40`)
+/// or a JSON string (`"40"` / `"L / 2"`).
+pub fn param_opt_expr(cur: std.json.Cursor, key: str) -> Option<str> {
+    let .Some(c) = param_opt_field(cur, key) else { return .None }
+    cursor_to_expr(c)
+}
+
+/// Extracts a CAD expression string from `key`, returning `default` if absent or invalid.
+pub fn param_expr(cur: std.json.Cursor, key: str, default: str) -> str {
+    param_opt_expr(cur, key) ?? default.clone()
+}
+
+/// Parses a `Vec3` from a JSON cursor accepting either `[x, y, z]` or `{x, y, z}` (or `{point: [...]}` / `{face: [...]}`).
+pub fn cursor_to_vec3(c: std.json.Cursor) -> Option<bc_math.Vec3> {
+    let k_res: Result<std.json.Kind, std.json.Bad> = try c.kind()
+    let .Ok(k) = k_res else { return .None }
+    match k {
+        .Array => {
+            let arr = c
+            let x: f64 = match try arr.next_elem() {
+                .Ok(.Some(cx)) => {
+                    let .Some(vx) = cursor_to_f64(cx) else { return .None }
+                    vx
+                }
+                _ => return .None
+            }
+            let y: f64 = match try arr.next_elem() {
+                .Ok(.Some(cy)) => {
+                    let .Some(vy) = cursor_to_f64(cy) else { return .None }
+                    vy
+                }
+                _ => return .None
+            }
+            let z: f64 = match try arr.next_elem() {
+                .Ok(.Some(cz)) => {
+                    let .Some(vz) = cursor_to_f64(cz) else { return .None }
+                    vz
+                }
+                _ => return .None
+            }
+            .Some(bc_math.Vec3.new(x, y, z))
+        }
+        .Object => {
+            if param_opt_field(c, "point") is .Some(pc) {
+                return cursor_to_vec3(pc)
+            }
+            if param_opt_field(c, "face") is .Some(fc) {
+                return cursor_to_vec3(fc)
+            }
+            let ox = param_opt_f64(c, "x")
+            let oy = param_opt_f64(c, "y")
+            let oz = param_opt_f64(c, "z")
+            if ox.is_none() && oy.is_none() && oz.is_none() {
+                return .None
+            }
+            .Some(bc_math.Vec3.new(ox ?? 0.0, oy ?? 0.0, oz ?? 0.0))
+        }
+        _ => .None
+    }
+}
+
+/// Parses a `Vec3` from a JSON cursor evaluating CAD parameter expressions inside `[x, y, z]` or `{x, y, z}`.
+pub fn cursor_to_vec3_eval(c: std.json.Cursor, env: Map<str, bc_expr.Quantity>) -> Option<bc_math.Vec3> {
+    if cursor_to_vec3(c) is .Some(v) {
+        return .Some(v)
+    }
+    let k_res: Result<std.json.Kind, std.json.Bad> = try c.kind()
+    let .Ok(k) = k_res else { return .None }
+    match k {
+        .Array => {
+            let arr = c
+            let x: f64 = match try arr.next_elem() {
+                .Ok(.Some(cx)) => {
+                    let .Some(vx) = eval_cursor_length(cx, env) else { return .None }
+                    vx
+                }
+                _ => return .None
+            }
+            let y: f64 = match try arr.next_elem() {
+                .Ok(.Some(cy)) => {
+                    let .Some(vy) = eval_cursor_length(cy, env) else { return .None }
+                    vy
+                }
+                _ => return .None
+            }
+            let z: f64 = match try arr.next_elem() {
+                .Ok(.Some(cz)) => {
+                    let .Some(vz) = eval_cursor_length(cz, env) else { return .None }
+                    vz
+                }
+                _ => return .None
+            }
+            .Some(bc_math.Vec3.new(x, y, z))
+        }
+        .Object => {
+            let cx = param_opt_field(c, "x")
+            let cy = param_opt_field(c, "y")
+            let cz = param_opt_field(c, "z")
+            if cx.is_none() && cy.is_none() && cz.is_none() {
+                return .None
+            }
+            let x = if cx is .Some(cc) { eval_cursor_length(cc, env) ?? 0.0 } else { 0.0 }
+            let y = if cy is .Some(cc) { eval_cursor_length(cc, env) ?? 0.0 } else { 0.0 }
+            let z = if cz is .Some(cc) { eval_cursor_length(cc, env) ?? 0.0 } else { 0.0 }
+            .Some(bc_math.Vec3.new(x, y, z))
+        }
+        _ => .None
+    }
+}
+
+priv fn eval_cursor_length(c: std.json.Cursor, env: Map<str, bc_expr.Quantity>) -> Option<f64> {
+    if cursor_to_f64(c) is .Some(v) {
+        return .Some(v)
+    }
+    let .Some(expr) = cursor_to_expr(c) else { return .None }
+    let r: Result<f64, bc_expr.ExprError> = try bc_expr.eval_length_mm(expr, env)
+    match r {
+        .Ok(v) => if std.f64.is_finite(v) { .Some(v) } else { .None }
+        .Err(_) => .None
+    }
+}
+
+/// Parses a `Vec2` from a JSON cursor accepting either `[x, y]` or `{x, y}`.
+pub fn cursor_to_vec2(c: std.json.Cursor) -> Option<bc_math.Vec2> {
+    let k_res: Result<std.json.Kind, std.json.Bad> = try c.kind()
+    let .Ok(k) = k_res else { return .None }
+    match k {
+        .Array => {
+            let arr = c
+            let x: f64 = match try arr.next_elem() {
+                .Ok(.Some(cx)) => {
+                    let .Some(vx) = cursor_to_f64(cx) else { return .None }
+                    vx
+                }
+                _ => return .None
+            }
+            let y: f64 = match try arr.next_elem() {
+                .Ok(.Some(cy)) => {
+                    let .Some(vy) = cursor_to_f64(cy) else { return .None }
+                    vy
+                }
+                _ => return .None
+            }
+            .Some(bc_math.Vec2.new(x, y))
+        }
+        .Object => {
+            if param_opt_field(c, "at") is .Some(ac) {
+                return cursor_to_vec2(ac)
+            }
+            let ox = param_opt_f64(c, "x")
+            let oy = param_opt_f64(c, "y")
+            if ox.is_none() && oy.is_none() {
+                return .None
+            }
+            .Some(bc_math.Vec2.new(ox ?? 0.0, oy ?? 0.0))
+        }
+        _ => .None
+    }
+}
+
+/// Parses a `Vec2` from a JSON cursor evaluating CAD parameter expressions inside `[x, y]` or `{x, y}`.
+pub fn cursor_to_vec2_eval(c: std.json.Cursor, env: Map<str, bc_expr.Quantity>) -> Option<bc_math.Vec2> {
+    if cursor_to_vec2(c) is .Some(v) {
+        return .Some(v)
+    }
+    let k_res: Result<std.json.Kind, std.json.Bad> = try c.kind()
+    let .Ok(k) = k_res else { return .None }
+    match k {
+        .Array => {
+            let arr = c
+            let x: f64 = match try arr.next_elem() {
+                .Ok(.Some(cx)) => {
+                    let .Some(vx) = eval_cursor_length(cx, env) else { return .None }
+                    vx
+                }
+                _ => return .None
+            }
+            let y: f64 = match try arr.next_elem() {
+                .Ok(.Some(cy)) => {
+                    let .Some(vy) = eval_cursor_length(cy, env) else { return .None }
+                    vy
+                }
+                _ => return .None
+            }
+            .Some(bc_math.Vec2.new(x, y))
+        }
+        .Object => {
+            if param_opt_field(c, "at") is .Some(ac) {
+                return cursor_to_vec2_eval(ac, env)
+            }
+            let cx = param_opt_field(c, "x")
+            let cy = param_opt_field(c, "y")
+            if cx.is_none() && cy.is_none() {
+                return .None
+            }
+            let x = if cx is .Some(cc) { eval_cursor_length(cc, env) ?? 0.0 } else { 0.0 }
+            let y = if cy is .Some(cc) { eval_cursor_length(cc, env) ?? 0.0 } else { 0.0 }
+            .Some(bc_math.Vec2.new(x, y))
+        }
+        _ => .None
+    }
+}
+
+/// Extracts an optional `Vec3` from field `key` accepting `[x, y, z]` or `{x, y, z}`.
+pub fn param_opt_vec3(cur: std.json.Cursor, key: str) -> Option<bc_math.Vec3> {
+    let .Some(c) = param_opt_field(cur, key) else { return .None }
+    cursor_to_vec3(c)
+}
+
+/// Extracts a `Vec3` from field `key`, returning `default` if absent or invalid.
+pub fn param_vec3(cur: std.json.Cursor, key: str, default: bc_math.Vec3) -> bc_math.Vec3 {
+    param_opt_vec3(cur, key) ?? default
+}
+
+/// Extracts an axis `Vec3` from field `key`, supporting `"X"`, `"Y"`, `"Z"`, `"-X"`, `"-Y"`, `"-Z"`,
+/// `[x, y, z]`, or `{x, y, z}`.
+pub fn param_axis_vec3(cur: std.json.Cursor, key: str, default: bc_math.Vec3) -> bc_math.Vec3 {
+    if param_opt_str(cur, key) is .Some(s) {
+        let low = std.text.ascii_lower_str(s.trim_view().to_owned())
+        match low {
+            "x" | "+x" => return bc_math.Vec3.unit_x()
+            "-x" => return bc_math.Vec3.new(-1.0, 0.0, 0.0)
+            "y" | "+y" => return bc_math.Vec3.unit_y()
+            "-y" => return bc_math.Vec3.new(0.0, -1.0, 0.0)
+            "z" | "+z" => return bc_math.Vec3.unit_z()
+            "-z" => return bc_math.Vec3.new(0.0, 0.0, -1.0)
+            _ => {}
+        }
+    }
+    param_vec3(cur, key, default)
+}
+
+/// Extracts an optional `Vec2` from field `key` accepting `[x, y]` or `{x, y}`.
+pub fn param_opt_vec2(cur: std.json.Cursor, key: str) -> Option<bc_math.Vec2> {
+    let .Some(c) = param_opt_field(cur, key) else { return .None }
+    cursor_to_vec2(c)
+}
+
+/// Extracts a `Vec2` from field `key`, returning `default` if absent or invalid.
+pub fn param_vec2(cur: std.json.Cursor, key: str, default: bc_math.Vec2) -> bc_math.Vec2 {
+    param_opt_vec2(cur, key) ?? default
+}
+
+/// Extracts a list of `Vec3` points from field `key` (supports arrays of `[x,y,z]` or `{x,y,z}`
+/// or `{point:[x,y,z]}` or a single `Vec3`).
+pub fn param_vec3_list(cur: std.json.Cursor, key: str) -> Vec<bc_math.Vec3> {
+    let out: Vec<bc_math.Vec3> = []
+    let .Some(c) = param_opt_field(cur, key) else { return out }
+    let k_res: Result<std.json.Kind, std.json.Bad> = try c.kind()
+    let .Ok(k) = k_res else { return out }
+    if k == .Object {
+        if cursor_to_vec3(c) is .Some(v) {
+            out.push(v)
+        }
+        return out
+    }
+    if k != .Array {
+        return out
+    }
+    // Check if the array itself is a single 3-number coordinate [x, y, z]
+    if cursor_to_vec3(c) is .Some(single) {
+        out.push(single)
+        return out
+    }
+    let arr = c
+    loop {
+        let el_res: Result<Option<std.json.Cursor>, std.json.Bad> = try arr.next_elem()
+        let .Ok(.Some(el)) = el_res else { break }
+        if cursor_to_vec3(el) is .Some(v) {
+            out.push(v)
+        }
+    }
+    out
+}
+
+/// Extracts a list of `Vec2` points from field `key` (supports arrays of `[x,y]` or `{x,y}`).
+pub fn param_vec2_list(cur: std.json.Cursor, key: str) -> Vec<bc_math.Vec2> {
+    let out: Vec<bc_math.Vec2> = []
+    let .Some(c) = param_opt_field(cur, key) else { return out }
+    let k_res: Result<std.json.Kind, std.json.Bad> = try c.kind()
+    let .Ok(k) = k_res else { return out }
+    if k == .Object {
+        if cursor_to_vec2(c) is .Some(v) {
+            out.push(v)
+        }
+        return out
+    }
+    if k != .Array {
+        return out
+    }
+    if cursor_to_vec2(c) is .Some(single) {
+        out.push(single)
+        return out
+    }
+    let arr = c
+    loop {
+        let el_res: Result<Option<std.json.Cursor>, std.json.Bad> = try arr.next_elem()
+        let .Ok(.Some(el)) = el_res else { break }
+        if cursor_to_vec2(el) is .Some(v) {
+            out.push(v)
+        }
+    }
+    out
+}
+
+/// Extracts a list of `Vec2` points from field `key`, evaluating parameter expressions in coordinates.
+pub fn param_vec2_list_eval(cur: std.json.Cursor, key: str, env: Map<str, bc_expr.Quantity>) -> Vec<bc_math.Vec2> {
+    let out: Vec<bc_math.Vec2> = []
+    let .Some(c) = param_opt_field(cur, key) else { return out }
+    let k_res: Result<std.json.Kind, std.json.Bad> = try c.kind()
+    let .Ok(k) = k_res else { return out }
+    if k != .Array {
+        if cursor_to_vec2_eval(c, env) is .Some(v) {
+            out.push(v)
+        }
+        return out
+    }
+    let arr = c
+    loop {
+        let el_res: Result<Option<std.json.Cursor>, std.json.Bad> = try arr.next_elem()
+        let .Ok(.Some(el)) = el_res else { break }
+        if cursor_to_vec2_eval(el, env) is .Some(v) {
+            out.push(v)
+        }
+    }
+    out
+}
+
+/// Extracts a list of strings from field `key`, accepting either a single string OR an array of strings.
+pub fn param_str_list(cur: std.json.Cursor, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(c) = param_opt_field(cur, key) else { return out }
+    let k_res: Result<std.json.Kind, std.json.Bad> = try c.kind()
+    let .Ok(k) = k_res else { return out }
+    if k == .Str {
+        if (try c.as_str()) is .Ok(s) {
+            out.push(move s)
+        }
+        return out
+    }
+    if k == .Number {
+        if cursor_to_id_str(c) is .Some(s) {
+            out.push(move s)
+        }
+        return out
+    }
+    if k != .Array {
+        return out
+    }
+    let arr = c
+    loop {
+        let el_res: Result<Option<std.json.Cursor>, std.json.Bad> = try arr.next_elem()
+        let .Ok(.Some(el)) = el_res else { break }
+        if cursor_to_id_str(el) is .Some(s) {
+            out.push(move s)
+        }
+    }
+    out
+}
+
+/// Extracts a list of `u32` IDs from field `key`, accepting either a single number or an array.
+pub fn param_u32_list(cur: std.json.Cursor, key: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let .Some(c) = param_opt_field(cur, key) else { return out }
+    let k_res: Result<std.json.Kind, std.json.Bad> = try c.kind()
+    let .Ok(k) = k_res else { return out }
+    if k == .Number {
+        if (try c.as_u64()) is .Ok(u) && u <= 4294967295u64 {
+            out.push(u.to_u32())
+        }
+        return out
+    }
+    if k != .Array {
+        return out
+    }
+    let arr = c
+    loop {
+        let el_res: Result<Option<std.json.Cursor>, std.json.Bad> = try arr.next_elem()
+        let .Ok(.Some(el)) = el_res else { break }
+        if (try el.as_u64()) is .Ok(u) && u <= 4294967295u64 {
+            out.push(u.to_u32())
+        }
+    }
+    out
+}
+
+/// Extracts a list of `u64` IDs from field `key`, accepting either a single number or an array.
+pub fn param_u64_list(cur: std.json.Cursor, key: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let .Some(c) = param_opt_field(cur, key) else { return out }
+    let k_res: Result<std.json.Kind, std.json.Bad> = try c.kind()
+    let .Ok(k) = k_res else { return out }
+    if k == .Number {
+        if (try c.as_u64()) is .Ok(u) {
+            out.push(u)
+        }
+        return out
+    }
+    if k != .Array {
+        return out
+    }
+    let arr = c
+    loop {
+        let el_res: Result<Option<std.json.Cursor>, std.json.Bad> = try arr.next_elem()
+        let .Ok(.Some(el)) = el_res else { break }
+        if (try el.as_u64()) is .Ok(u) {
+            out.push(u)
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// JSON Response Builder Helpers
+// ---------------------------------------------------------------------------
+
+/// Appends an RFC 8259 escaped JSON string literal to `out`.
+pub fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str(mut out, s)
+}
+
+/// Appends a quoted JSON object key followed by `:` to `out`.
+pub fn push_key_json(mut out: std.bytes.Bytes, key: str) {
+    std.json.push_str(mut out, key)
+    out.push_byte(':')
+}
+
+/// Appends a finite `f64` as a compact JSON number (or `0` for non-finite values).
+pub fn push_f64_json(mut out: std.bytes.Bytes, v: f64) {
+    if !std.f64.is_finite(v) {
+        out.push_byte('0')
+    } else if v == 0.0 {
+        out.push_byte('0')
+    } else {
+        let s: str = ""
+        std.text.push_f64_shortest_compact(mut s, v)
+        out.push_str(s)
+    }
+}
+
+/// Appends a JSON boolean literal (`true` or `false`).
+pub fn push_bool_json(mut out: std.bytes.Bytes, b: bool) {
+    out.push_str(if b { "true" } else { "false" })
+}
+
+/// Appends a `Vec3` as a 3-element JSON array `[x,y,z]`.
+pub fn push_vec3_json(mut out: std.bytes.Bytes, v: bc_math.Vec3) {
+    out.push_byte('[')
+    push_f64_json(mut out, v.x)
+    out.push_byte(',')
+    push_f64_json(mut out, v.y)
+    out.push_byte(',')
+    push_f64_json(mut out, v.z)
+    out.push_byte(']')
+}
+
+/// Appends a `Vec2` as a 2-element JSON array `[x,y]`.
+pub fn push_vec2_json(mut out: std.bytes.Bytes, v: bc_math.Vec2) {
+    out.push_byte('[')
+    push_f64_json(mut out, v.x)
+    out.push_byte(',')
+    push_f64_json(mut out, v.y)
+    out.push_byte(']')
+}
+
+/// Appends a slice of strings as a JSON string array.
+pub fn push_str_list_json(mut out: std.bytes.Bytes, xs: [str]) {
+    out.push_byte('[')
+    for i in 0..xs.len() {
+        if i > 0 { out.push_byte(',') }
+        push_json_str(mut out, xs[i])
+    }
+    out.push_byte(']')
+}
+
+/// Appends a slice of `u32` integers as a JSON number array.
+pub fn push_u32_list_json(mut out: std.bytes.Bytes, xs: [u32]) {
+    out.push_byte('[')
+    for i in 0..xs.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_u64(xs[i].to_u64())
+    }
+    out.push_byte(']')
+}
+
+/// Builds a successful JSON reply object containing `"ok":true` plus optional `payload` fields.
+/// Accepts empty string, comma-separated fields (`"\"id\":1"`), or a JSON object (`"{\"id\":1}"`).
+pub fn ok_json(payload: str) -> str {
+    let trimmed: view str = payload.trim_view()
+    if trimmed.is_empty() || trimmed == "{}" {
+        return "{\"ok\":true}"
+    }
+    let out = std.bytes.Bytes.with_capacity(trimmed.len() + 16)
+    if trimmed.starts_with("{") && trimmed.ends_with("}") {
+        if trimmed.contains("\"ok\":") {
+            return trimmed.to_owned()
+        }
+        let inner: view str = trimmed[1..(trimmed.len() - 1)]
+        out.push_str("{\"ok\":true,")
+        out.push_str(inner.to_owned())
+        out.push_byte('}')
+    } else {
+        out.push_str("{\"ok\":true,")
+        out.push_str(trimmed.to_owned())
+        out.push_byte('}')
+    }
+    out.into_str_lossy()
+}
+
+/// Builds a deterministic JSON error object `{"ok":false,"code":...,"error":...}`.
+pub fn err_json(code: str, message: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(code.len() + message.len() + 40)
+    out.push_str("{\"ok\":false,\"code\":")
+    push_json_str(mut out, code)
+    out.push_str(",\"error\":")
+    push_json_str(mut out, message)
+    out.push_byte('}')
+    out.into_str_lossy()
+}

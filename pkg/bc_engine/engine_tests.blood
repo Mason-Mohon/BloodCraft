@@ -1,0 +1,417 @@
+/// Comprehensive end-to-end test suite for `bc_engine`:
+/// JSON parameter safety, session/tabs, parametric enclosure modeling, sketch->extrude->cut->exports,
+/// specialized CAD domains, atomic batches, CAD scripting with `{expect}`, and 1,223-command catalog parity.
+namespace bc_engine
+
+test "json parameter extraction handles flexible types and hostile inputs safely" {
+    let cur = parse_params("{\"len\":40,\"w\":\"L / 2\",\"pt\":[1,2,3],\"pt_obj\":{\"x\":4,\"y\":5,\"z\":6},\"p2\":[7,8],\"tags\":\"single\",\"arr\":[\"a\",\"b\"],\"flag\":true,\"cnt\":5}")?
+    assert param_expr(cur, "len", "0") == "40"
+    assert param_expr(cur, "w", "0") == "L / 2"
+    assert param_f64(cur, "len", 0.0) == 40.0
+    assert param_u64(cur, "cnt", 0) == 5
+    assert param_bool(cur, "flag", false)
+
+    let v1 = param_vec3(cur, "pt", bc_math.Vec3.zero())
+    assert bc_math.approx_f64(v1.x, 1.0, 1e-9) && bc_math.approx_f64(v1.z, 3.0, 1e-9)
+    let v2 = param_vec3(cur, "pt_obj", bc_math.Vec3.zero())
+    assert bc_math.approx_f64(v2.x, 4.0, 1e-9) && bc_math.approx_f64(v2.z, 6.0, 1e-9)
+    let p2 = param_vec2(cur, "p2", bc_math.Vec2.zero())
+    assert bc_math.approx_f64(p2.x, 7.0, 1e-9) && bc_math.approx_f64(p2.y, 8.0, 1e-9)
+
+    let s1 = param_str_list(cur, "tags")
+    assert s1.len() == 1 && s1[0] == "single"
+    let s2 = param_str_list(cur, "arr")
+    assert s2.len() == 2 && s2[0] == "a" && s2[1] == "b"
+
+    // Empty JSON defaults to empty object
+    let empty_cur = parse_params("   ")?
+    assert param_str(empty_cur, "missing", "fallback") == "fallback"
+
+    // Hostile/malformed inputs return EngineError cleanly, never trap
+    assert (try parse_params("{bad json")).is_err()
+    assert (try parse_params("[1, 2, 3]")).is_err()
+    assert (try parse_params("{\"a\":1} trailing")).is_err()
+    assert ok_json("\"x\":1") == "{\"ok\":true,\"x\":1}"
+    assert err_json("bad", "oops").contains("\"ok\":false")
+}
+
+test "session tabs management and unknown command rejection" {
+    let s = Session.new()
+    assert s.tabs.len() == 1
+    let t2 = s.new_tab("Bracket")
+    assert s.tabs.len() == 2
+    assert s.tabs[active_tab_index(s)].id == t2
+    assert s.switch_tab(1u64)
+    assert s.tabs[active_tab_index(s)].id == 1u64
+    assert s.close_tab(t2)
+    assert s.tabs.len() == 1
+
+    // Unknown command must be rejected with "unknown command: ..."
+    let bad = execute(mut s, "solid.totally_fake_cmd", "{}", false)
+    assert !bad.ok
+    assert bad.error is .Some(msg) && msg.contains("unknown command")
+
+    // Invalid JSON must fail cleanly without crashing
+    let bad_json = execute(mut s, "solid.box", "{not valid", false)
+    assert !bad_json.ok
+}
+
+test "end to end parametric raspberry pi enclosure workflow and screenshot" {
+    let s = Session.new()
+
+    // 1. Define parametric enclosure dimensions
+    let r1 = execute(mut s, "parameters.add", "{\"name\":\"L\",\"expression\":90}", false)
+    assert r1.ok
+    let r2 = execute(mut s, "parameters.add", "{\"name\":\"W\",\"expression\":\"60\"}", false)
+    assert r2.ok
+    let r3 = execute(mut s, "parameters.add", "{\"name\":\"H\",\"expression\":28}", false)
+    assert r3.ok
+    let r4 = execute(mut s, "parameters.add", "{\"name\":\"wall\",\"expression\":2.5}", false)
+    assert r4.ok
+
+    // 2. Build enclosure box from parameters
+    let rbox = execute(mut s, "solid.box", "{\"name\":\"Enclosure\",\"length\":\"L\",\"width\":\"W\",\"height\":\"H\"}", true)
+    assert rbox.ok
+    assert rbox.delta is .Some(d) && d.bodies_added.len() == 1 && d.bodies_added[0] == "Enclosure"
+    let vol_initial = s.active_doc().body_volume("Enclosure") ?? 0.0
+    assert bc_math.approx_f64(vol_initial, 90.0 * 60.0 * 28.0, 1.0)
+
+    // 3. Fillet one vertical edge cleanly
+    let rfil = execute(mut s, "solid.fillet", "{\"body\":\"Enclosure\",\"edges\":[[0,0,14],[90,0,14],[90,60,14],[0,60,14]],\"radius\":3}", true)
+    assert rfil.ok
+    let vol_fillet = s.active_doc().body_volume("Enclosure") ?? 0.0
+    assert vol_fillet < vol_initial
+
+    // 4. Shell open from the top face
+    let rsh = execute(mut s, "solid.shell", "{\"body\":\"Enclosure\",\"faces\":[\"top\"],\"thickness\":\"wall\"}", true)
+    assert rsh.ok
+    let vol_shelled = s.active_doc().body_volume("Enclosure") ?? 0.0
+    assert vol_shelled > 1000.0 && vol_shelled < vol_fillet
+
+    // 5. Drill an ISO M6 standard mounting hole through the base
+    let rhole = execute(mut s, "solid.hole", "{\"body\":\"Enclosure\",\"position\":[45,30,3],\"axis\":[0,0,-1],\"standard\":\"M6\",\"through_all\":true}", true)
+    assert rhole.ok
+    let vol_holed = s.active_doc().body_volume("Enclosure") ?? 0.0
+    assert vol_holed < vol_shelled
+
+    // 6. Measure, body topology, wall thickness, interference, holes & inspect_design
+    let mjson = measure_json(s, .Some("Enclosure"))
+    assert mjson.contains("\"Enclosure\"") && mjson.contains("\"volume_mm3\"")
+
+    let topo = body_topology_json(s, "Enclosure")?
+    assert topo.contains("\"body_name\":\"Enclosure\"") && topo.contains("\"cylindrical_faces\"")
+
+    let rth = execute(mut s, "inspect.thickness", "{\"body\":\"Enclosure\"}", false)
+    assert rth.ok && rth.result_json.contains("min_thickness_mm")
+
+    let rholes = execute(mut s, "inspect.holes", "{\"body\":\"Enclosure\"}", false)
+    assert rholes.ok && rholes.result_json.contains("\"hole_count\"")
+
+    // Add a second non-overlapping lid body and check interference = 0, then overlapping = 1
+    let rlid = execute(mut s, "solid.box", "{\"name\":\"Lid\",\"length\":90,\"width\":60,\"height\":3,\"corner\":[0,0,35]}", false)
+    assert rlid.ok
+    let rint0 = execute(mut s, "inspect.interference", "{}", false)
+    assert rint0.ok && rint0.result_json.contains("\"interfering_count\":0")
+
+    let rclash = execute(mut s, "solid.box", "{\"name\":\"Clash\",\"length\":10,\"width\":10,\"height\":10,\"corner\":[40,25,-2]}", false)
+    assert rclash.ok
+    let rint1 = execute(mut s, "inspect.interference", "{}", false)
+    assert rint1.ok && rint1.result_json.contains("\"interfering_count\":1")
+
+    // Exclude the clashing pair
+    let rint_ex = execute(mut s, "inspect.interference", "{\"exclude_pairs\":[[\"Enclosure\",\"Clash\"]]}", false)
+    assert rint_ex.ok && rint_ex.result_json.contains("\"interfering_count\":0")
+
+    // Remove Clash so parameter change check is crystal clear
+    let _ = execute(mut s, "solid.remove", "{\"body\":\"Clash\"}", false)
+
+    // 7. Parametric change rebuild updates Enclosure volume!
+    let vol_before_change = s.active_doc().body_volume("Enclosure") ?? 0.0
+    let rchg = execute(mut s, "parameters.change", "{\"name\":\"L\",\"expression\":110}", true)
+    assert rchg.ok
+    let vol_after_change = s.active_doc().body_volume("Enclosure") ?? 0.0
+    assert vol_after_change > vol_before_change + 1000.0
+
+    // 8. Non-mutating check_parameters_json perturbs, measures, and restores cleanly
+    let chk = check_parameters_json(mut s, [("L", "120")])
+    assert chk.contains("\"ok\":true")
+    let vol_restored = s.active_doc().body_volume("Enclosure") ?? 0.0
+    assert bc_math.approx_f64(vol_restored, vol_after_change, 1e-3)
+
+    // 9. Appearance assignment + screenshot PNG verification (PNG magic bytes 89 50 4E 47)
+    let rapp = execute(mut s, "appearance.assign", "{\"bodies\":[\"Enclosure\"],\"color\":\"#2255aa\",\"opacity\":1.0}", false)
+    assert rapp.ok
+    let png = render_screenshot_png(
+        s,
+        ScreenshotOptions {
+            width: 160u32
+            height: 120u32
+            view: .Some("iso")
+            mode: .Some(.ShadedWithEdges)
+            show_grid: true
+            show_axes: true
+            transparent: false
+            supersample: 1u32
+        },
+    )
+    assert png.len() > 200
+    assert png[0] == 137u8 && png[1] == 80u8 && png[2] == 78u8 && png[3] == 71u8
+
+    let pt_png = render_pathtraced_png(s, 64u32, 48u32, 2u32, 7u64, 0.0)
+    assert pt_png.len() > 100
+    assert pt_png[0] == 137u8 && pt_png[1] == 80u8 && pt_png[2] == 78u8 && pt_png[3] == 71u8
+
+    let design_info = inspect_design_json(s, InspectOptions.default())
+    assert design_info.contains("\"Enclosure\"") && design_info.contains("\"parameters\"")
+}
+
+test "constrained sketch extrude boolean cut and multi format exports" {
+    let s = Session.new()
+
+    // Create sketch on XY plane, draw closed polyline & circle, constrain & solve
+    let rsk = execute(mut s, "sketch.create", "{\"plane\":\"XY\",\"name\":\"BaseSketch\"}", false)
+    assert rsk.ok
+    let rrect = execute(mut s, "sketch.line", "{\"points\":[[0,0],[50,0],[50,30],[0,30]],\"closed\":true}", false)
+    assert rrect.ok
+    let rauto = execute(mut s, "sketch.auto_constrain", "{}", false)
+    assert rauto.ok
+    let rsolve = execute(mut s, "sketch.solve", "{}", false)
+    assert rsolve.ok && rsolve.result_json.contains("\"converged\":true") && rsolve.result_json.contains("\"dof\"")
+    let rfin = execute(mut s, "sketch.finish", "{}", false)
+    assert rfin.ok
+
+    // Extrude sketch into solid Plate
+    let rext = execute(mut s, "solid.extrude", "{\"sketch\":\"BaseSketch\",\"distance\":15,\"name\":\"Plate\"}", true)
+    assert rext.ok
+    let vol_plate = s.active_doc().body_volume("Plate") ?? 0.0
+    assert bc_math.approx_f64(vol_plate, 50.0 * 30.0 * 15.0, 5.0)
+
+    // Cut a cylinder using solid.combine
+    let rcyl = execute(mut s, "solid.cylinder", "{\"name\":\"Cutter\",\"radius\":6,\"height\":20,\"base\":[25,15,-2]}", false)
+    assert rcyl.ok
+    let rcut = execute(mut s, "solid.combine", "{\"target\":\"Plate\",\"tools\":[\"Cutter\"],\"operation\":\"cut\"}", true)
+    assert rcut.ok
+    let vol_cut = s.active_doc().body_volume("Plate") ?? 0.0
+    assert vol_cut < vol_plate - 1000.0 && vol_cut > 10000.0
+    assert s.active_doc().bodies.len() == 1
+
+    // Multi-format exports: STEP, STL, 3MF, GLB, SVG, PDF, snapshot JSON
+    let step_bytes = export_format_bytes(s, "step", .None)?
+    assert step_bytes.len() > 100
+    let stl_bytes = export_format_bytes(s, "stl", .None)?
+    assert stl_bytes.len() > 84
+    let mf_bytes = export_format_bytes(s, "3mf", .None)?
+    assert mf_bytes.len() > 100 && mf_bytes[0] == 80u8 && mf_bytes[1] == 75u8
+    let glb_bytes = export_format_bytes(s, "glb", .None)?
+    assert glb_bytes.len() > 40 && glb_bytes[0] == 103u8 && glb_bytes[1] == 108u8
+    let svg_bytes = export_format_bytes(s, "svg", .None)?
+    assert svg_bytes.len() > 100
+    let pdf_bytes = export_format_bytes(s, "pdf", .None)?
+    assert pdf_bytes.len() > 100 && pdf_bytes[0] == 37u8 && pdf_bytes[1] == 80u8
+
+    // Roundtrip STEP import into fresh session
+    let s2 = Session.new()
+    let rimp = import_format_bytes(mut s2, "step", step_bytes.view_of(), "ImportedPlate")?
+    assert rimp.contains("\"ok\":true") && !s2.active_doc().bodies.is_empty()
+
+    // Exchange snapshot JSON
+    let snap = export_snapshot_json(s, true)
+    assert snap.contains("BloodCraft") && snap.contains("Plate")
+}
+
+test "specialized cad domains sheet metal plastic frame gear assembly and 2d drawing" {
+    let s = Session.new()
+
+    // 1. Sheet metal base flange + edge flange + flat pattern DXF
+    let rsm1 = execute(mut s, "sheet.base_flange", "{\"name\":\"Bracket\",\"width\":100,\"length\":60,\"thickness\":1.5}", false)
+    assert rsm1.ok
+    let rsm2 = execute(mut s, "sheet.edge_flange", "{\"body\":\"Bracket\",\"edge\":0,\"length\":25,\"angle\":90}", false)
+    assert rsm2.ok
+    let rfp = execute(mut s, "sheet.flat_pattern", "{\"body\":\"Bracket\"}", false)
+    assert rfp.ok && rfp.result_json.contains("bend_allowance_total_mm") && rfp.result_json.contains("ENTITIES")
+
+    // 2. Plastic mounting boss
+    let rboss = execute(mut s, "plastic.boss", "{\"name\":\"Boss1\",\"position\":[150,0,0],\"diameter\":10,\"hole_diameter\":4,\"height\":12,\"ribs\":4}", false)
+    assert rboss.ok
+
+    // 3. Structural IPE frame members + cut list
+    let rfr1 = execute(mut s, "frame.member", "{\"profile\":\"IPE100\",\"start\":[0,200,0],\"end\":[600,200,0],\"name\":\"Beam1\"}", false)
+    assert rfr1.ok
+    let rfr2 = execute(mut s, "frame.member", "{\"profile\":\"IPE100\",\"start\":[600,200,0],\"end\":[600,600,0],\"name\":\"Beam2\"}", false)
+    assert rfr2.ok
+    let rcl = execute(mut s, "frame.cut_list", "{}", false)
+    assert rcl.ok && rcl.result_json.contains("IPE100") && rcl.result_json.contains("mass_kg")
+
+    // 4. Involute spur gear
+    let rgear = execute(mut s, "gear.insert", "{\"name\":\"Pinion\",\"module\":2,\"teeth\":18,\"face_width\":10,\"bore\":8}", false)
+    assert rgear.ok
+
+    // 5. Assembly components + revolute joint + BOM
+    let rc1 = execute(mut s, "component.create", "{\"name\":\"BasePlate\",\"bodies\":[\"Bracket\"],\"grounded\":true}", false)
+    assert rc1.ok
+    let rc2 = execute(mut s, "component.create", "{\"name\":\"DriveGear\",\"bodies\":[\"Pinion\"],\"grounded\":false}", false)
+    assert rc2.ok
+    let rj = execute(mut s, "joint.create", "{\"name\":\"SpinJoint\",\"type\":\"revolute\",\"axis\":[0,0,1]}", false)
+    assert rj.ok && rj.result_json.contains("\"converged\":true")
+    let rbom = execute(mut s, "assembly.bom", "{}", false)
+    assert rbom.ok && rbom.result_json.contains("BasePlate") && rbom.result_json.contains("DriveGear")
+
+    // 6. 2D Drawing creation + 4-view auto layout + dimension + drawing.check + SVG export
+    let rdr = execute(mut s, "drawing.create", "{\"name\":\"PartDwg\",\"paper\":\"A3\",\"orientation\":\"landscape\"}", false)
+    assert rdr.ok
+    let rviews = execute(mut s, "drawing.view.auto_layout", "{\"body\":\"Pinion\"}", false)
+    assert rviews.ok && rviews.result_json.contains("view_ids")
+    let rdim = execute(mut s, "drawing.dimension.add", "{\"p1\":[20,20],\"p2\":[60,20],\"value\":40}", false)
+    assert rdim.ok
+    let rchk = execute(mut s, "drawing.check", "{}", false)
+    assert rchk.ok && rchk.result_json.contains("finding_count")
+    let rsvg = execute(mut s, "drawing.export", "{\"format\":\"svg\"}", false)
+    assert rsvg.ok && rsvg.result_json.contains("<svg")
+}
+
+test "atomic batch rollback and coalesced parameter batch" {
+    let s = Session.new()
+    assert execute(mut s, "parameters.add", "{\"name\":\"A\",\"expression\":20}", false).ok
+    assert execute(mut s, "parameters.add", "{\"name\":\"B\",\"expression\":30}", false).ok
+    assert execute(mut s, "solid.box", "{\"name\":\"Block\",\"length\":\"A\",\"width\":\"B\",\"height\":10}", false).ok
+    let v0 = s.active_doc().body_volume("Block") ?? 0.0
+    assert bc_math.approx_f64(v0, 6000.0, 1.0)
+
+    // Coalesced parameter batch succeeds in one rebuild
+    let batch_ok = execute_batch(
+        mut s,
+        [
+            BatchStep { command: "parameters.change", params_json: "{\"name\":\"A\",\"expression\":40}" },
+            BatchStep { command: "parameters.change", params_json: "{\"name\":\"B\",\"expression\":50}" },
+        ],
+        BatchOptions { coalesce_parameters: true, with_delta: true },
+    )
+    assert batch_ok.ok && batch_ok.completed == 2
+    assert batch_ok.results[0].result_json.contains("\"coalesced\":true")
+    let v1 = s.active_doc().body_volume("Block") ?? 0.0
+    assert bc_math.approx_f64(v1, 20000.0, 1.0)
+
+    // Failing batch rolls back ALL preceding mutations atomically
+    let batch_fail = execute_batch(
+        mut s,
+        [
+            BatchStep { command: "solid.box", params_json: "{\"name\":\"TempBox\",\"length\":10,\"width\":10,\"height\":10}" },
+            BatchStep { command: "solid.totally_invalid_step", params_json: "{}" },
+        ],
+        BatchOptions.default(),
+    )
+    assert !batch_fail.ok
+    assert batch_fail.failed_step == .Some(1u64)
+    assert s.active_doc().find_body("TempBox").is_none()
+    assert s.active_doc().bodies.len() == 1
+}
+
+test "run cad script with loops expect assertions and atomic rollback on failed expect" {
+    let s = Session.new()
+
+    // Multi-step CAD script with a loop creating 3 boxes and verifying body count + total volume via {expect}
+    let src_ok = "
+        for (let i = 0; i < 3; i++) {
+            solid.box({ name: 'Pillar_' + i, length: 10, width: 10, height: 20, corner: [i * 25, 0, 0] });
+        }
+        let m = measure({ expect: { ok: true, bodies: 3, volume: { approx: 6000, tol: 10 } } });
+        m.volume;
+    "
+    let rep_ok = run_cad_script(mut s, src_ok, bc_script.ScriptLimits.default())
+    assert rep_ok.ok
+    assert s.active_doc().bodies.len() == 3
+    let total_v = s.active_doc().total_volume()
+    assert bc_math.approx_f64(total_v, 6000.0, 5.0)
+
+    // Script whose {expect} fails MUST atomically roll back all geometry created inside the script!
+    let src_fail = "
+        solid.box({ name: 'ShouldRollback', length: 50, width: 50, height: 50, corner: [200, 0, 0] });
+        measure({ expect: { bodies: 999 } });
+    "
+    let rep_fail = run_cad_script(mut s, src_fail, bc_script.ScriptLimits.default())
+    assert !rep_fail.ok
+    assert s.active_doc().bodies.len() == 3
+    assert s.active_doc().find_body("ShouldRollback").is_none()
+}
+
+test "catalog coverage verifies all 1223 solidcraft commands are accepted by dispatcher" {
+    let all = bc_catalog.all_commands()
+    assert all.len() == 1223
+    let s = Session.new()
+
+    for i in 0..all.len() {
+        let cid = all[i].id
+        assert is_catalog_command(cid)
+        // Reset session if accumulated bodies grow so heavy render/projection commands stay fast
+        if s.active_doc().bodies.len() > 2 {
+            s = Session.new()
+        }
+        // Verify execute NEVER rejects any catalog command with "unknown command"
+        let r = execute(mut s, cid, "{}", false)
+        if r.error is .Some(err_msg) {
+            assert !err_msg.starts_with("unknown command")
+        }
+    }
+
+    // Verify engine.commands exposes full catalog and engine.describe works
+    let rcmds = execute(mut s, "engine.commands", "{}", false)
+    assert rcmds.ok && rcmds.result_json.contains("\"count\":1223")
+    let rdesc = execute(mut s, "engine.describe", "{\"command\":\"solid.box\"}", false)
+    assert rdesc.ok && rdesc.result_json.contains("solid.box")
+}
+
+test "timeline undo redo checkpoint config form surface pointcloud and memfs io" {
+    let s = Session.new()
+    assert execute(mut s, "solid.box", "{\"name\":\"Base\",\"length\":40,\"width\":30,\"height\":20}", false).ok
+    assert execute(mut s, "edit.checkpoint", "{\"name\":\"cp1\"}", false).ok
+    assert execute(mut s, "solid.sphere", "{\"name\":\"Ball\",\"radius\":10,\"center\":[60,0,0]}", false).ok
+    assert s.active_doc().bodies.len() == 2
+
+    // Undo / Redo / Checkpoint restore
+    assert execute(mut s, "edit.undo", "{}", false).ok
+    assert s.active_doc().bodies.len() == 1
+    assert execute(mut s, "edit.redo", "{}", false).ok
+    assert s.active_doc().bodies.len() == 2
+    assert execute(mut s, "edit.restore_checkpoint", "{\"name\":\"cp1\"}", false).ok
+    assert s.active_doc().bodies.len() == 1
+
+    // Timeline suppress / unsuppress / inspect
+    let rinsp = execute(mut s, "timeline.inspect", "{\"feature\":\"Base\"}", false)
+    assert rinsp.ok && rinsp.result_json.contains("length_expr")
+    assert execute(mut s, "timeline.suppress", "{\"feature\":\"Base\"}", false).ok
+    assert s.active_doc().bodies.is_empty()
+    assert execute(mut s, "timeline.unsuppress", "{\"feature\":\"Base\"}", false).ok
+    assert s.active_doc().bodies.len() == 1
+
+    // Construction plane + SubD Form + Surface patch
+    assert execute(mut s, "construct.offset_plane", "{\"name\":\"TopPlane\",\"plane\":\"XY\",\"offset\":25}", false).ok
+    assert execute(mut s, "form.box", "{\"length\":20,\"width\":20,\"height\":20}", false).ok
+    assert execute(mut s, "form.subdivide", "{\"levels\":1}", false).ok
+    assert execute(mut s, "form.finish", "{\"name\":\"SubDPart\",\"levels\":0}", false).ok
+    assert s.active_doc().find_body("SubDPart").is_some()
+    assert execute(mut s, "surface.patch", "{\"name\":\"Patch1\"}", false).ok
+    assert s.active_doc().find_body("Patch1").is_some()
+
+    // Point cloud import + voxel downsample + RANSAC plane fit
+    let rpc = execute(mut s, "pointcloud.insert", "{\"name\":\"Scan1\",\"content\":\"0 0 5\\n10 0 5\\n0 10 5\\n10 10 5\\n5 5 5\\n2 8 5\\n8 2 5\\n\"}", false)
+    assert rpc.ok && rpc.result_json.contains("\"point_count\":7")
+    let rfit = execute(mut s, "pointcloud.fit_plane", "{\"tolerance\":0.2}", false)
+    assert rfit.ok && rfit.result_json.contains("\"inliers\":7")
+
+    // Filesystem save/open/export/import via std.sys.MemFs
+    provide { std.sys.MemFs } {
+        let rsave = save_design_file(mut s, "/design.sc")?
+        assert rsave.contains("\"saved\":true")
+        let nbytes = export_to_file(s, "/part.step", "step", .Some("Base"))?
+        assert nbytes > 100
+
+        let s_loaded = Session.new()
+        let ropen = open_design_file(mut s_loaded, "/design.sc")?
+        assert ropen.contains("\"loaded\":true")
+        assert s_loaded.active_doc().find_body("Base").is_some()
+
+        let s_step = Session.new()
+        let rimp = import_from_file(mut s_step, "/part.step", "step", "StepBase")?
+        assert rimp.contains("\"ok\":true") && !s_step.active_doc().bodies.is_empty()
+    }
+}

@@ -1,0 +1,387 @@
+/// Unified BloodCraft CAD engine session state, document tabs, step deltas,
+/// command replies, and scene body conversion.
+namespace bc_engine
+
+/// Typed error returned by engine parameter parsing, inspection, and I/O helpers.
+@derive(Eq, Show)
+pub struct EngineError {
+    pub code: str
+    pub message: str
+}
+
+/// Constructs an `EngineError`.
+pub fn EngineError.new(code: str, message: str) -> EngineError {
+    EngineError { code: code.clone(), message: message.clone() }
+}
+
+/// A single open CAD document tab inside a `Session`, holding its parametric document,
+/// camera/viewport state, active selection, specialized domain state, and assistant transcript.
+pub struct DocTab {
+    pub id: u64
+    pub title: str
+    pub file_path: Option<str>
+    pub doc: bc_doc.Document
+    pub camera: bc_render.Camera
+    pub display_mode: bc_render.DisplayMode
+    pub active_sketch_id: Option<u64>
+    pub selected_bodies: Vec<str>
+    pub selected_faces: Vec<(str, u32)>
+    pub selected_edges: Vec<(str, u32)>
+    pub section_plane: Option<bc_math.Plane>
+    pub show_grid: bool
+    pub show_axes: bool
+    pub sheet_parts: Vec<bc_features.SheetMetalPart>
+    pub frame_members: Vec<bc_features.FrameMember>
+    pub point_clouds: Vec<bc_io_mesh.PointCloud>
+    pub subd_cages: Vec<bc_brep.SubDCage>
+    pub assistant_messages: Vec<(str, str)>
+}
+
+/// Creates a new `DocTab` with default isometric camera, shaded-with-edges display,
+/// and an empty parametric document.
+pub fn DocTab.new(id: u64, title: str) -> DocTab {
+    let clean_title = if title.trim_view().is_empty() { "Untitled" } else { title.clone() }
+    DocTab {
+        id
+        title: clean_title.clone()
+        file_path: .None
+        doc: bc_doc.Document.new(clean_title)
+        camera: bc_render.Camera.iso()
+        display_mode: .ShadedWithEdges
+        active_sketch_id: .None
+        selected_bodies: []
+        selected_faces: []
+        selected_edges: []
+        section_plane: .None
+        show_grid: true
+        show_axes: true
+        sheet_parts: []
+        frame_members: []
+        point_clouds: []
+        subd_cages: []
+        assistant_messages: []
+    }
+}
+
+/// Geometric diff summary emitted after executing a command when `with_delta` is true.
+pub struct StepDelta {
+    pub bodies_added: Vec<str>
+    pub bodies_removed: Vec<str>
+    pub bodies_changed: Vec<str>
+    pub feature_count: u64
+    pub total_volume_mm3: f64
+}
+
+/// Lightweight snapshot of active document bodies used to compute `StepDelta`.
+pub struct StepSnapshot {
+    pub body_stats: Vec<(str, f64, u64)>
+    pub feature_count: u64
+    pub total_volume_mm3: f64
+}
+
+/// Unified reply returned by `execute` and `run_cad_script`.
+pub struct CommandReply {
+    pub ok: bool
+    pub command: str
+    pub result_json: str
+    pub error: Option<str>
+    pub delta: Option<StepDelta>
+}
+
+/// Top-level BloodCraft CAD engine session managing open tabs, UI/panel state,
+/// preferences, WASM plugins, command history, render lights, and conjure mode.
+pub struct Session {
+    pub tabs: Vec<DocTab>
+    pub active_tab: u64
+    pub theme: bc_color.ThemeKind
+    pub active_workspace: str
+    pub panels: Map<str, bool>
+    pub preferences: Map<str, str>
+    pub plugins: bc_plugin.PluginRegistry
+    pub command_history: Vec<(str, str)>
+    pub step_log: Vec<str>
+    pub conjure_mode: bool
+    pub conjure_text_only: bool
+    pub render_lights: Vec<bc_render.StudioLight>
+    pub next_tab_id: u64
+}
+
+priv fn default_studio_lights() -> Vec<bc_render.StudioLight> {
+    [
+        bc_render.StudioLight {
+            pos: bc_math.Vec3.new(180.0, -140.0, 220.0)
+            color: bc_color.from_rgb(1.0, 0.97, 0.92)
+            intensity: 3.2
+            radius: 35.0
+        },
+        bc_render.StudioLight {
+            pos: bc_math.Vec3.new(-160.0, -90.0, 120.0)
+            color: bc_color.from_rgb(0.78, 0.88, 1.0)
+            intensity: 1.6
+            radius: 50.0
+        },
+        bc_render.StudioLight {
+            pos: bc_math.Vec3.new(40.0, 200.0, 140.0)
+            color: bc_color.from_rgb(0.95, 0.98, 1.0)
+            intensity: 1.8
+            radius: 40.0
+        },
+    ]
+}
+
+priv fn default_panels() -> Map<str, bool> {
+    let m: Map<str, bool> = Map.new()
+    m.insert("browser", true)
+    m.insert("timeline", true)
+    m.insert("inspector", true)
+    m.insert("parameters", false)
+    m.insert("console", false)
+    m.insert("assistant", false)
+    m.insert("render", false)
+    m
+}
+
+/// Creates a new `Session` with one initial `"Untitled"` document tab, default dark theme,
+/// standard panels, and a 3-point studio lighting rig.
+pub fn Session.new() -> Session {
+    Session {
+        tabs: [DocTab.new(1u64, "Untitled")]
+        active_tab: 0u64
+        theme: .Dark
+        active_workspace: "SOLID"
+        panels: default_panels()
+        preferences: Map.new()
+        plugins: bc_plugin.PluginRegistry.new()
+        command_history: []
+        step_log: []
+        conjure_mode: false
+        conjure_text_only: false
+        render_lights: default_studio_lights()
+        next_tab_id: 2u64
+    }
+}
+
+/// Returns a valid index into `s.tabs` for the currently active tab.
+pub fn active_tab_index(s: Session) -> u64 {
+    if s.tabs.is_empty() {
+        return 0u64
+    }
+    if s.active_tab < s.tabs.len() {
+        s.active_tab
+    } else {
+        s.tabs.len() - 1
+    }
+}
+
+/// Ensures `s.tabs` has at least one tab and returns the valid active tab index.
+priv fn ensure_active_tab(mut s: Session) -> u64 {
+    if s.tabs.is_empty() {
+        let id = if s.next_tab_id == 0u64 { 1u64 } else { s.next_tab_id }
+        s.next_tab_id = id + 1u64
+        s.tabs.push(DocTab.new(id, "Untitled"))
+        s.active_tab = 0u64
+        return 0u64
+    }
+    if s.active_tab >= s.tabs.len() {
+        s.active_tab = s.tabs.len() - 1
+    }
+    s.active_tab
+}
+
+/// Returns a cloned copy of the active tab's `bc_doc.Document`.
+pub fn Session.active_doc(s: Session) -> bc_doc.Document {
+    if s.tabs.is_empty() {
+        return bc_doc.Document.new("Untitled")
+    }
+    let idx = active_tab_index(s)
+    s.tabs[idx].doc.clone()
+}
+
+/// Opens a new tab titled `title`, activates it, and returns its unique tab ID.
+pub fn Session.new_tab(mut s: Session, title: str) -> u64 {
+    let id = if s.next_tab_id == 0u64 { 1u64 } else { s.next_tab_id }
+    s.next_tab_id = id + 1u64
+    s.tabs.push(DocTab.new(id, title))
+    s.active_tab = s.tabs.len() - 1
+    id
+}
+
+/// Finds the index of a tab by its unique ID.
+pub fn Session.find_tab_index(s: Session, id: u64) -> Option<u64> {
+    for i in 0..s.tabs.len() {
+        if s.tabs[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Switches the active tab to the tab with unique ID `id`. Returns `true` if found.
+pub fn Session.switch_tab(mut s: Session, id: u64) -> bool {
+    if s.find_tab_index(id) is .Some(idx) {
+        s.active_tab = idx
+        return true
+    }
+    false
+}
+
+/// Closes the tab with unique ID `id`. Keeps at least one tab open (resetting to a fresh
+/// `"Untitled"` tab if closing the last remaining tab). Returns `true` if `id` existed.
+pub fn Session.close_tab(mut s: Session, id: u64) -> bool {
+    let .Some(idx) = s.find_tab_index(id) else {
+        return false
+    }
+    if s.tabs.len() <= 1 {
+        let fresh_id = if s.next_tab_id == 0u64 { 1u64 } else { s.next_tab_id }
+        s.next_tab_id = fresh_id + 1u64
+        s.tabs[0] = DocTab.new(fresh_id, "Untitled")
+        s.active_tab = 0u64
+        return true
+    }
+    let next_tabs: Vec<DocTab> = Vec.with_capacity(s.tabs.len() - 1)
+    for i in 0..s.tabs.len() {
+        if i != idx {
+            next_tabs.push(s.tabs[i].clone())
+        }
+    }
+    s.tabs = move next_tabs
+    if s.active_tab >= s.tabs.len() {
+        s.active_tab = s.tabs.len() - 1
+    } else if idx < s.active_tab && s.active_tab > 0 {
+        s.active_tab -= 1
+    }
+    true
+}
+
+/// Builds renderable `bc_render.SceneBody` records for every body in the active tab.
+pub fn scene_bodies(s: Session) -> Vec<bc_render.SceneBody> {
+    if s.tabs.is_empty() {
+        return []
+    }
+    let tab = s.tabs[active_tab_index(s)]
+    let bodies = tab.doc.bodies
+    let out: Vec<bc_render.SceneBody> = Vec.with_capacity(bodies.len())
+    for i in 0..bodies.len() {
+        let b = bodies[i]
+        let is_sel = for j in 0..tab.selected_bodies.len() {
+            if tab.selected_bodies[j] == b.name {
+                break true
+            }
+        } else {
+            false
+        }
+        let wf: Vec<(bc_math.Vec3, bc_math.Vec3)> = if !b.solid.edges.is_empty() {
+            let edges: Vec<(bc_math.Vec3, bc_math.Vec3)> = Vec.with_capacity(b.solid.edges.len())
+            for k in 0..b.solid.edges.len() {
+                edges.push((b.solid.edges[k].start, b.solid.edges[k].end))
+            }
+            edges
+        } else {
+            b.solid.mesh.extract_crease_edges(30.0)
+        }
+        out.push(bc_render.SceneBody {
+            name: b.name.clone()
+            mesh: b.solid.mesh.clone()
+            appearance: b.appearance.clone()
+            visible: b.visible
+            selected: is_sel
+            wireframe_edges: move wf
+        })
+    }
+    out
+}
+
+/// Computes the combined world AABB of all visible bodies in the active tab.
+pub fn scene_aabb(s: Session) -> bc_math.Aabb3 {
+    let box3 = bc_math.Aabb3.empty()
+    if s.tabs.is_empty() {
+        return bc_math.Aabb3.from_min_max(bc_math.Vec3.new(-25.0, -25.0, -25.0), bc_math.Vec3.new(25.0, 25.0, 25.0))
+    }
+    let tab = s.tabs[active_tab_index(s)]
+    for i in 0..tab.doc.bodies.len() {
+        if tab.doc.bodies[i].visible {
+            box3 = box3.union(tab.doc.bodies[i].solid.aabb())
+        }
+    }
+    if box3.is_empty() {
+        bc_math.Aabb3.from_min_max(bc_math.Vec3.new(-25.0, -25.0, -25.0), bc_math.Vec3.new(25.0, 25.0, 25.0))
+    } else {
+        box3
+    }
+}
+
+/// Captures a `StepSnapshot` of the active document's bodies and feature count.
+pub fn capture_step_snapshot(s: Session) -> StepSnapshot {
+    if s.tabs.is_empty() {
+        return StepSnapshot { body_stats: [], feature_count: 0u64, total_volume_mm3: 0.0 }
+    }
+    let doc = s.tabs[active_tab_index(s)].doc
+    let stats: Vec<(str, f64, u64)> = Vec.with_capacity(doc.bodies.len())
+    let total_vol: f64 = 0.0
+    for i in 0..doc.bodies.len() {
+        let b = doc.bodies[i]
+        let v = b.solid.mass_properties().volume
+        total_vol += v
+        stats.push((b.name.clone(), v, b.solid.faces.len()))
+    }
+    StepSnapshot {
+        body_stats: move stats
+        feature_count: doc.features.len()
+        total_volume_mm3: total_vol
+    }
+}
+
+priv fn find_stat(stats: [(str, f64, u64)], name: str) -> Option<(f64, u64)> {
+    for i in 0..stats.len() {
+        if stats[i].0 == name {
+            return .Some((stats[i].1, stats[i].2))
+        }
+    }
+    .None
+}
+
+/// Computes the geometric `StepDelta` between two `StepSnapshot` values.
+pub fn compute_step_delta(before: StepSnapshot, after: StepSnapshot) -> StepDelta {
+    let added: Vec<str> = []
+    let removed: Vec<str> = []
+    let changed: Vec<str> = []
+
+    for i in 0..after.body_stats.len() {
+        let (name, vol_a, faces_a) = after.body_stats[i]
+        match find_stat(before.body_stats.view_of(), name) {
+            .None => added.push(name.clone())
+            .Some((vol_b, faces_b)) => {
+                if std.f64.abs(vol_a - vol_b) > 1.0e-4 || faces_a != faces_b {
+                    changed.push(name.clone())
+                }
+            }
+        }
+    }
+    for i in 0..before.body_stats.len() {
+        let name = before.body_stats[i].0
+        if find_stat(after.body_stats.view_of(), name) is .None {
+            removed.push(name.clone())
+        }
+    }
+
+    StepDelta {
+        bodies_added: move added
+        bodies_removed: move removed
+        bodies_changed: move changed
+        feature_count: after.feature_count
+        total_volume_mm3: after.total_volume_mm3
+    }
+}
+
+/// Serializes a `StepDelta` into compact JSON.
+pub fn step_delta_to_json(d: StepDelta) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_byte('{')
+    push_key_json(mut out, "bodies_added"); push_str_list_json(mut out, d.bodies_added.view_of())
+    out.push_byte(','); push_key_json(mut out, "bodies_removed"); push_str_list_json(mut out, d.bodies_removed.view_of())
+    out.push_byte(','); push_key_json(mut out, "bodies_changed"); push_str_list_json(mut out, d.bodies_changed.view_of())
+    out.push_byte(','); push_key_json(mut out, "feature_count"); out.push_u64(d.feature_count)
+    out.push_byte(','); push_key_json(mut out, "total_volume_mm3"); push_f64_json(mut out, d.total_volume_mm3)
+    out.push_byte('}')
+    out.into_str_lossy()
+}

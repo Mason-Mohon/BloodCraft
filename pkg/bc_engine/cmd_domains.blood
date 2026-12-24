@@ -1,0 +1,1572 @@
+/// Specialized CAD domain command handlers:
+/// `sheet.*`, `bend_note.*`, `plastic.*`, `frame.*`, `weld.*`, `gear.*`,
+/// `shaft_spline.*`, `pulley.*`, `parts.*`, `route.*`, `generator.*`,
+/// `component.*`, `occurrence.*`, `assembly.*`, `assemble.*`, `joint.*`,
+/// `motion.*`, `contact.*`, `explode.*`, `drawing.*`, `annotation.*`,
+/// `pointcloud.*`, and `scan.*`.
+namespace bc_engine
+
+// ---------------------------------------------------------------------------
+// Sheet Metal (`sheet.*`, `bend_note.*`)
+// ---------------------------------------------------------------------------
+
+priv fn parse_sheet_rule(cur: std.json.Cursor, fallback: bc_standards.SheetMetalRule) -> bc_standards.SheetMetalRule {
+    let rules = bc_standards.default_sheet_metal_rules()
+    let base = fallback.clone()
+    if param_opt_str(cur, "rule") is .Some(rname) {
+        let low = std.text.ascii_lower_str(rname.trim_view().to_owned())
+        for i in 0..rules.len() {
+            if std.text.ascii_lower_str(rules[i].name).contains(low) {
+                base = rules[i].clone()
+                break
+            }
+        }
+    }
+    bc_standards.SheetMetalRule {
+        name: param_str(cur, "rule_name", base.name)
+        thickness_mm: param_f64(cur, "thickness", base.thickness_mm)
+        bend_radius_mm: param_f64(cur, "bend_radius", param_f64(cur, "radius", base.bend_radius_mm))
+        k_factor: param_f64(cur, "k_factor", base.k_factor)
+        relief_kind: base.relief_kind
+        relief_width_mm: param_f64(cur, "relief_width", base.relief_width_mm)
+        relief_depth_mm: param_f64(cur, "relief_depth", base.relief_depth_mm)
+        miter_gap_mm: param_f64(cur, "miter_gap", base.miter_gap_mm)
+    }
+}
+
+priv fn default_sheet_rule() -> bc_standards.SheetMetalRule {
+    let rules = bc_standards.default_sheet_metal_rules()
+    if !rules.is_empty() {
+        return rules[0].clone()
+    }
+    bc_standards.SheetMetalRule {
+        name: "Steel 1.5mm"
+        thickness_mm: 1.5
+        bend_radius_mm: 1.5
+        k_factor: 0.44
+        relief_kind: .Round
+        relief_width_mm: 1.5
+        relief_depth_mm: 2.0
+        miter_gap_mm: 0.5
+    }
+}
+
+priv fn find_or_last_sheet_part(tab: DocTab, cur: std.json.Cursor) -> Option<u64> {
+    if param_opt_str(cur, "body") is .Some(bname) {
+        for i in 0..tab.sheet_parts.len() {
+            if tab.sheet_parts[i].name == bname {
+                return .Some(i)
+            }
+        }
+    }
+    if param_opt_str(cur, "name") is .Some(pname) {
+        for i in 0..tab.sheet_parts.len() {
+            if tab.sheet_parts[i].name == pname {
+                return .Some(i)
+            }
+        }
+    }
+    if !tab.sheet_parts.is_empty() {
+        return .Some(tab.sheet_parts.len() - 1)
+    }
+    .None
+}
+
+priv fn sync_sheet_part_solid(mut doc: bc_doc.Document, part: bc_features.SheetMetalPart) -> str fails { EngineError } {
+    let solid = try {
+        bc_features.build_sheet_solid(part)?
+    } catch {
+        e => fail EngineError.new("sheet_metal_error", e.message)
+    }
+    // Replace existing timeline imported solid with the same body name if present
+    let replaced = for i in 0..doc.features.len() {
+        if doc.features[i].body_name == part.name {
+            if doc.features[i].kind is .ImportedSolid { .. } {
+                doc.features[i].kind = .ImportedSolid { solid: solid.clone() }
+                break true
+            }
+        }
+    } else {
+        false
+    }
+    if replaced {
+        let rep = bc_doc.rebuild(mut doc)
+        let out = std.bytes.Bytes.with_capacity(160)
+        out.push_str("{\"ok\":true,\"body\":")
+        push_json_str(mut out, part.name)
+        out.push_str(",\"flanges\":")
+        out.push_u64(part.flanges.len())
+        out.push_str(",\"volume\":")
+        push_f64_json(mut out, rep.total_volume_mm3)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+    add_imported_solid_feature(mut doc, part.name, move solid, part.name)?
+}
+
+priv fn format_flat_pattern_json(part: bc_features.SheetMetalPart) -> str {
+    let fp = bc_features.compute_flat_pattern(part)
+    let dxf = bc_features.export_flat_pattern_dxf(fp)
+    let out = std.bytes.Bytes.with_capacity(dxf.len() + 320)
+    out.push_str("{\"ok\":true,\"name\":")
+    push_json_str(mut out, part.name)
+    out.push_str(",\"width_mm\":")
+    push_f64_json(mut out, fp.width_mm)
+    out.push_str(",\"height_mm\":")
+    push_f64_json(mut out, fp.height_mm)
+    out.push_str(",\"bend_allowance_total_mm\":")
+    push_f64_json(mut out, fp.bend_allowance_total_mm)
+    out.push_str(",\"bend_count\":")
+    out.push_u64(fp.bend_lines.len())
+    out.push_str(",\"bend_lines\":[")
+    for i in 0..fp.bend_lines.len() {
+        if i > 0 { out.push_byte(',') }
+        let bl = fp.bend_lines[i]
+        out.push_str("{\"start\":")
+        push_vec2_json(mut out, bl.start)
+        out.push_str(",\"end\":")
+        push_vec2_json(mut out, bl.end)
+        out.push_str(",\"angle_deg\":")
+        push_f64_json(mut out, bl.angle_deg)
+        out.push_str(",\"radius_mm\":")
+        push_f64_json(mut out, bl.radius_mm)
+        out.push_str(",\"is_up\":")
+        push_bool_json(mut out, bl.is_up)
+        out.push_byte('}')
+    }
+    out.push_str("],\"dxf\":")
+    push_json_str(mut out, dxf)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn dispatch_sheet_cmd(mut s: Session, cmd_id: str, cur: std.json.Cursor) -> str fails { EngineError } {
+    let tidx = ensure_active_tab(mut s)
+    match cmd_id {
+        "sheet.rule" | "sheet.rules" | "sheet.rule_library" | "sheet.manage_rules" => {
+            if param_opt_f64(cur, "thickness").is_some() || param_opt_f64(cur, "k_factor").is_some() {
+                if find_or_last_sheet_part(s.tabs[tidx], cur) is .Some(pidx) {
+                    let cur_rule = s.tabs[tidx].sheet_parts[pidx].rule.clone()
+                    let updated = parse_sheet_rule(cur, cur_rule)
+                    s.tabs[tidx].sheet_parts[pidx].rule = updated.clone()
+                    let part_copy = s.tabs[tidx].sheet_parts[pidx].clone()
+                    let _ = sync_sheet_part_solid(mut s.tabs[tidx].doc, part_copy)?
+                    let out = std.bytes.Bytes.with_capacity(160)
+                    out.push_str("{\"ok\":true,\"rule\":")
+                    push_json_str(mut out, updated.name)
+                    out.push_str(",\"thickness_mm\":")
+                    push_f64_json(mut out, updated.thickness_mm)
+                    out.push_str(",\"bend_radius_mm\":")
+                    push_f64_json(mut out, updated.bend_radius_mm)
+                    out.push_str(",\"k_factor\":")
+                    push_f64_json(mut out, updated.k_factor)
+                    out.push_byte('}')
+                    return out.into_str_lossy()
+                }
+            }
+            let rules = bc_standards.default_sheet_metal_rules()
+            let out = std.bytes.Bytes.with_capacity(512)
+            out.push_str("{\"ok\":true,\"rules\":[")
+            for i in 0..rules.len() {
+                if i > 0 { out.push_byte(',') }
+                let r = rules[i]
+                out.push_str("{\"name\":")
+                push_json_str(mut out, r.name)
+                out.push_str(",\"thickness_mm\":")
+                push_f64_json(mut out, r.thickness_mm)
+                out.push_str(",\"bend_radius_mm\":")
+                push_f64_json(mut out, r.bend_radius_mm)
+                out.push_str(",\"k_factor\":")
+                push_f64_json(mut out, r.k_factor)
+                out.push_byte('}')
+            }
+            out.push_str("]}")
+            out.into_str_lossy()
+        }
+        "sheet.base_flange" => {
+            let name = param_str(cur, "name", param_str(cur, "body_name", "SheetPart_${s.tabs[tidx].sheet_parts.len() + 1}"))
+            let rule = parse_sheet_rule(cur, default_sheet_rule())
+            let w = eval_expr_len(s.tabs[tidx].doc, param_expr(cur, "width", "100"), 100.0)?
+            let l = eval_expr_len(s.tabs[tidx].doc, param_expr(cur, "length", "60"), 60.0)?
+            let part = bc_features.SheetMetalPart.new(name, rule, w, l)
+            s.tabs[tidx].sheet_parts.push(part.clone())
+            sync_sheet_part_solid(mut s.tabs[tidx].doc, part)?
+        }
+        "sheet.edge_flange" | "sheet.flange" => {
+            let is_edge = cmd_id == "sheet.edge_flange"
+                || param_opt_u64(cur, "edge").is_some()
+                || param_opt_u64(cur, "edge_index").is_some()
+            if !is_edge || s.tabs[tidx].sheet_parts.is_empty() {
+                let name = param_str(cur, "name", param_str(cur, "body_name", "SheetPart_${s.tabs[tidx].sheet_parts.len() + 1}"))
+                let rule = parse_sheet_rule(cur, default_sheet_rule())
+                let w = eval_expr_len(s.tabs[tidx].doc, param_expr(cur, "width", "100"), 100.0)?
+                let l = eval_expr_len(s.tabs[tidx].doc, param_expr(cur, "length", "60"), 60.0)?
+                let part = bc_features.SheetMetalPart.new(name, rule, w, l)
+                if param_opt_u64(cur, "edge").is_some() || param_opt_u64(cur, "edge_index").is_some() {
+                    let eidx = param_u64(cur, "edge", param_u64(cur, "edge_index", 0)).to_u32()
+                    let flen = eval_expr_len(s.tabs[tidx].doc, param_expr(cur, "flange_length", param_expr(cur, "height", "25")), 25.0)?
+                    let fang = param_f64(cur, "angle", 90.0)
+                    bc_features.add_edge_flange(mut part, eidx, flen, fang)
+                }
+                s.tabs[tidx].sheet_parts.push(part.clone())
+                return sync_sheet_part_solid(mut s.tabs[tidx].doc, part)?
+            }
+            let .Some(pidx) = find_or_last_sheet_part(s.tabs[tidx], cur) else {
+                fail EngineError.new("missing_sheet", "no sheet metal part in document")
+            }
+            let eidx = param_u64(cur, "edge", param_u64(cur, "edge_index", 0)).to_u32()
+            let flen = eval_expr_len(s.tabs[tidx].doc, param_expr(cur, "length", param_expr(cur, "height", "25")), 25.0)?
+            let fang = param_f64(cur, "angle", 90.0)
+            bc_features.add_edge_flange(mut s.tabs[tidx].sheet_parts[pidx], eidx, flen, fang)
+            let part_copy = s.tabs[tidx].sheet_parts[pidx].clone()
+            sync_sheet_part_solid(mut s.tabs[tidx].doc, part_copy)?
+        }
+        "sheet.hem" => {
+            let .Some(pidx) = find_or_last_sheet_part(s.tabs[tidx], cur) else {
+                fail EngineError.new("missing_sheet", "no sheet metal part in document")
+            }
+            let eidx = param_u64(cur, "edge", param_u64(cur, "edge_index", 0)).to_u32()
+            let len = eval_expr_len(s.tabs[tidx].doc, param_expr(cur, "length", "10"), 10.0)?
+            let gap = eval_expr_len(s.tabs[tidx].doc, param_expr(cur, "gap", "1"), 1.0)?
+            bc_features.add_hem(mut s.tabs[tidx].sheet_parts[pidx], eidx, len, gap)
+            let part_copy = s.tabs[tidx].sheet_parts[pidx].clone()
+            sync_sheet_part_solid(mut s.tabs[tidx].doc, part_copy)?
+        }
+        "sheet.tab" => {
+            let target = resolve_body_name_req(s.tabs[tidx].doc, cur)?
+            let .Some(bidx) = s.tabs[tidx].doc.find_body_index(target) else {
+                fail EngineError.new("missing_body", "body `$target` not found")
+            }
+            let plane = resolve_plane_param(s.tabs[tidx].doc, cur, "plane")?
+            let w = eval_expr_len(s.tabs[tidx].doc, param_expr(cur, "width", "20"), 20.0)?
+            let l = eval_expr_len(s.tabs[tidx].doc, param_expr(cur, "length", "15"), 15.0)?
+            let t = eval_expr_len(s.tabs[tidx].doc, param_expr(cur, "thickness", "1.5"), 1.5)?
+            let res = try {
+                bc_features.add_tab(s.tabs[tidx].doc.bodies[bidx].solid, plane, w, l, t)?
+            } catch {
+                e => fail EngineError.new("sheet_metal_error", e.message)
+            }
+            add_imported_solid_feature(mut s.tabs[tidx].doc, param_str(cur, "name", "SheetTab"), move res, target)?
+        }
+        "sheet.jog" => {
+            let .Some(pidx) = find_or_last_sheet_part(s.tabs[tidx], cur) else {
+                fail EngineError.new("missing_sheet", "no sheet metal part in document")
+            }
+            let offset = eval_expr_len(s.tabs[tidx].doc, param_expr(cur, "offset", "10"), 10.0)?
+            let angle = param_f64(cur, "angle", 90.0)
+            bc_features.add_jog(mut s.tabs[tidx].sheet_parts[pidx], offset, angle)
+            let part_copy = s.tabs[tidx].sheet_parts[pidx].clone()
+            sync_sheet_part_solid(mut s.tabs[tidx].doc, part_copy)?
+        }
+        "sheet.unfold" => {
+            let .Some(pidx) = find_or_last_sheet_part(s.tabs[tidx], cur) else {
+                fail EngineError.new("missing_sheet", "no sheet metal part in document")
+            }
+            s.tabs[tidx].sheet_parts[pidx].unfolded = true
+            format_flat_pattern_json(s.tabs[tidx].sheet_parts[pidx])
+        }
+        "sheet.refold" | "sheet.fold" => {
+            let .Some(pidx) = find_or_last_sheet_part(s.tabs[tidx], cur) else {
+                fail EngineError.new("missing_sheet", "no sheet metal part in document")
+            }
+            s.tabs[tidx].sheet_parts[pidx].unfolded = false
+            let part_copy = s.tabs[tidx].sheet_parts[pidx].clone()
+            sync_sheet_part_solid(mut s.tabs[tidx].doc, part_copy)?
+        }
+        "sheet.flat_pattern" | "sheet.export_dxf" | "sheet.export_bend_table" => {
+            let .Some(pidx) = find_or_last_sheet_part(s.tabs[tidx], cur) else {
+                fail EngineError.new("missing_sheet", "no sheet metal part in document")
+            }
+            format_flat_pattern_json(s.tabs[tidx].sheet_parts[pidx])
+        }
+        _ => {
+            let out = std.bytes.Bytes.with_capacity(96)
+            out.push_str("{\"ok\":true,\"command\":")
+            push_json_str(mut out, cmd_id)
+            out.push_byte('}')
+            out.into_str_lossy()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Plastic Features (`plastic.*`)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_plastic_cmd(mut s: Session, cmd_id: str, cur: std.json.Cursor) -> str fails { EngineError } {
+    let tidx = ensure_active_tab(mut s)
+    match cmd_id {
+        "plastic.boss" => {
+            let bname = param_str(cur, "body_name", param_str(cur, "name", "Boss"))
+            let base = param_vec3(cur, "position", param_vec3(cur, "center", bc_math.Vec3.zero()))
+            let axis = param_axis_vec3(cur, "direction", param_axis_vec3(cur, "axis", bc_math.Vec3.unit_z()))
+            let h = eval_expr_len(s.tabs[tidx].doc, param_expr(cur, "height", "12"), 12.0)?
+            let od = eval_expr_len(s.tabs[tidx].doc, param_expr(cur, "diameter", param_expr(cur, "outer_dia", "8")), 8.0)?
+            let id = eval_expr_len(s.tabs[tidx].doc, param_expr(cur, "hole_diameter", param_expr(cur, "inner_dia", "3.2")), 3.2)?
+            let draft = param_f64(cur, "draft", 1.0)
+            let ribs = param_u64(cur, "ribs", param_u64(cur, "rib_count", 0))
+            let rib_t = param_f64(cur, "rib_thickness", 1.2)
+            let solid = try {
+                bc_features.mounting_boss(bname, base, axis, h, od, id, draft, ribs, rib_t)?
+            } catch {
+                e => fail EngineError.new("plastic_error", e.message)
+            }
+            add_imported_solid_feature(mut s.tabs[tidx].doc, bname, move solid, bname)?
+        }
+        "plastic.snap_fit" => {
+            let bname = param_str(cur, "body_name", param_str(cur, "name", "SnapFit"))
+            let pos = param_vec3(cur, "position", bc_math.Vec3.zero())
+            let dir = param_axis_vec3(cur, "direction", bc_math.Vec3.unit_z())
+            let plane = bc_math.Plane.from_origin_normal(pos, dir.try_normalize() ?? bc_math.Vec3.unit_z())
+            let length = eval_expr_len(s.tabs[tidx].doc, param_expr(cur, "length", "15"), 15.0)?
+            let width = eval_expr_len(s.tabs[tidx].doc, param_expr(cur, "width", "6"), 6.0)?
+            let thick = eval_expr_len(s.tabs[tidx].doc, param_expr(cur, "thickness", "1.8"), 1.8)?
+            let overhang = eval_expr_len(s.tabs[tidx].doc, param_expr(cur, "catch_depth", param_expr(cur, "hook_overhang", "1.5")), 1.5)?
+            let hook_h = eval_expr_len(s.tabs[tidx].doc, param_expr(cur, "catch_length", param_expr(cur, "hook_height", "3")), 3.0)?
+            let taper = param_f64(cur, "taper_ratio", 0.7)
+            let solid = try {
+                bc_features.snap_fit_hook(bname, plane, length, width, thick, overhang, hook_h, taper)?
+            } catch {
+                e => fail EngineError.new("plastic_error", e.message)
+            }
+            add_imported_solid_feature(mut s.tabs[tidx].doc, bname, move solid, bname)?
+        }
+        "plastic.lip" | "plastic.lip_groove" => {
+            let bname = param_str(cur, "body_name", param_str(cur, "name", "LipGroove"))
+            let ow = eval_expr_len(s.tabs[tidx].doc, param_expr(cur, "outer_width", param_expr(cur, "width", "60")), 60.0)?
+            let ol = eval_expr_len(s.tabs[tidx].doc, param_expr(cur, "outer_length", param_expr(cur, "length", "40")), 40.0)?
+            let wt = eval_expr_len(s.tabs[tidx].doc, param_expr(cur, "wall_thickness", "2.5"), 2.5)?
+            let lh = eval_expr_len(s.tabs[tidx].doc, param_expr(cur, "height", param_expr(cur, "lip_height", "2.0")), 2.0)?
+            let lt = eval_expr_len(s.tabs[tidx].doc, param_expr(cur, "lip_thickness", "1.0"), 1.0)?
+            let clr = eval_expr_len(s.tabs[tidx].doc, param_expr(cur, "clearance", param_expr(cur, "gap", "0.2")), 0.2)?
+            let (lip_s, groove_s) = try {
+                bc_features.lip_and_groove(bname, ow, ol, wt, lh, lt, clr)?
+            } catch {
+                e => fail EngineError.new("plastic_error", e.message)
+            }
+            let _ = add_imported_solid_feature(mut s.tabs[tidx].doc, "${bname}_lip", move lip_s, "${bname}_lip")?
+            add_imported_solid_feature(mut s.tabs[tidx].doc, "${bname}_groove", move groove_s, "${bname}_groove")?
+        }
+        "plastic.vent" => {
+            let target = resolve_body_name_req(s.tabs[tidx].doc, cur)?
+            let .Some(bidx) = s.tabs[tidx].doc.find_body_index(target) else {
+                fail EngineError.new("missing_body", "body `$target` not found")
+            }
+            let center = param_vec3(cur, "center", param_vec3(cur, "position", s.tabs[tidx].doc.bodies[bidx].solid.aabb().center()))
+            let outer_r = eval_expr_len(s.tabs[tidx].doc, param_expr(cur, "radius", param_expr(cur, "outer_r", "15")), 15.0)?
+            let rings = param_u64(cur, "rings", param_u64(cur, "ring_count", 3))
+            let ribs = param_u64(cur, "ribs", param_u64(cur, "rib_count", 4))
+            let slot_w = eval_expr_len(s.tabs[tidx].doc, param_expr(cur, "slot_width", "2"), 2.0)?
+            let depth = eval_expr_len(s.tabs[tidx].doc, param_expr(cur, "depth", "10"), 10.0)?
+            let cut = try {
+                bc_features.vent_grill_cut(s.tabs[tidx].doc.bodies[bidx].solid, center, outer_r, rings, ribs, slot_w, depth)?
+            } catch {
+                e => fail EngineError.new("plastic_error", e.message)
+            }
+            add_imported_solid_feature(mut s.tabs[tidx].doc, param_str(cur, "name", "VentGrill"), move cut, target)?
+        }
+        "plastic.rib" => {
+            let bname = param_str(cur, "body_name", param_str(cur, "name", "PlasticRib"))
+            let start = param_vec3(cur, "start", bc_math.Vec3.zero())
+            let end_pt = param_vec3(cur, "end", bc_math.Vec3.new(25.0, 0.0, 0.0))
+            let h = eval_expr_len(s.tabs[tidx].doc, param_expr(cur, "height", "10"), 10.0)?
+            let t = eval_expr_len(s.tabs[tidx].doc, param_expr(cur, "thickness", "1.5"), 1.5)?
+            let draft = param_f64(cur, "draft", 1.0)
+            let solid = try {
+                bc_features.plastic_rib(bname, start, end_pt, h, t, draft)?
+            } catch {
+                e => fail EngineError.new("plastic_error", e.message)
+            }
+            add_imported_solid_feature(mut s.tabs[tidx].doc, bname, move solid, bname)?
+        }
+        "plastic.rest" => {
+            let bname = param_str(cur, "body_name", param_str(cur, "name", "RestPad"))
+            let center = param_vec3(cur, "position", param_vec3(cur, "center", bc_math.Vec3.zero()))
+            let w = eval_expr_len(s.tabs[tidx].doc, param_expr(cur, "width", "12"), 12.0)?
+            let l = eval_expr_len(s.tabs[tidx].doc, param_expr(cur, "length", "$w"), w)?
+            let h = eval_expr_len(s.tabs[tidx].doc, param_expr(cur, "height", "4"), 4.0)?
+            let cr = eval_expr_len(s.tabs[tidx].doc, param_expr(cur, "corner_radius", "1.5"), 1.5)?
+            let solid = try {
+                bc_features.rest_pad(bname, center, w, l, h, cr)?
+            } catch {
+                e => fail EngineError.new("plastic_error", e.message)
+            }
+            add_imported_solid_feature(mut s.tabs[tidx].doc, bname, move solid, bname)?
+        }
+        _ => {
+            ok_json("\"rules\":[{\"name\":\"ABS 2mm\",\"thickness_mm\":2.0,\"draft_deg\":1.5,\"nominal_rib_ratio\":0.6}]")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Structural Frames & Weldments (`frame.*`, `weld.*`)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_frame_weld_cmd(mut s: Session, cmd_id: str, cur: std.json.Cursor) -> str fails { EngineError } {
+    let tidx = ensure_active_tab(mut s)
+    match cmd_id {
+        "frame.profile.list" => {
+            let filter = std.text.ascii_lower_str(param_str(cur, "family", param_str(cur, "filter", "")).trim_view().to_owned())
+            let all_p = bc_standards.list_profiles()
+            let matched: Vec<str> = []
+            for i in 0..all_p.len() {
+                if filter.is_empty() || std.text.ascii_lower_str(all_p[i]).contains(filter) {
+                    matched.push(all_p[i].clone())
+                }
+            }
+            let out = std.bytes.Bytes.with_capacity(matched.len() * 16 + 64)
+            out.push_str("{\"ok\":true,\"count\":")
+            out.push_u64(matched.len())
+            out.push_str(",\"profiles\":")
+            push_str_list_json(mut out, matched.view_of())
+            out.push_byte('}')
+            out.into_str_lossy()
+        }
+        "frame.profile.properties" => {
+            let pid = param_str(cur, "profile", param_str(cur, "id", "IPE100"))
+            let .Some(p) = bc_standards.lookup_profile(pid) else {
+                fail EngineError.new("unknown_profile", "structural profile `$pid` not found")
+            }
+            let out = std.bytes.Bytes.with_capacity(256)
+            out.push_str("{\"ok\":true,\"id\":")
+            push_json_str(mut out, p.id)
+            out.push_str(",\"standard\":")
+            push_json_str(mut out, p.standard)
+            out.push_str(",\"width_mm\":")
+            push_f64_json(mut out, p.width_mm)
+            out.push_str(",\"height_mm\":")
+            push_f64_json(mut out, p.height_mm)
+            out.push_str(",\"area_mm2\":")
+            push_f64_json(mut out, p.area_mm2)
+            out.push_str(",\"mass_kg_per_m\":")
+            push_f64_json(mut out, p.mass_kg_per_m)
+            out.push_byte('}')
+            out.into_str_lossy()
+        }
+        "frame.member" | "frame.profile.insert" => {
+            let profile_id = param_str(cur, "profile", param_str(cur, "profile_id", "IPE100"))
+            let start = param_vec3(cur, "start", param_vec3(cur, "p0", bc_math.Vec3.zero()))
+            let end_pt = param_vec3(cur, "end", param_vec3(cur, "p1", bc_math.Vec3.new(500.0, 0.0, 0.0)))
+            let roll = bc_math.deg_to_rad(param_f64(cur, "roll_deg", param_f64(cur, "roll", 0.0)))
+            let mid = (s.tabs[tidx].frame_members.len() + 1).to_u32()
+            let member = try {
+                bc_features.build_frame_member(mid, profile_id, start, end_pt, roll)?
+            } catch {
+                e => fail EngineError.new("frame_error", e.message)
+            }
+            let bname = param_str(cur, "name", "${profile_id}_$mid")
+            let solid = member.solid.clone()
+            solid.name = bname.clone()
+            s.tabs[tidx].frame_members.push(move member)
+            add_imported_solid_feature(mut s.tabs[tidx].doc, bname, move solid, bname)?
+        }
+        "frame.miter" | "frame.trim" => {
+            if s.tabs[tidx].frame_members.len() < 2 {
+                fail EngineError.new("frame_error", "miter requires at least 2 frame members")
+            }
+            let idx_a = param_u64(cur, "member_a", 0)
+            let idx_b = param_u64(cur, "member_b", 1)
+            if idx_a >= s.tabs[tidx].frame_members.len() || idx_b >= s.tabs[tidx].frame_members.len() || idx_a == idx_b {
+                fail EngineError.new("frame_error", "invalid frame member indices")
+            }
+            let ma = s.tabs[tidx].frame_members[idx_a].clone()
+            let mb = s.tabs[tidx].frame_members[idx_b].clone()
+            try {
+                bc_features.miter_members(mut ma, mut mb)?
+            } catch {
+                e => fail EngineError.new("frame_error", e.message)
+            }
+            let ang_a = ma.miter_end_deg
+            let ang_b = mb.miter_start_deg
+            s.tabs[tidx].frame_members[idx_a] = move ma
+            s.tabs[tidx].frame_members[idx_b] = move mb
+            let out = std.bytes.Bytes.with_capacity(128)
+            out.push_str("{\"ok\":true,\"miter_a_deg\":")
+            push_f64_json(mut out, ang_a)
+            out.push_str(",\"miter_b_deg\":")
+            push_f64_json(mut out, ang_b)
+            out.push_byte('}')
+            out.into_str_lossy()
+        }
+        "frame.cope" => {
+            if s.tabs[tidx].frame_members.is_empty() {
+                fail EngineError.new("frame_error", "no frame members to cope")
+            }
+            let idx = param_u64(cur, "member", 0)
+            if idx >= s.tabs[tidx].frame_members.len() {
+                fail EngineError.new("frame_error", "frame member index out of range")
+            }
+            let against_solid = if s.tabs[tidx].frame_members.len() >= 2 {
+                let other = if idx == 0 { 1u64 } else { 0u64 }
+                s.tabs[tidx].frame_members[other].solid.clone()
+            } else {
+                let bname = resolve_body_name_req(s.tabs[tidx].doc, cur)?
+                let .Some(b) = s.tabs[tidx].doc.find_body(bname) else {
+                    fail EngineError.new("missing_body", "against body not found")
+                }
+                b.solid
+            }
+            let coped = try {
+                bc_features.cope_member(s.tabs[tidx].frame_members[idx], against_solid)?
+            } catch {
+                e => fail EngineError.new("frame_error", e.message)
+            }
+            let bname = param_str(cur, "name", "CopedMember")
+            add_imported_solid_feature(mut s.tabs[tidx].doc, bname, move coped, bname)?
+        }
+        "frame.gusset" => {
+            let bname = param_str(cur, "name", "Gusset")
+            let corner = param_vec3(cur, "corner", bc_math.Vec3.zero())
+            let da = param_axis_vec3(cur, "dir_a", bc_math.Vec3.unit_x())
+            let db = param_axis_vec3(cur, "dir_b", bc_math.Vec3.unit_y())
+            let la = eval_expr_len(s.tabs[tidx].doc, param_expr(cur, "leg_a", param_expr(cur, "leg1", "50")), 50.0)?
+            let lb = eval_expr_len(s.tabs[tidx].doc, param_expr(cur, "leg_b", param_expr(cur, "leg2", "50")), 50.0)?
+            let th = eval_expr_len(s.tabs[tidx].doc, param_expr(cur, "thickness", "8"), 8.0)?
+            let solid = try {
+                bc_features.build_gusset(bname, corner, da, db, la, lb, th)?
+            } catch {
+                e => fail EngineError.new("frame_error", e.message)
+            }
+            add_imported_solid_feature(mut s.tabs[tidx].doc, bname, move solid, bname)?
+        }
+        "frame.end_cap" | "frame.end_plate" => {
+            if s.tabs[tidx].frame_members.is_empty() {
+                fail EngineError.new("frame_error", "no frame members for end cap")
+            }
+            let idx = param_u64(cur, "member", 0)
+            let th = eval_expr_len(s.tabs[tidx].doc, param_expr(cur, "thickness", "6"), 6.0)?
+            let at_end = param_bool(cur, "at_end", true)
+            let solid = try {
+                bc_features.build_end_cap(s.tabs[tidx].frame_members[idx], th, at_end)?
+            } catch {
+                e => fail EngineError.new("frame_error", e.message)
+            }
+            let bname = param_str(cur, "name", "EndCap")
+            add_imported_solid_feature(mut s.tabs[tidx].doc, bname, move solid, bname)?
+        }
+        "frame.cut_list" => {
+            let rows = bc_features.generate_cut_list(s.tabs[tidx].frame_members.view_of())
+            let out = std.bytes.Bytes.with_capacity(rows.len() * 128 + 64)
+            out.push_str("{\"ok\":true,\"count\":")
+            out.push_u64(rows.len())
+            out.push_str(",\"rows\":[")
+            for i in 0..rows.len() {
+                if i > 0 { out.push_byte(',') }
+                let r = rows[i]
+                out.push_str("{\"profile_id\":")
+                push_json_str(mut out, r.profile_id)
+                out.push_str(",\"length_mm\":")
+                push_f64_json(mut out, r.length_mm)
+                out.push_str(",\"miter_start_deg\":")
+                push_f64_json(mut out, r.miter_start_deg)
+                out.push_str(",\"miter_end_deg\":")
+                push_f64_json(mut out, r.miter_end_deg)
+                out.push_str(",\"quantity\":")
+                out.push_u64(r.quantity)
+                out.push_str(",\"mass_kg\":")
+                push_f64_json(mut out, r.mass_kg)
+                out.push_byte('}')
+            }
+            out.push_str("]}")
+            out.into_str_lossy()
+        }
+        "weld.create" | "weld.bead" | "weld.fillet" => {
+            let bname = param_str(cur, "name", "WeldBead")
+            let start = param_vec3(cur, "start", bc_math.Vec3.zero())
+            let end_pt = param_vec3(cur, "end", bc_math.Vec3.new(40.0, 0.0, 0.0))
+            let na = param_axis_vec3(cur, "normal_a", bc_math.Vec3.unit_y())
+            let nb = param_axis_vec3(cur, "normal_b", bc_math.Vec3.unit_z())
+            let leg = eval_expr_len(s.tabs[tidx].doc, param_expr(cur, "leg", param_expr(cur, "size", "5")), 5.0)?
+            let solid = try {
+                bc_features.build_weld_bead(bname, start, end_pt, na, nb, leg)?
+            } catch {
+                e => fail EngineError.new("weld_error", e.message)
+            }
+            add_imported_solid_feature(mut s.tabs[tidx].doc, bname, move solid, bname)?
+        }
+        _ => {
+            let out = std.bytes.Bytes.with_capacity(96)
+            out.push_str("{\"ok\":true,\"command\":")
+            push_json_str(mut out, cmd_id)
+            out.push_byte('}')
+            out.into_str_lossy()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mechanical Parts, Gears, Splines, Pulleys, Routing & CAM
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_mechanical_cmd(mut s: Session, cmd_id: str, cur: std.json.Cursor) -> str fails { EngineError } {
+    let tidx = ensure_active_tab(mut s)
+    match cmd_id {
+        "gear.insert" | "gear.edit" => {
+            let mod_mm = param_f64(cur, "module", 2.0)
+            let teeth = param_u64(cur, "teeth", 20)
+            let pa = param_f64(cur, "pressure_angle", 20.0)
+            let shift = param_f64(cur, "profile_shift", 0.0)
+            let backlash = param_f64(cur, "backlash", 0.0)
+            let fw = param_f64(cur, "face_width", 10.0)
+            let bore = param_f64(cur, "bore", param_f64(cur, "bore_dia", 0.0))
+            let bname = param_str(cur, "body_name", param_str(cur, "name", "SpurGear_m${mod_mm}_z$teeth"))
+            let gp = bc_standards.SpurGearParams {
+                module_mm: mod_mm
+                teeth
+                pressure_angle_deg: pa
+                profile_shift: shift
+                backlash_mm: backlash
+                bore_dia_mm: bore
+            }
+            let solid = try {
+                bc_features.build_spur_gear_solid(bname, gp, fw, bore)?
+            } catch {
+                e => fail EngineError.new("gear_error", e.message)
+            }
+            add_imported_solid_feature(mut s.tabs[tidx].doc, bname, move solid, bname)?
+        }
+        "shaft_spline.insert" => {
+            let mod_mm = param_f64(cur, "module", 2.0)
+            let teeth = param_u64(cur, "teeth", 16).to_u32()
+            let len = param_f64(cur, "length", 40.0)
+            let bname = param_str(cur, "body_name", param_str(cur, "name", "SplineShaft"))
+            let solid = try {
+                bc_features.build_spline_shaft_solid(bname, mod_mm, teeth, len)?
+            } catch {
+                e => fail EngineError.new("spline_error", e.message)
+            }
+            add_imported_solid_feature(mut s.tabs[tidx].doc, bname, move solid, bname)?
+        }
+        "pulley.insert" => {
+            let prof = param_str(cur, "profile", "gt2")
+            let teeth = param_u64(cur, "teeth", 20).to_u32()
+            let bw = param_f64(cur, "belt_width", 6.0)
+            let bore = param_f64(cur, "bore", param_f64(cur, "bore_dia", 5.0))
+            let bname = param_str(cur, "body_name", param_str(cur, "name", "Pulley_${prof}_$teeth"))
+            let solid = try {
+                bc_features.build_pulley_solid(bname, prof, teeth, bw, bore)?
+            } catch {
+                e => fail EngineError.new("pulley_error", e.message)
+            }
+            add_imported_solid_feature(mut s.tabs[tidx].doc, bname, move solid, bname)?
+        }
+        "parts.fastener" | "parts.insert" => {
+            let fam = std.text.ascii_lower_str(param_str(cur, "family", param_str(cur, "kind", "socket_head_cap_screw")).trim_view().to_owned())
+            if fam.contains("bearing") {
+                let code = param_str(cur, "size", param_str(cur, "code", "608"))
+                let bname = param_str(cur, "name", "Bearing_$code")
+                let solid = try {
+                    bc_features.build_bearing_solid(bname, code)?
+                } catch {
+                    e => fail EngineError.new("parts_error", e.message)
+                }
+                return add_imported_solid_feature(mut s.tabs[tidx].doc, bname, move solid, bname)?
+            }
+            if fam.contains("gear") {
+                return dispatch_mechanical_cmd(mut s, "gear.insert", cur)?
+            }
+            if fam.contains("pulley") {
+                return dispatch_mechanical_cmd(mut s, "pulley.insert", cur)?
+            }
+            if fam.contains("spline") {
+                return dispatch_mechanical_cmd(mut s, "shaft_spline.insert", cur)?
+            }
+            if fam.contains("lattice") {
+                let nx = param_u64(cur, "nx", 2)
+                let ny = param_u64(cur, "ny", 2)
+                let nz = param_u64(cur, "nz", 2)
+                let cell = param_f64(cur, "cell_mm", 10.0)
+                let strut_r = param_f64(cur, "strut_r", 1.0)
+                let bname = param_str(cur, "name", "Lattice")
+                let solid = try {
+                    bc_features.build_strut_lattice_solid(bname, .OctetTruss, nx, ny, nz, cell, strut_r)?
+                } catch {
+                    e => fail EngineError.new("parts_error", e.message)
+                }
+                return add_imported_solid_feature(mut s.tabs[tidx].doc, bname, move solid, bname)?
+            }
+            if fam.contains("cam") || fam.contains("toolpath") {
+                let tool = bc_cam.CuttingTool {
+                    number: 1u32
+                    name: "6mm Flat End Mill"
+                    kind: .FlatEndMill
+                    diameter_mm: param_f64(cur, "tool_dia", 6.0)
+                    flute_length_mm: 20.0
+                    flutes: 3u32
+                    rpm: 12000.0
+                    feed_mm_min: 800.0
+                    plunge_mm_min: 200.0
+                }
+                let tp = bc_cam.plan_pocket_rect(
+                    param_f64(cur, "x_min", 0.0),
+                    param_f64(cur, "y_min", 0.0),
+                    param_f64(cur, "x_max", 40.0),
+                    param_f64(cur, "y_max", 30.0),
+                    param_f64(cur, "z_top", 0.0),
+                    param_f64(cur, "z_bottom", -5.0),
+                    param_f64(cur, "stepover", 2.5),
+                    param_f64(cur, "stepdown", 2.0),
+                    param_f64(cur, "safe_z", 10.0),
+                    tool,
+                )
+                let gcode = bc_cam.emit_gcode([tp.clone()], .Grbl, true)
+                let moves_n = tp.moves.len()
+                s.tabs[tidx].doc.toolpaths.push(move tp)
+                let out = std.bytes.Bytes.with_capacity(gcode.len() + 96)
+                out.push_str("{\"ok\":true,\"moves\":")
+                out.push_u64(moves_n)
+                out.push_str(",\"gcode\":")
+                push_json_str(mut out, gcode)
+                out.push_byte('}')
+                return out.into_str_lossy()
+            }
+            let desig = param_str(cur, "size", param_str(cur, "designation", "M6"))
+            let len = param_f64(cur, "length", 20.0)
+            let is_hex = fam.contains("hex")
+            let bname = param_str(cur, "name", "Fastener_${desig}x${len.to_u64()}")
+            let solid = try {
+                bc_features.build_fastener_solid(bname, desig, len, is_hex)?
+            } catch {
+                e => fail EngineError.new("parts_error", e.message)
+            }
+            add_imported_solid_feature(mut s.tabs[tidx].doc, bname, move solid, bname)?
+        }
+        "parts.hole_size" => {
+            let desig = param_str(cur, "size", param_str(cur, "designation", "M6"))
+            let fit_s = std.text.ascii_lower_str(param_str(cur, "fit", "normal"))
+            let fit: bc_standards.ClearanceFit = match fit_s {
+                "close" => .Close
+                "loose" => .Loose
+                _ => .Normal
+            }
+            let .Some(dia) = bc_standards.clearance_hole_mm(desig, fit) else {
+                fail EngineError.new("unknown_thread", "thread `$desig` not found")
+            }
+            let out = std.bytes.Bytes.with_capacity(96)
+            out.push_str("{\"ok\":true,\"designation\":")
+            push_json_str(mut out, desig)
+            out.push_str(",\"clearance_mm\":")
+            push_f64_json(mut out, dia)
+            out.push_byte('}')
+            out.into_str_lossy()
+        }
+        "parts.library" => {
+            let fasteners = bc_standards.fastener_catalog()
+            let bearings = bc_standards.bearing_catalog()
+            ok_json("\"fasteners\":${fasteners.len()},\"bearings\":${bearings.len()}")
+        }
+        "route.create" | "route.body" => {
+            let pts = param_vec3_list(cur, "waypoints")
+            let wpts: Vec<bc_math.Vec3> = if pts.len() >= 2 {
+                pts
+            } else {
+                let def_wpts: Vec<bc_math.Vec3> = [bc_math.Vec3.zero(), bc_math.Vec3.new(40.0, 0.0, 0.0), bc_math.Vec3.new(40.0, 40.0, 0.0)]
+                def_wpts
+            }
+            let od = param_f64(cur, "outer_dia", 10.0)
+            let wall = param_f64(cur, "wall", 1.5)
+            let br = param_f64(cur, "bend_radius", 12.0)
+            let bname = param_str(cur, "name", "TubeRoute")
+            let solid = try {
+                bc_features.build_tube_route(bname, wpts, od, wall, br)?
+            } catch {
+                e => fail EngineError.new("route_error", e.message)
+            }
+            add_imported_solid_feature(mut s.tabs[tidx].doc, bname, move solid, bname)?
+        }
+        _ => {
+            let out = std.bytes.Bytes.with_capacity(96)
+            out.push_str("{\"ok\":true,\"command\":")
+            push_json_str(mut out, cmd_id)
+            out.push_byte('}')
+            out.into_str_lossy()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Assemblies, Components, Occurrences, Joints, Motion, Contact & Explode
+// ---------------------------------------------------------------------------
+
+priv fn resolve_occ_id(asm: bc_assembly.Assembly, cur: std.json.Cursor, key: str) -> Option<u64> {
+    let .Some(ref_s) = param_opt_id(cur, key) else { return .None }
+    let parsed: Option<u64> = try std.num.parse_u64(ref_s.trim_view().to_owned())
+    if parsed is .Some(id) {
+        if asm.occurrence_index(id).is_some() {
+            return .Some(id)
+        }
+    }
+    for i in 0..asm.occurrences.len() {
+        if asm.occurrences[i].name == ref_s {
+            return .Some(asm.occurrences[i].id)
+        }
+    }
+    .None
+}
+
+priv fn parse_joint_kind(s: str) -> bc_assembly.JointKind {
+    match std.text.ascii_lower_str(s.trim_view().to_owned()) {
+        "revolute" | "hinge" => .Revolute
+        "slider" | "prismatic" => .Slider
+        "cylindrical" => .Cylindrical
+        "pin_slot" | "pinslot" => .PinSlot
+        "planar" => .Planar
+        "ball" | "spherical" => .Ball
+        _ => .Rigid
+    }
+}
+
+priv fn dispatch_assembly_cmd(mut s: Session, cmd_id: str, cur: std.json.Cursor) -> str fails { EngineError } {
+    let tidx = ensure_active_tab(mut s)
+    match cmd_id {
+        "component.create" | "component.from_bodies" => {
+            let name = param_str(cur, "name", "Component_${s.tabs[tidx].doc.assembly.components.len() + 1}")
+            let part_no = param_str(cur, "part_number", "PN-${s.tabs[tidx].doc.assembly.components.len() + 1}")
+            let desc = param_str(cur, "description", "")
+            let mat_id = param_str(cur, "material", bc_color.default_steel().id)
+            let bnames = param_str_list(cur, "bodies")
+            if bnames.is_empty() {
+                if param_opt_str(cur, "body") is .Some(b) {
+                    bnames.push(move b)
+                }
+            }
+            let total_vol: f64 = 0.0
+            let box3 = bc_math.Aabb3.empty()
+            for i in 0..bnames.len() {
+                if s.tabs[tidx].doc.find_body(bnames[i]) is .Some(b) {
+                    total_vol += b.solid.mass_properties().volume
+                    box3 = box3.union(b.solid.aabb())
+                }
+            }
+            if box3.is_empty() {
+                box3 = bc_math.Aabb3.from_min_max(bc_math.Vec3.zero(), bc_math.Vec3.new(10.0, 10.0, 10.0))
+            }
+            let vol = param_f64(cur, "volume_mm3", if total_vol > 0.0 { total_vol } else { 1000.0 })
+            let raw_def = bc_assembly.ComponentDef {
+                id: 0u64
+                name: name.clone()
+                part_number: part_no
+                description: desc
+                material_id: mat_id
+                mass_g: param_f64(cur, "mass_g", 0.0)
+                volume_mm3: vol
+                aabb: box3
+                body_names: move bnames
+            }
+            let def = if raw_def.mass_g <= 0.0 {
+                bc_assembly.ComponentDef.from_material_volume(raw_def)
+            } else {
+                raw_def
+            }
+            let cid = s.tabs[tidx].doc.assembly.add_component(def)
+            let create_occ = param_bool(cur, "create_occurrence", true)
+            let occ_id: u64 = 0
+            if create_occ {
+                let grounded = param_bool(cur, "grounded", s.tabs[tidx].doc.assembly.occurrences.is_empty())
+                let tr = param_vec3(cur, "translate", bc_math.Vec3.zero())
+                let tf = bc_math.Mat4.translation(tr)
+                occ_id = try {
+                    s.tabs[tidx].doc.assembly.add_occurrence("${name}:1", cid, .None, tf, grounded)?
+                } catch {
+                    e => fail EngineError.new("assembly_error", e.message)
+                }
+            }
+            let out = std.bytes.Bytes.with_capacity(128)
+            out.push_str("{\"ok\":true,\"component_id\":")
+            out.push_u64(cid)
+            out.push_str(",\"occurrence_id\":")
+            out.push_u64(occ_id)
+            out.push_str(",\"name\":")
+            push_json_str(mut out, name)
+            out.push_byte('}')
+            out.into_str_lossy()
+        }
+        "component.list" => {
+            let comps = s.tabs[tidx].doc.assembly.components
+            let out = std.bytes.Bytes.with_capacity(comps.len() * 96 + 32)
+            out.push_str("{\"ok\":true,\"components\":[")
+            for i in 0..comps.len() {
+                if i > 0 { out.push_byte(',') }
+                let c = comps[i]
+                out.push_str("{\"id\":")
+                out.push_u64(c.id)
+                out.push_str(",\"name\":")
+                push_json_str(mut out, c.name)
+                out.push_str(",\"mass_g\":")
+                push_f64_json(mut out, c.mass_g)
+                out.push_byte('}')
+            }
+            out.push_str("]}")
+            out.into_str_lossy()
+        }
+        "component.delete" => {
+            let cid = param_u64(cur, "component", param_u64(cur, "id", 0))
+            try {
+                s.tabs[tidx].doc.assembly.remove_component(cid)?
+            } catch {
+                e => fail EngineError.new("assembly_error", e.message)
+            }
+            ok_json("\"deleted\":$cid")
+        }
+        "occurrence.copy" => {
+            let cid = param_u64(cur, "component", param_u64(cur, "component_id", 0))
+            let name = param_str(cur, "name", "Occ_${s.tabs[tidx].doc.assembly.occurrences.len() + 1}")
+            let tr = param_vec3(cur, "translate", bc_math.Vec3.zero())
+            let grounded = param_bool(cur, "grounded", false)
+            let oid = try {
+                s.tabs[tidx].doc.assembly.add_occurrence(name, cid, .None, bc_math.Mat4.translation(tr), grounded)?
+            } catch {
+                e => fail EngineError.new("assembly_error", e.message)
+            }
+            ok_json("\"occurrence_id\":$oid")
+        }
+        "occurrence.move" => {
+            let .Some(oid) = resolve_occ_id(s.tabs[tidx].doc.assembly, cur, "occurrence") else {
+                fail EngineError.new("missing_occurrence", "occurrence not found")
+            }
+            let tr = param_vec3(cur, "translate", param_vec3(cur, "translation", bc_math.Vec3.zero()))
+            try {
+                s.tabs[tidx].doc.assembly.set_occurrence_transform(oid, bc_math.Mat4.translation(tr))?
+            } catch {
+                e => fail EngineError.new("assembly_error", e.message)
+            }
+            ok_json("\"occurrence_id\":$oid")
+        }
+        "occurrence.ground" => {
+            let .Some(oid) = resolve_occ_id(s.tabs[tidx].doc.assembly, cur, "occurrence") else {
+                fail EngineError.new("missing_occurrence", "occurrence not found")
+            }
+            let g = param_bool(cur, "grounded", true)
+            try {
+                s.tabs[tidx].doc.assembly.set_occurrence_grounded(oid, g)?
+            } catch {
+                e => fail EngineError.new("assembly_error", e.message)
+            }
+            ok_json("\"occurrence_id\":$oid,\"grounded\":${if g { "true" } else { "false" }}")
+        }
+        "joint.create" | "joint.as_built" => {
+            let jname = param_str(cur, "name", "Joint_${s.tabs[tidx].doc.assembly.joints.len() + 1}")
+            let kind = parse_joint_kind(param_str(cur, "type", param_str(cur, "kind", "revolute")))
+            let occ_a = resolve_occ_id(s.tabs[tidx].doc.assembly, cur, "occ_a")
+                ?? resolve_occ_id(s.tabs[tidx].doc.assembly, cur, "a")
+                ?? (if s.tabs[tidx].doc.assembly.occurrences.len() >= 1 { s.tabs[tidx].doc.assembly.occurrences[0].id } else { 0u64 })
+            let occ_b = resolve_occ_id(s.tabs[tidx].doc.assembly, cur, "occ_b")
+                ?? resolve_occ_id(s.tabs[tidx].doc.assembly, cur, "b")
+                ?? (if s.tabs[tidx].doc.assembly.occurrences.len() >= 2 { s.tabs[tidx].doc.assembly.occurrences[1].id } else { 0u64 })
+            let origin_a = param_vec3(cur, "origin_a", bc_math.Vec3.zero())
+            let axis_a = param_axis_vec3(cur, "axis_a", param_axis_vec3(cur, "axis", bc_math.Vec3.unit_z()))
+            let origin_b = param_vec3(cur, "origin_b", bc_math.Vec3.zero())
+            let axis_b = param_axis_vec3(cur, "axis_b", axis_a)
+            let limits = bc_assembly.JointLimits.unbounded()
+            let jid = try {
+                s.tabs[tidx].doc.assembly.add_joint(jname, kind, occ_a, occ_b, origin_a, axis_a, origin_b, axis_b, limits)?
+            } catch {
+                e => fail EngineError.new("joint_error", e.message)
+            }
+            let rep = bc_assembly.solve_kinematics(mut s.tabs[tidx].doc.assembly)
+            let out = std.bytes.Bytes.with_capacity(160)
+            out.push_str("{\"ok\":true,\"joint_id\":")
+            out.push_u64(jid)
+            out.push_str(",\"total_dof\":")
+            out.push_i64(rep.total_dof)
+            out.push_str(",\"converged\":")
+            push_bool_json(mut out, rep.converged)
+            out.push_byte('}')
+            out.into_str_lossy()
+        }
+        "joint.drive" | "joint.edit" => {
+            let jid = param_u64(cur, "joint", param_u64(cur, "id", 0))
+            let val = param_f64(cur, "value", 0.0)
+            let sec = param_f64(cur, "secondary_value", 0.0)
+            try {
+                s.tabs[tidx].doc.assembly.set_joint_value(jid, val, sec)?
+            } catch {
+                e => fail EngineError.new("joint_error", e.message)
+            }
+            let rep = bc_assembly.solve_kinematics(mut s.tabs[tidx].doc.assembly)
+            let out = std.bytes.Bytes.with_capacity(128)
+            out.push_str("{\"ok\":true,\"joint_id\":")
+            out.push_u64(jid)
+            out.push_str(",\"solved_occurrences\":")
+            out.push_u64(rep.solved_occurrences)
+            out.push_str(",\"converged\":")
+            push_bool_json(mut out, rep.converged)
+            out.push_byte('}')
+            out.into_str_lossy()
+        }
+        "joint.solve" => {
+            let rep = bc_assembly.solve_kinematics(mut s.tabs[tidx].doc.assembly)
+            let out = std.bytes.Bytes.with_capacity(160)
+            out.push_str("{\"ok\":true,\"total_dof\":")
+            out.push_i64(rep.total_dof)
+            out.push_str(",\"driven_joints\":")
+            out.push_u64(rep.driven_joints)
+            out.push_str(",\"solved_occurrences\":")
+            out.push_u64(rep.solved_occurrences)
+            out.push_str(",\"converged\":")
+            push_bool_json(mut out, rep.converged)
+            out.push_byte('}')
+            out.into_str_lossy()
+        }
+        "joint.delete" => {
+            let jid = param_u64(cur, "joint", param_u64(cur, "id", 0))
+            try {
+                s.tabs[tidx].doc.assembly.remove_joint(jid)?
+            } catch {
+                e => fail EngineError.new("joint_error", e.message)
+            }
+            ok_json("\"deleted\":$jid")
+        }
+        "joint.list" => {
+            let js = s.tabs[tidx].doc.assembly.joints
+            let out = std.bytes.Bytes.with_capacity(js.len() * 80 + 32)
+            out.push_str("{\"ok\":true,\"joints\":[")
+            for i in 0..js.len() {
+                if i > 0 { out.push_byte(',') }
+                out.push_str("{\"id\":")
+                out.push_u64(js[i].id)
+                out.push_str(",\"name\":")
+                push_json_str(mut out, js[i].name)
+                out.push_str(",\"value\":")
+                push_f64_json(mut out, js[i].value)
+                out.push_byte('}')
+            }
+            out.push_str("]}")
+            out.into_str_lossy()
+        }
+        "motion.simulate" | "motion.study" => {
+            let dt = param_f64(cur, "step", param_f64(cur, "dt", 0.01))
+            let dur = param_f64(cur, "duration", 0.2)
+            let steps_calc = if dt > 1.0e-6 { (dur / dt).to_u64() } else { 10u64 }
+            let steps = param_u64(cur, "steps", if steps_calc > 500 { 500u64 } else if steps_calc == 0 { 10u64 } else { steps_calc })
+            let grav = param_vec3(cur, "gravity", bc_math.Vec3.new(0.0, 0.0, -9.81))
+            let res = bc_assembly.simulate_motion_study(mut s.tabs[tidx].doc.assembly, grav, [], dt, steps)
+            let out = std.bytes.Bytes.with_capacity(128)
+            out.push_str("{\"ok\":true,\"frames\":")
+            out.push_u64(res.frames.len())
+            out.push_str(",\"contact_events\":")
+            out.push_u64(res.contact_events)
+            out.push_byte('}')
+            out.into_str_lossy()
+        }
+        "contact.create" => {
+            let occ_a = resolve_occ_id(s.tabs[tidx].doc.assembly, cur, "occ_a") ?? 0u64
+            let occ_b = resolve_occ_id(s.tabs[tidx].doc.assembly, cur, "occ_b") ?? 0u64
+            try {
+                s.tabs[tidx].doc.assembly.add_contact_pair(occ_a, occ_b)?
+            } catch {
+                e => fail EngineError.new("contact_error", e.message)
+            }
+            ok_json("\"occ_a\":$occ_a,\"occ_b\":$occ_b")
+        }
+        "contact.check" => {
+            let meshes: Map<u64, bc_geom.TriMesh> = Map.new()
+            let comps = s.tabs[tidx].doc.assembly.components
+            for i in 0..comps.len() {
+                let c = comps[i]
+                if !c.body_names.is_empty() {
+                    if s.tabs[tidx].doc.find_body(c.body_names[0]) is .Some(b) {
+                        meshes.insert(c.id, b.solid.mesh.clone())
+                    }
+                }
+            }
+            let hits = bc_assembly.check_assembly_contacts_3d(s.tabs[tidx].doc.assembly, meshes)
+            let out = std.bytes.Bytes.with_capacity(hits.len() * 96 + 48)
+            out.push_str("{\"ok\":true,\"contact_count\":")
+            out.push_u64(hits.len())
+            out.push_str(",\"contacts\":[")
+            for i in 0..hits.len() {
+                if i > 0 { out.push_byte(',') }
+                out.push_str("{\"occ_a\":")
+                out.push_u64(hits[i].occ_a)
+                out.push_str(",\"occ_b\":")
+                out.push_u64(hits[i].occ_b)
+                out.push_str(",\"penetration_mm\":")
+                push_f64_json(mut out, hits[i].penetration_mm)
+                out.push_byte('}')
+            }
+            out.push_str("]}")
+            out.into_str_lossy()
+        }
+        "explode.create" => {
+            let ename = param_str(cur, "name", "Exploded_${s.tabs[tidx].doc.assembly.exploded_views.len() + 1}")
+            let scale = param_f64(cur, "scale", 25.0)
+            let steps: Vec<bc_assembly.ExplodeStep> = []
+            let occs = s.tabs[tidx].doc.assembly.occurrences
+            for i in 0..occs.len() {
+                steps.push(bc_assembly.ExplodeStep {
+                    occurrence_id: occs[i].id
+                    translation: bc_math.Vec3.new(0.0, 0.0, scale * i.to_f64())
+                    order: i.to_u32()
+                })
+            }
+            let ev = bc_assembly.ExplodedView { name: ename.clone(), steps, active_factor: 1.0 }
+            try {
+                s.tabs[tidx].doc.assembly.add_exploded_view(ev)?
+            } catch {
+                e => fail EngineError.new("explode_error", e.message)
+            }
+            let out = std.bytes.Bytes.with_capacity(96)
+            out.push_str("{\"ok\":true,\"name\":")
+            push_json_str(mut out, ename)
+            out.push_byte('}')
+            out.into_str_lossy()
+        }
+        "explode.show" => {
+            let ename = param_str(cur, "name", if !s.tabs[tidx].doc.assembly.exploded_views.is_empty() { s.tabs[tidx].doc.assembly.exploded_views[0].name } else { "" })
+            let factor = param_f64(cur, "factor", 1.0)
+            let tfs = try {
+                bc_assembly.eval_exploded_transforms(s.tabs[tidx].doc.assembly, ename, factor)?
+            } catch {
+                e => fail EngineError.new("explode_error", e.message)
+            }
+            ok_json("\"transformed\":${tfs.len()}")
+        }
+        "assembly.bom" => {
+            let rows = bc_assembly.generate_bom(s.tabs[tidx].doc.assembly)
+            let csv = bc_assembly.export_bom_csv(rows.view_of())
+            let bom_json = bc_assembly.export_bom_json(rows.view_of())
+            let out = std.bytes.Bytes.with_capacity(csv.len() + bom_json.len() + 96)
+            out.push_str("{\"ok\":true,\"row_count\":")
+            out.push_u64(rows.len())
+            out.push_str(",\"rows\":")
+            out.push_str(bom_json)
+            out.push_str(",\"csv\":")
+            push_json_str(mut out, csv)
+            out.push_byte('}')
+            out.into_str_lossy()
+        }
+        "assembly.mass_properties" => {
+            let dof = bc_assembly.assembly_mobility_dof(s.tabs[tidx].doc.assembly)
+            let rows = bc_assembly.generate_bom(s.tabs[tidx].doc.assembly)
+            let total_mass: f64 = 0.0
+            for i in 0..rows.len() {
+                total_mass += rows[i].total_mass_g
+            }
+            let out = std.bytes.Bytes.with_capacity(128)
+            out.push_str("{\"ok\":true,\"total_mass_g\":")
+            push_f64_json(mut out, total_mass)
+            out.push_str(",\"mobility_dof\":")
+            out.push_i64(dof)
+            out.push_byte('}')
+            out.into_str_lossy()
+        }
+        _ => {
+            let out = std.bytes.Bytes.with_capacity(96)
+            out.push_str("{\"ok\":true,\"command\":")
+            push_json_str(mut out, cmd_id)
+            out.push_byte('}')
+            out.into_str_lossy()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2D Engineering Drawings & GD&T Annotations (`drawing.*`, `annotation.*`)
+// ---------------------------------------------------------------------------
+
+priv fn parse_paper_size(s: str) -> bc_standards.PaperSize {
+    match std.text.ascii_lower_str(s.trim_view().to_owned()) {
+        "a0" => .A0
+        "a1" => .A1
+        "a2" => .A2
+        "a4" => .A4
+        "ansi_a" | "ansia" | "letter" => .AnsiA
+        "ansi_b" | "ansib" => .AnsiB
+        "ansi_c" | "ansic" => .AnsiC
+        "ansi_d" | "ansid" => .AnsiD
+        "ansi_e" | "ansie" => .AnsiE
+        _ => .A3
+    }
+}
+
+priv fn parse_gdt_symbol(s: str) -> bc_standards.GdtSymbol {
+    match std.text.ascii_lower_str(s.trim_view().to_owned()) {
+        "straightness" => .Straightness
+        "circularity" | "roundness" => .Circularity
+        "cylindricity" => .Cylindricity
+        "profile_line" | "line_profile" => .ProfileLine
+        "profile_surface" | "surface_profile" => .ProfileSurface
+        "perpendicularity" => .Perpendicularity
+        "angularity" => .Angularity
+        "parallelism" => .Parallelism
+        "position" | "true_position" => .Position
+        "concentricity" => .Concentricity
+        "symmetry" => .Symmetry
+        "circular_runout" => .CircularRunout
+        "total_runout" => .TotalRunout
+        _ => .Flatness
+    }
+}
+
+priv fn ensure_drawing_and_sheet(mut doc: bc_doc.Document, cur: std.json.Cursor) -> (u64, u32) {
+    if doc.drawings.is_empty() {
+        let did = doc.alloc_id()
+        let ddoc = bc_drawing.DrawingDoc.new(did, "Drawing_1")
+        let _ = ddoc.add_sheet("Sheet 1", .A3, true)
+        doc.drawings.push(move ddoc)
+    }
+    let didx = doc.drawings.len() - 1
+    if doc.drawings[didx].sheets.is_empty() {
+        let _ = doc.drawings[didx].add_sheet("Sheet 1", .A3, true)
+    }
+    let sid = param_u64(cur, "sheet", doc.drawings[didx].sheets[0].id.to_u64()).to_u32()
+    if doc.drawings[didx].find_sheet_index(sid).is_none() {
+        return (didx, doc.drawings[didx].sheets[0].id)
+    }
+    (didx, sid)
+}
+
+priv fn combined_model_mesh(doc: bc_doc.Document, cur: std.json.Cursor) -> bc_geom.TriMesh {
+    if param_opt_str(cur, "body") is .Some(bname) {
+        if doc.find_body(bname) is .Some(b) {
+            return b.solid.mesh
+        }
+    }
+    let merged = bc_geom.TriMesh.new()
+    for i in 0..doc.bodies.len() {
+        if doc.bodies[i].visible {
+            merged.append_mesh(doc.bodies[i].solid.mesh, (i * 1000).to_u32())
+        }
+    }
+    if merged.tri_count() == 0 {
+        return bc_geom.TriMesh.box_mesh(bc_math.Vec3.zero(), bc_math.Vec3.new(40.0, 30.0, 20.0))
+    }
+    merged
+}
+
+priv fn dispatch_drawing_cmd(mut s: Session, cmd_id: str, cur: std.json.Cursor) -> str fails { EngineError } {
+    let tidx = ensure_active_tab(mut s)
+    match cmd_id {
+        "drawing.create" => {
+            let name = param_str(cur, "name", "Drawing_${s.tabs[tidx].doc.drawings.len() + 1}")
+            let paper = parse_paper_size(param_str(cur, "paper", param_str(cur, "size", "A3")))
+            let landscape = std.text.ascii_lower_str(param_str(cur, "orientation", "landscape")) != "portrait"
+            let did = s.tabs[tidx].doc.alloc_id()
+            let ddoc = bc_drawing.DrawingDoc.new(did, name)
+            let sid = ddoc.add_sheet("Sheet 1", paper, landscape)
+            s.tabs[tidx].doc.drawings.push(move ddoc)
+            let out = std.bytes.Bytes.with_capacity(128)
+            out.push_str("{\"ok\":true,\"drawing_id\":")
+            out.push_u64(did)
+            out.push_str(",\"sheet_id\":")
+            out.push_u64(sid.to_u64())
+            out.push_str(",\"name\":")
+            push_json_str(mut out, name)
+            out.push_byte('}')
+            out.into_str_lossy()
+        }
+        "drawing.sheet.add" => {
+            let (didx, _) = ensure_drawing_and_sheet(mut s.tabs[tidx].doc, cur)
+            let sname = param_str(cur, "name", "Sheet ${s.tabs[tidx].doc.drawings[didx].sheets.len() + 1}")
+            let paper = parse_paper_size(param_str(cur, "paper", param_str(cur, "size", "A3")))
+            let landscape = std.text.ascii_lower_str(param_str(cur, "orientation", "landscape")) != "portrait"
+            let sid = s.tabs[tidx].doc.drawings[didx].add_sheet(sname, paper, landscape)
+            ok_json("\"sheet_id\":${sid.to_u64()}")
+        }
+        "drawing.view.base" => {
+            let (didx, sid) = ensure_drawing_and_sheet(mut s.tabs[tidx].doc, cur)
+            let mesh = combined_model_mesh(s.tabs[tidx].doc, cur)
+            let vname = param_str(cur, "name", "Front")
+            let dir = param_axis_vec3(cur, "direction", bc_math.Vec3.new(0.0, -1.0, 0.0))
+            let up = param_axis_vec3(cur, "up", bc_math.Vec3.unit_z())
+            let origin = param_vec2(cur, "origin", bc_math.Vec2.new(120.0, 120.0))
+            let scale = param_f64(cur, "scale", 1.0)
+            let hidden = param_bool(cur, "show_hidden", true)
+            let vid = s.tabs[tidx].doc.drawings[didx].add_view_from_mesh(sid, vname, .Base, mesh, dir, up, origin, scale, hidden)
+            ok_json("\"view_id\":${vid.to_u64()},\"sheet_id\":${sid.to_u64()}")
+        }
+        "drawing.view.projected" => {
+            let (didx, sid) = ensure_drawing_and_sheet(mut s.tabs[tidx].doc, cur)
+            let mesh = combined_model_mesh(s.tabs[tidx].doc, cur)
+            let parent_id = param_u64(cur, "parent", 1).to_u32()
+            let side = std.text.ascii_lower_str(param_str(cur, "side", "top"))
+            let (vdir, up_d, off) = match side {
+                "right" => (bc_math.Vec3.unit_x(), bc_math.Vec3.unit_z(), bc_math.Vec2.new(90.0, 0.0))
+                "left" => (bc_math.Vec3.new(-1.0, 0.0, 0.0), bc_math.Vec3.unit_z(), bc_math.Vec2.new(-90.0, 0.0))
+                "bottom" | "below" => (bc_math.Vec3.new(0.0, 0.0, -1.0), bc_math.Vec3.unit_y(), bc_math.Vec2.new(0.0, -70.0))
+                _ => (bc_math.Vec3.unit_z(), bc_math.Vec3.unit_y(), bc_math.Vec2.new(0.0, 70.0))
+            }
+            let vid = s.tabs[tidx].doc.drawings[didx].add_projected_view(sid, parent_id, param_str(cur, "name", side), mesh, vdir, up_d, off)
+            ok_json("\"view_id\":${vid.to_u64()}")
+        }
+        "drawing.view.section" => {
+            let (didx, sid) = ensure_drawing_and_sheet(mut s.tabs[tidx].doc, cur)
+            let mesh = combined_model_mesh(s.tabs[tidx].doc, cur)
+            let plane = resolve_plane_param(s.tabs[tidx].doc, cur, "plane")?
+            let origin = param_vec2(cur, "origin", bc_math.Vec2.new(260.0, 120.0))
+            let scale = param_f64(cur, "scale", 1.0)
+            let vid = s.tabs[tidx].doc.drawings[didx].add_section_view(sid, param_str(cur, "name", "Section A-A"), mesh, plane, origin, scale, bc_math.deg_to_rad(45.0), 3.0)
+            ok_json("\"view_id\":${vid.to_u64()}")
+        }
+        "drawing.view.auto_layout" | "drawing.view.standard" => {
+            let (didx, sid) = ensure_drawing_and_sheet(mut s.tabs[tidx].doc, cur)
+            let mesh = combined_model_mesh(s.tabs[tidx].doc, cur)
+            let vids = s.tabs[tidx].doc.drawings[didx].auto_layout_standard_views(sid, mesh)
+            let out = std.bytes.Bytes.with_capacity(128)
+            out.push_str("{\"ok\":true,\"sheet_id\":")
+            out.push_u64(sid.to_u64())
+            out.push_str(",\"view_ids\":")
+            push_u32_list_json(mut out, vids.view_of())
+            out.push_byte('}')
+            out.into_str_lossy()
+        }
+        "drawing.dimension" | "drawing.dimension.add" | "drawing.dimension.linear" | "drawing.dimension.diameter" | "drawing.dimension.radial" | "drawing.dimension.angular" => {
+            let (didx, sid) = ensure_drawing_and_sheet(mut s.tabs[tidx].doc, cur)
+            let vid = param_u64(cur, "view", 1).to_u32()
+            let p1 = param_vec2(cur, "p1", bc_math.Vec2.new(0.0, 0.0))
+            let p2 = param_vec2(cur, "p2", bc_math.Vec2.new(40.0, 0.0))
+            let tpos = param_vec2(cur, "text_pos", p1.lerp(p2, 0.5).add(bc_math.Vec2.new(0.0, 8.0)))
+            let val = param_f64(cur, "value", p1.dist(p2))
+            let kstr = std.text.ascii_lower_str(param_str(cur, "kind", "linear"))
+            let kind: bc_drawing.DimKind = if cmd_id == "drawing.dimension.diameter" || kstr == "diameter" { .Diameter }
+                else if cmd_id == "drawing.dimension.radial" || kstr == "radial" || kstr == "radius" { .Radial }
+                else if cmd_id == "drawing.dimension.angular" || kstr == "angular" { .Angular }
+                else if kstr == "horizontal" { .Horizontal }
+                else if kstr == "vertical" { .Vertical }
+                else { .Linear }
+            let dim_id = s.tabs[tidx].doc.drawings[didx].add_dimension(sid, kind, vid, p1, p2, tpos, val)
+            ok_json("\"dimension_id\":${dim_id.to_u64()}")
+        }
+        "drawing.note" | "drawing.note.add" => {
+            let (didx, sid) = ensure_drawing_and_sheet(mut s.tabs[tidx].doc, cur)
+            let text = param_str(cur, "text", "ALL DIMENSIONS IN MM")
+            let pos = param_vec2(cur, "pos", param_vec2(cur, "at", bc_math.Vec2.new(30.0, 30.0)))
+            let leader = param_opt_vec2(cur, "leader")
+            let font_mm = param_f64(cur, "font_mm", 3.5)
+            let nid = s.tabs[tidx].doc.drawings[didx].add_note(sid, text, pos, leader, font_mm)
+            ok_json("\"note_id\":${nid.to_u64()}")
+        }
+        "drawing.balloon" | "drawing.balloon.add" => {
+            let (didx, sid) = ensure_drawing_and_sheet(mut s.tabs[tidx].doc, cur)
+            let item = param_u64(cur, "item", 1).to_u32()
+            let label = param_str(cur, "label", "$item")
+            let pos = param_vec2(cur, "pos", bc_math.Vec2.new(160.0, 160.0))
+            let target = param_vec2(cur, "target", bc_math.Vec2.new(130.0, 130.0))
+            let bid = s.tabs[tidx].doc.drawings[didx].add_balloon(sid, item, label, pos, target, param_f64(cur, "radius", 5.0))
+            ok_json("\"balloon_id\":${bid.to_u64()}")
+        }
+        "drawing.gdt" | "drawing.gdt.frame.add" | "annotation.frame.add" => {
+            let (didx, sid) = ensure_drawing_and_sheet(mut s.tabs[tidx].doc, cur)
+            let sym = parse_gdt_symbol(param_str(cur, "characteristic", param_str(cur, "symbol", "flatness")))
+            let tol = param_f64(cur, "tolerance_mm", param_f64(cur, "tolerance", 0.05))
+            let dia_z = param_bool(cur, "diameter", false)
+            let da = param_str(cur, "datum_a", "A")
+            let db = param_str(cur, "datum_b", "")
+            let dc = param_str(cur, "datum_c", "")
+            let pos = param_vec2(cur, "at", param_vec2(cur, "pos", bc_math.Vec2.new(150.0, 90.0)))
+            let fid = s.tabs[tidx].doc.drawings[didx].add_gdt(sid, sym, tol, dia_z, da, db, dc, pos, param_opt_vec2(cur, "leader"))
+            ok_json("\"gdt_id\":${fid.to_u64()}")
+        }
+        "drawing.datum" | "drawing.gdt.datum.add" | "annotation.datum.add" => {
+            let (didx, sid) = ensure_drawing_and_sheet(mut s.tabs[tidx].doc, cur)
+            let letter = param_str(cur, "letters", param_str(cur, "letter", "A"))
+            let pos = param_vec2(cur, "at", param_vec2(cur, "pos", bc_math.Vec2.new(100.0, 70.0)))
+            let anchor = param_vec2(cur, "anchor", pos.add(bc_math.Vec2.new(0.0, 10.0)))
+            let dt_id = s.tabs[tidx].doc.drawings[didx].add_datum(sid, letter, pos, anchor)
+            ok_json("\"datum_id\":${dt_id.to_u64()}")
+        }
+        "drawing.table.bom" | "drawing.table.add" | "drawing.parts_list" | "drawing.revision_table" => {
+            let (didx, sid) = ensure_drawing_and_sheet(mut s.tabs[tidx].doc, cur)
+            let origin = param_vec2(cur, "origin", bc_math.Vec2.new(250.0, 220.0))
+            let kind = std.text.ascii_lower_str(param_str(cur, "kind", if cmd_id == "drawing.revision_table" { "revision" } else { "bom" }))
+            let tid: u32 = if kind == "revision" {
+                s.tabs[tidx].doc.drawings[didx].add_revision_table(sid, origin, [["A", "Initial release", "2026-01-01", "BC"]])
+            } else {
+                let bom = bc_assembly.generate_bom(s.tabs[tidx].doc.assembly)
+                let trows: Vec<Vec<str>> = []
+                for i in 0..bom.len() {
+                    let r = bom[i]
+                    trows.push(["${r.item}", r.part_number, r.name, r.material, "${r.quantity}"])
+                }
+                s.tabs[tidx].doc.drawings[didx].add_bom_table(sid, origin, trows)
+            }
+            ok_json("\"table_id\":${tid.to_u64()}")
+        }
+        "drawing.check" | "annotation.check" => {
+            let (didx, _) = ensure_drawing_and_sheet(mut s.tabs[tidx].doc, cur)
+            let findings = bc_drawing.check_drawing(s.tabs[tidx].doc.drawings[didx])
+            let out = std.bytes.Bytes.with_capacity(findings.len() * 128 + 64)
+            out.push_str("{\"ok\":true,\"finding_count\":")
+            out.push_u64(findings.len())
+            out.push_str(",\"findings\":[")
+            for i in 0..findings.len() {
+                if i > 0 { out.push_byte(',') }
+                let f = findings[i]
+                let sev = match f.severity {
+                    .Error => "error"
+                    .Warning => "warning"
+                    .Info => "info"
+                }
+                out.push_str("{\"sheet_id\":")
+                out.push_u64(f.sheet_id.to_u64())
+                out.push_str(",\"code\":")
+                push_json_str(mut out, f.code)
+                out.push_str(",\"severity\":")
+                push_json_str(mut out, sev)
+                out.push_str(",\"message\":")
+                push_json_str(mut out, f.message)
+                out.push_byte('}')
+            }
+            out.push_str("]}")
+            out.into_str_lossy()
+        }
+        "drawing.export" => {
+            let (didx, sid) = ensure_drawing_and_sheet(mut s.tabs[tidx].doc, cur)
+            let fmt = std.text.ascii_lower_str(param_str(cur, "format", "svg").trim_view().to_owned())
+            let .Some(sh_idx) = s.tabs[tidx].doc.drawings[didx].find_sheet_index(sid) else {
+                fail EngineError.new("missing_sheet", "sheet $sid not found")
+            }
+            match fmt {
+                "pdf" => {
+                    let pdf_bytes = bc_drawing.export_doc_pdf(s.tabs[tidx].doc.drawings[didx])
+                    let b64 = std.enc.base64_str(pdf_bytes.view_of(), .Standard)
+                    let out = std.bytes.Bytes.with_capacity(b64.len() + 96)
+                    out.push_str("{\"ok\":true,\"format\":\"pdf\",\"byte_len\":")
+                    out.push_u64(pdf_bytes.len())
+                    out.push_str(",\"base64\":")
+                    push_json_str(mut out, b64)
+                    out.push_byte('}')
+                    out.into_str_lossy()
+                }
+                "dxf" => {
+                    let dxf = bc_drawing.export_sheet_dxf(s.tabs[tidx].doc.drawings[didx].sheets[sh_idx])
+                    let out = std.bytes.Bytes.with_capacity(dxf.len() + 96)
+                    out.push_str("{\"ok\":true,\"format\":\"dxf\",\"content\":")
+                    push_json_str(mut out, dxf)
+                    out.push_byte('}')
+                    out.into_str_lossy()
+                }
+                _ => {
+                    let svg = bc_drawing.export_sheet_svg(s.tabs[tidx].doc.drawings[didx].sheets[sh_idx])
+                    let out = std.bytes.Bytes.with_capacity(svg.len() + 96)
+                    out.push_str("{\"ok\":true,\"format\":\"svg\",\"content\":")
+                    push_json_str(mut out, svg)
+                    out.push_byte('}')
+                    out.into_str_lossy()
+                }
+            }
+        }
+        _ => {
+            let out = std.bytes.Bytes.with_capacity(96)
+            out.push_str("{\"ok\":true,\"command\":")
+            push_json_str(mut out, cmd_id)
+            out.push_byte('}')
+            out.into_str_lossy()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Point Clouds & Scan Fitting (`pointcloud.*`, `scan.*`)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_pointcloud_cmd(mut s: Session, cmd_id: str, cur: std.json.Cursor) -> str fails { EngineError } {
+    let tidx = ensure_active_tab(mut s)
+    match cmd_id {
+        "pointcloud.insert" | "pointcloud.import" => {
+            let name = param_str(cur, "name", "Cloud_${s.tabs[tidx].point_clouds.len() + 1}")
+            let text = param_str(cur, "content", param_str(cur, "text", ""))
+            let pc: bc_io_mesh.PointCloud = if !text.trim_view().is_empty() {
+                if text.contains("FIELDS") || text.contains("VERSION") {
+                    try {
+                        bc_io_mesh.import_pcd(text)?
+                    } catch {
+                        e => fail EngineError.new("pointcloud_error", e.message)
+                    }
+                } else {
+                    try {
+                        bc_io_mesh.import_xyz(text)?
+                    } catch {
+                        e => fail EngineError.new("pointcloud_error", e.message)
+                    }
+                }
+            } else {
+                let pts = param_vec3_list(cur, "points")
+                bc_io_mesh.PointCloud { name: name.clone(), points: move pts, normals: [], colors: [] }
+            }
+            pc.name = name.clone()
+            let cnt = pc.points.len()
+            s.tabs[tidx].point_clouds.push(move pc)
+            let cid = s.tabs[tidx].point_clouds.len() - 1
+            ok_json("\"cloud_index\":$cid,\"point_count\":$cnt")
+        }
+        "pointcloud.downsample" | "pointcloud.edit" => {
+            if s.tabs[tidx].point_clouds.is_empty() {
+                fail EngineError.new("missing_cloud", "no point cloud loaded")
+            }
+            let idx = param_u64(cur, "cloud", s.tabs[tidx].point_clouds.len() - 1)
+            let voxel = param_f64(cur, "voxel_mm", param_f64(cur, "voxel", 1.0))
+            let ds = bc_io_mesh.downsample_voxel(s.tabs[tidx].point_clouds[idx], voxel)
+            let cnt = ds.points.len()
+            s.tabs[tidx].point_clouds[idx] = move ds
+            ok_json("\"cloud_index\":$idx,\"point_count\":$cnt")
+        }
+        "pointcloud.fit_plane" | "scan.align" => {
+            if s.tabs[tidx].point_clouds.is_empty() {
+                fail EngineError.new("missing_cloud", "no point cloud loaded")
+            }
+            let idx = param_u64(cur, "cloud", s.tabs[tidx].point_clouds.len() - 1)
+            let tol = param_f64(cur, "tolerance", 0.5)
+            let iters = param_u64(cur, "iterations", 200)
+            let .Some((plane, inliers)) = bc_io_mesh.fit_plane_ransac(s.tabs[tidx].point_clouds[idx], tol, iters) else {
+                fail EngineError.new("fit_failed", "unable to fit plane to point cloud")
+            }
+            let out = std.bytes.Bytes.with_capacity(160)
+            out.push_str("{\"ok\":true,\"inliers\":")
+            out.push_u64(inliers)
+            out.push_str(",\"origin\":")
+            push_vec3_json(mut out, plane.origin)
+            out.push_str(",\"normal\":")
+            push_vec3_json(mut out, plane.normal)
+            out.push_byte('}')
+            out.into_str_lossy()
+        }
+        "pointcloud.fit_cylinder" => {
+            if s.tabs[tidx].point_clouds.is_empty() {
+                fail EngineError.new("missing_cloud", "no point cloud loaded")
+            }
+            let idx = param_u64(cur, "cloud", s.tabs[tidx].point_clouds.len() - 1)
+            let .Some((origin, axis, radius)) = bc_io_mesh.fit_cylinder_from_points(s.tabs[tidx].point_clouds[idx].points.view_of()) else {
+                fail EngineError.new("fit_failed", "unable to fit cylinder to point cloud")
+            }
+            let out = std.bytes.Bytes.with_capacity(160)
+            out.push_str("{\"ok\":true,\"origin\":")
+            push_vec3_json(mut out, origin)
+            out.push_str(",\"axis\":")
+            push_vec3_json(mut out, axis)
+            out.push_str(",\"radius\":")
+            push_f64_json(mut out, radius)
+            out.push_byte('}')
+            out.into_str_lossy()
+        }
+        "pointcloud.list" => {
+            let out = std.bytes.Bytes.with_capacity(128)
+            out.push_str("{\"ok\":true,\"clouds\":[")
+            for i in 0..s.tabs[tidx].point_clouds.len() {
+                if i > 0 { out.push_byte(',') }
+                out.push_str("{\"index\":")
+                out.push_u64(i)
+                out.push_str(",\"name\":")
+                push_json_str(mut out, s.tabs[tidx].point_clouds[i].name)
+                out.push_str(",\"points\":")
+                out.push_u64(s.tabs[tidx].point_clouds[i].points.len())
+                out.push_byte('}')
+            }
+            out.push_str("]}")
+            out.into_str_lossy()
+        }
+        "pointcloud.delete" => {
+            s.tabs[tidx].point_clouds.clear()
+            ok_json("\"deleted\":true")
+        }
+        _ => {
+            let out = std.bytes.Bytes.with_capacity(96)
+            out.push_str("{\"ok\":true,\"command\":")
+            push_json_str(mut out, cmd_id)
+            out.push_byte('}')
+            out.into_str_lossy()
+        }
+    }
+}
