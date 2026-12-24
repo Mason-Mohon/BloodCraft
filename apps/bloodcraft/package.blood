@@ -15,10 +15,10 @@ Package {
     ffi: .Some { value: Ffi {
         symbols: ["bc_win_*"]
         linux: Link {
-            c_sources: ["native_x11.c"]
+            c_sources: ["native_x11.c", "xdg-shell-client-protocol.c"]
             include_dirs: ["."]
             c_flags: ["-std=c11", "-O2", "-Wall", "-Wextra"]
-            libs: ["X11"]
+            libs: ["wayland-client", "xkbcommon", "X11"]
         }
     } }
 }

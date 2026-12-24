@@ -74,13 +74,28 @@ priv fn load_input_file(mut app: DesktopApp, path: str) -> bool needs { std.sys.
     }
 }
 
-/// Runs the interactive native X11 window event loop.
+/// Runs the interactive native Wayland/X11 window event loop.
 priv fn run_x11_window(mut app: DesktopApp) -> u8 needs { std.sys.Stdio, std.sys.Clock, WinHost } {
     let _start_ns = std.sys.Clock.now()
     let handle = WinHost.open(app.width.to_i32(), app.height.to_i32(), c"BloodCraft")
     if handle == 0u64 {
-        std.sys.Stdio.eprintln("BloodCraft: X11 display is unavailable. Pass --headless-render <out.png> for headless mode.")
+        std.sys.Stdio.eprintln("BloodCraft: Wayland/X11 display is unavailable. Pass --headless-render <out.png> for headless mode.")
         return 1u8
+    }
+
+    // Drain any initial compositor configure/resize before painting frame 1.
+    let init_type: i32 = 0
+    let init_a: i32 = 0
+    let init_b: i32 = 0
+    let init_c: i32 = 0
+    while WinHost.poll_event(handle, mut init_type, mut init_a, mut init_b, mut init_c) != 0 {
+        if init_type == EV_RESIZE && init_a >= 64 && init_b >= 64 {
+            app.width = init_a.to_u32()
+            app.height = init_b.to_u32()
+        } else if init_type == EV_CLOSE {
+            WinHost.close(handle)
+            return 0u8
+        }
     }
 
     render_frame(mut app)
