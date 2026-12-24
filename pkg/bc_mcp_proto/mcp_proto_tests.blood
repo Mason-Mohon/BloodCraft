@@ -1,0 +1,833 @@
+/// Comprehensive unit and integration tests for `bc_mcp_proto`.
+namespace bc_mcp_proto
+
+// ---------------------------------------------------------------------------
+// Mock McpHandler layer used across sans-I/O, stdio, and HTTP tests
+// ---------------------------------------------------------------------------
+
+priv layer MockMcpHandler: McpHandler {
+    fn server_info() -> ServerInfo {
+        ServerInfo {
+            name: "bloodcraft-test",
+            version: "0.2.0",
+            instructions: "Use CAD tools safely.\nAlways check units.",
+            protocol_version: "2025-11-25",
+        }
+    }
+
+    fn list_tools() -> Vec<ToolDef> {
+        [
+            ToolDef {
+                name: "box.create",
+                title: "Create Box",
+                description: "Create a parametric box solid.",
+                input_schema_json: "{\"type\":\"object\",\"properties\":{\"w\":{\"type\":\"number\"}},\"required\":[\"w\"]}",
+                read_only: false,
+            },
+            ToolDef {
+                name: "viewport.snapshot",
+                title: "Viewport Snapshot",
+                description: "Capture a PNG screenshot of the viewport.",
+                input_schema_json: "{\n  \"type\": \"object\"\n}",
+                read_only: true,
+            },
+        ]
+    }
+
+    fn call_tool(name: str, args_json: str) -> ToolReply {
+        if name == "box.create" {
+            return ToolReply.json("Created box with args: $args_json", "{\"bodyId\":42,\"volume\":125.5}")
+        }
+        if name == "viewport.snapshot" {
+            let png_magic: [u8; 8] = [0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8]
+            return ToolReply.image(png_magic, "Isometric view")
+        }
+        if name == "echo.text" {
+            return ToolReply.text("echo:$args_json")
+        }
+        ToolReply.error("unknown tool: $name")
+    }
+
+    fn list_resources() -> Vec<ResourceDef> {
+        [
+            ResourceDef {
+                uri: "bloodcraft://design/tree",
+                name: "Feature Tree",
+                description: "JSON feature tree of the active document.",
+                mime_type: "application/json",
+            },
+        ]
+    }
+
+    fn read_resource(uri: str) -> str fails { McpError } {
+        if uri == "bloodcraft://design/tree" {
+            return "{\"features\":[\"sketch_1\",\"extrude_1\"]}"
+        }
+        fail McpError.invalid_params("resource not found: $uri")
+    }
+
+    fn list_prompts() -> Vec<PromptDef> {
+        [
+            PromptDef {
+                name: "design_enclosure",
+                description: "Guide parametric enclosure modeling.",
+                args: [
+                    PromptArg {
+                        name: "width_mm",
+                        description: "Outer width in millimeters",
+                        required: true,
+                    },
+                    PromptArg {
+                        name: "wall_mm",
+                        description: "Wall thickness in millimeters",
+                        required: false,
+                    },
+                ],
+            },
+        ]
+    }
+
+    fn get_prompt(name: str, args_json: str) -> str fails { McpError } {
+        if name == "design_enclosure" {
+            return "Design an enclosure with args: $args_json"
+        }
+        fail McpError.invalid_params("prompt not found: $name")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test helpers
+// ---------------------------------------------------------------------------
+
+priv fn assert_single_line_valid_json(text: str) {
+    let raw: [u8] = text
+    assert std.bytes.find_byte2(raw, 0, raw.len(), '\r', '\n') == raw.len()
+    let cur = std.json.Cursor.new(text)
+    let ok = try {
+        cur.skip_value()?
+        cur.at_end()
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    assert ok
+}
+
+priv fn split_http_response(resp: [u8]) -> (str, str) fails { std.Malformed } {
+    let n = resp.len()
+    let sep = n
+    let i: u64 = 0
+    while i + 3 < n {
+        if resp[i] == '\r' && resp[i + 1] == '\n' && resp[i + 2] == '\r' && resp[i + 3] == '\n' {
+            sep = i
+            break
+        }
+        i += 1
+    }
+    assert sep < n
+    let head = std.text.from_utf8_slice(resp[0..sep])?
+    let body = std.text.from_utf8_slice(resp[sep + 4..n])?
+    (head, body)
+}
+
+// ---------------------------------------------------------------------------
+// 1. json_util tests: JsonBuf & Base64
+// ---------------------------------------------------------------------------
+
+test "json buf builds escaped strings keys numbers booleans and raw json" {
+    let jb = JsonBuf.new()
+    assert jb.is_empty()
+    jb.push_byte('{')
+    jb.push_key("quote\"slash\\ctrl")
+    jb.push_str_lit("line1\nline2\r\t\"\\end")
+    jb.push_byte(',')
+    jb.push_key("ctrl0")
+    let ctrl_bytes: [u8; 3] = [0x00u8, 0x08u8, 0x1fu8]
+    let ctrl_str = std.text.from_utf8_slice(ctrl_bytes)?
+    jb.push_str_lit(ctrl_str)
+    jb.push_byte(',')
+    jb.push_key("utf8")
+    jb.push_str_lit("héllo 日本語")
+    jb.push_byte(',')
+    jb.push_key("neg_i64")
+    jb.push_i64(std.i64.MIN)
+    jb.push_byte(',')
+    jb.push_key("max_u64")
+    jb.push_u64(std.u64.MAX)
+    jb.push_byte(',')
+    jb.push_key("flt")
+    jb.push_f64(-12.5)
+    jb.push_byte(',')
+    jb.push_key("nan")
+    jb.push_f64(std.f64.NAN)
+    jb.push_byte(',')
+    jb.push_key("inf")
+    jb.push_f64(std.f64.INFINITY)
+    jb.push_byte(',')
+    jb.push_key("ok")
+    jb.push_bool(true)
+    jb.push_byte(',')
+    jb.push_key("no")
+    jb.push_bool(false)
+    jb.push_byte(',')
+    jb.push_key("raw")
+    jb.push_raw("[1,2,3]")
+    jb.push_byte('}')
+    assert jb.len() > 0
+
+    let out = jb.finish()
+    assert_single_line_valid_json(out)
+
+    let c = std.json.Cursor.new(out)
+    assert c.field("quote\"slash\\ctrl")?.as_str()? == "line1\nline2\r\t\"\\end"
+    assert c.field("ctrl0")?.as_str()? == ctrl_str
+    assert c.field("utf8")?.as_str()? == "héllo 日本語"
+    assert c.field("neg_i64")?.as_i64()? == std.i64.MIN
+    assert c.field("max_u64")?.as_u64()? == std.u64.MAX
+    assert c.field("flt")?.as_f64()? == -12.5
+    assert c.field("nan")?.kind()? is .Null
+    assert c.field("inf")?.kind()? is .Null
+    assert c.field("ok")?.as_bool()?
+    assert !c.field("no")?.as_bool()?
+    assert c.field("raw")?.index(2)?.as_i64()? == 3
+}
+
+test "base64 encode and decode satisfy rfc 4648 vectors and full byte round trip" {
+    assert base64_encode("") == ""
+    assert base64_encode("f") == "Zg=="
+    assert base64_encode("fo") == "Zm8="
+    assert base64_encode("foo") == "Zm9v"
+    assert base64_encode("foob") == "Zm9vYg=="
+    assert base64_encode("fooba") == "Zm9vYmE="
+    assert base64_encode("foobar") == "Zm9vYmFy"
+
+    assert base64_decode("")?.len() == 0
+    assert std.text.from_utf8_slice(base64_decode("Zg==")?.view_of())? == "f"
+    assert std.text.from_utf8_slice(base64_decode("Zm8=")?.view_of())? == "fo"
+    assert std.text.from_utf8_slice(base64_decode("Zm9vYmFy")?.view_of())? == "foobar"
+
+    let all: Vec<u8> = Vec.with_capacity<u8>(256)
+    for i in 0..256 {
+        all.push(i.to_u8())
+    }
+    let encoded = base64_encode(all)
+    let decoded = base64_decode(encoded)?
+    assert decoded.len() == 256
+    for i in 0..256 {
+        assert decoded[i] == i.to_u8()
+    }
+}
+
+test "base64 decode rejects invalid characters padding and non zero tail bits" {
+    assert (try base64_decode("!!!")) is .Err(McpError { code: ERR_INVALID_PARAMS, .. })
+    assert (try base64_decode("Zg")) is .Err(McpError { code: ERR_INVALID_PARAMS, .. })
+    assert (try base64_decode("Zh==")) is .Err(McpError { code: ERR_INVALID_PARAMS, .. })
+}
+
+// ---------------------------------------------------------------------------
+// 2. protocol tests: parse_jsonrpc_line & formatters
+// ---------------------------------------------------------------------------
+
+test "parse jsonrpc line decodes every mcp method and notification" {
+    let init = parse_jsonrpc_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}",
+    )?
+    assert init == InboundReq.Initialize { id: .Int(1), client_version: "2025-06-18" }
+
+    let ping = parse_jsonrpc_line("{\"jsonrpc\":\"2.0\",\"id\":\"req-2\",\"method\":\"ping\"}")?
+    assert ping == InboundReq.Ping { id: .Str("req-2") }
+
+    let tlist = parse_jsonrpc_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}")?
+    assert tlist == InboundReq.ToolsList { id: .Int(3) }
+
+    let tcall = parse_jsonrpc_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"box.create\",\"arguments\":{\"w\":10}}}",
+    )?
+    assert tcall == InboundReq.ToolsCall { id: .Int(4), name: "box.create", args_json: "{\"w\":10}" }
+
+    let tcall_no_args = parse_jsonrpc_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"viewport.snapshot\"}}",
+    )?
+    assert tcall_no_args == InboundReq.ToolsCall { id: .Int(5), name: "viewport.snapshot", args_json: "{}" }
+
+    let tcall_null_args = parse_jsonrpc_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"viewport.snapshot\",\"arguments\":null}}",
+    )?
+    assert tcall_null_args == InboundReq.ToolsCall { id: .Int(6), name: "viewport.snapshot", args_json: "{}" }
+
+    let rlist = parse_jsonrpc_line("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"resources/list\"}")?
+    assert rlist == InboundReq.ResourcesList { id: .Int(7) }
+
+    let rread = parse_jsonrpc_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"resources/read\",\"params\":{\"uri\":\"bloodcraft://design/tree\"}}",
+    )?
+    assert rread == InboundReq.ResourcesRead { id: .Int(8), uri: "bloodcraft://design/tree" }
+
+    let plist = parse_jsonrpc_line("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"prompts/list\"}")?
+    assert plist == InboundReq.PromptsList { id: .Int(9) }
+
+    let pget = parse_jsonrpc_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"prompts/get\",\"params\":{\"name\":\"design_enclosure\",\"arguments\":{\"width_mm\":\"80\"}}}",
+    )?
+    assert pget == InboundReq.PromptsGet {
+        id: .Int(10),
+        name: "design_enclosure",
+        args_json: "{\"width_mm\":\"80\"}",
+    }
+
+    let notif = parse_jsonrpc_line("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")?
+    assert notif == InboundReq.InitializedNotif
+
+    let cancel_str = parse_jsonrpc_line(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":\"abc\"}}",
+    )?
+    assert cancel_str == InboundReq.Cancelled { request_id: "abc" }
+
+    let cancel_int = parse_jsonrpc_line(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":99}}",
+    )?
+    assert cancel_int == InboundReq.Cancelled { request_id: "99" }
+
+    let unk_req = parse_jsonrpc_line("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"cad/custom\"}")?
+    assert unk_req == InboundReq.Unknown { id: .Some(.Int(11)), method: "cad/custom" }
+
+    let unk_notif = parse_jsonrpc_line("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/other\"}")?
+    assert unk_notif == InboundReq.Unknown { id: .None, method: "notifications/other" }
+}
+
+test "parse jsonrpc line rejects malformed json invalid requests and invalid params" {
+    // Malformed JSON -> -32700
+    assert (try parse_jsonrpc_line("{")) is .Err(McpError { code: ERR_PARSE_ERROR, .. })
+    assert (try parse_jsonrpc_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"} trailing"))
+        is .Err(McpError { code: ERR_PARSE_ERROR, .. })
+
+    // Invalid JSON-RPC envelopes -> -32600
+    assert (try parse_jsonrpc_line("[]")) is .Err(McpError { code: ERR_INVALID_REQUEST, .. })
+    assert (try parse_jsonrpc_line("42")) is .Err(McpError { code: ERR_INVALID_REQUEST, .. })
+    assert (try parse_jsonrpc_line("{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"ping\"}"))
+        is .Err(McpError { code: ERR_INVALID_REQUEST, .. })
+    assert (try parse_jsonrpc_line("{\"jsonrpc\":\"2.0\",\"id\":1}"))
+        is .Err(McpError { code: ERR_INVALID_REQUEST, .. })
+    assert (try parse_jsonrpc_line("{\"jsonrpc\":\"2.0\",\"id\":1.5,\"method\":\"ping\"}"))
+        is .Err(McpError { code: ERR_INVALID_REQUEST, .. })
+    assert (try parse_jsonrpc_line("{\"jsonrpc\":\"2.0\",\"method\":\"ping\"}"))
+        is .Err(McpError { code: ERR_INVALID_REQUEST, .. })
+    assert (try parse_jsonrpc_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"method\":\"ping\"}"))
+        is .Err(McpError { code: ERR_INVALID_REQUEST, .. })
+    assert (try parse_jsonrpc_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":123}"))
+        is .Err(McpError { code: ERR_INVALID_REQUEST, .. })
+
+    // Invalid method params -> -32602
+    assert (try parse_jsonrpc_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\"}"))
+        is .Err(McpError { code: ERR_INVALID_PARAMS, .. })
+    assert (try parse_jsonrpc_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{}}"))
+        is .Err(McpError { code: ERR_INVALID_PARAMS, .. })
+    assert (try parse_jsonrpc_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"x\",\"arguments\":[1,2]}}"))
+        is .Err(McpError { code: ERR_INVALID_PARAMS, .. })
+    assert (try parse_jsonrpc_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/read\",\"params\":{}}"))
+        is .Err(McpError { code: ERR_INVALID_PARAMS, .. })
+    assert (try parse_jsonrpc_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"prompts/get\",\"params\":{\"name\":123}}"))
+        is .Err(McpError { code: ERR_INVALID_PARAMS, .. })
+}
+
+test "formatters emit single line rfc 8259 json matching mcp wire schemas" {
+    let notif = format_notification("notifications/tools/list_changed", "")
+    assert_single_line_valid_json(notif)
+    let nc = std.json.Cursor.new(notif)
+    assert nc.field("jsonrpc")?.as_str()? == "2.0"
+    assert nc.field("method")?.as_str()? == "notifications/tools/list_changed"
+    assert nc.get_field("id")? is .None
+    assert nc.get_field("params")? is .None
+
+    let notif_p = format_notification("notifications/progress", "{\n  \"progress\": 0.5\n}")
+    assert_single_line_valid_json(notif_p)
+    let npc = std.json.Cursor.new(notif_p)
+    assert npc.field("params")?.field("progress")?.as_f64()? == 0.5
+
+    let err_s = format_error_reply(.Str("e-1"), McpError.method_not_found("no such method"))
+    assert_single_line_valid_json(err_s)
+    let ec = std.json.Cursor.new(err_s)
+    assert ec.field("id")?.as_str()? == "e-1"
+    assert ec.field("error")?.field("code")?.as_i64()? == ERR_METHOD_NOT_FOUND
+    assert ec.field("error")?.field("message")?.as_str()? == "no such method"
+}
+
+// ---------------------------------------------------------------------------
+// 3. stdio_server tests: MockMcpHandler + handle_line + serve_stdio
+// ---------------------------------------------------------------------------
+
+test "handle line dispatches every mcp method through mock handler layer" {
+    provide { MockMcpHandler } {
+        // initialize
+        let .Some(r_init) = handle_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}",
+        ) else { assert false; return }
+        assert_single_line_valid_json(r_init)
+        let ci = std.json.Cursor.new(r_init)
+        assert ci.field("id")?.as_i64()? == 1
+        assert ci.field("result")?.field("protocolVersion")?.as_str()? == "2025-11-25"
+        assert ci.field("result")?.field("serverInfo")?.field("name")?.as_str()? == "bloodcraft-test"
+        assert ci.field("result")?.field("instructions")?.as_str()? == "Use CAD tools safely.\nAlways check units."
+
+        // notifications return .None
+        assert handle_line("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") is .None
+        assert handle_line("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1}}") is .None
+        assert handle_line("{\"jsonrpc\":\"2.0\",\"method\":\"custom/silent\"}") is .None
+        assert handle_line("   \t\r\n") is .None
+
+        // ping
+        let .Some(r_ping) = handle_line("{\"jsonrpc\":\"2.0\",\"id\":\"p1\",\"method\":\"ping\"}") else { assert false; return }
+        assert_single_line_valid_json(r_ping)
+        let cp = std.json.Cursor.new(r_ping)
+        assert cp.field("id")?.as_str()? == "p1"
+        assert cp.field("result")?.kind()? is .Object
+
+        // tools/list (verifies compacted schema and readOnlyHint)
+        let .Some(r_tools) = handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}") else { assert false; return }
+        assert_single_line_valid_json(r_tools)
+        let ct = std.json.Cursor.new(r_tools)
+        let tools_arr = ct.field("result")?.field("tools")?
+        assert tools_arr.index(0)?.field("name")?.as_str()? == "box.create"
+        assert tools_arr.index(0)?.field("title")?.as_str()? == "Create Box"
+        assert !tools_arr.index(0)?.field("annotations")?.field("readOnlyHint")?.as_bool()?
+        assert tools_arr.index(1)?.field("name")?.as_str()? == "viewport.snapshot"
+        assert tools_arr.index(1)?.field("annotations")?.field("readOnlyHint")?.as_bool()?
+
+        // tools/call: text + structuredContent
+        let .Some(r_json) = handle_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"box.create\",\"arguments\":{\"w\":5}}}",
+        ) else { assert false; return }
+        assert_single_line_valid_json(r_json)
+        let cj = std.json.Cursor.new(r_json)
+        assert cj.field("result")?.field("content")?.index(0)?.field("type")?.as_str()? == "text"
+        assert cj.field("result")?.field("structuredContent")?.field("bodyId")?.as_i64()? == 42
+        assert cj.field("result")?.field("structuredContent")?.field("volume")?.as_f64()? == 125.5
+        assert cj.field("result")?.get_field("isError")? is .None
+
+        // tools/call: image base64 + caption
+        let .Some(r_img) = handle_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"viewport.snapshot\"}}",
+        ) else { assert false; return }
+        assert_single_line_valid_json(r_img)
+        let cimg = std.json.Cursor.new(r_img)
+        let img_item = cimg.field("result")?.field("content")?.index(0)?
+        assert img_item.field("type")?.as_str()? == "image"
+        assert img_item.field("mimeType")?.as_str()? == "image/png"
+        let decoded_png = base64_decode(img_item.field("data")?.as_str()?)?
+        assert decoded_png.len() == 8 && decoded_png[0] == 0x89u8 && decoded_png[1] == 0x50u8
+        assert cimg.field("result")?.field("content")?.index(1)?.field("text")?.as_str()? == "Isometric view"
+
+        // tools/call: tool error sets isError: true
+        let .Some(r_terr) = handle_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"nope\"}}",
+        ) else { assert false; return }
+        assert_single_line_valid_json(r_terr)
+        let cterr = std.json.Cursor.new(r_terr)
+        assert cterr.field("result")?.field("isError")?.as_bool()?
+
+        // resources/list & resources/read (ok and error)
+        let .Some(r_rlist) = handle_line("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"resources/list\"}") else { assert false; return }
+        assert_single_line_valid_json(r_rlist)
+        let crl = std.json.Cursor.new(r_rlist)
+        assert crl.field("result")?.field("resources")?.index(0)?.field("uri")?.as_str()? == "bloodcraft://design/tree"
+
+        let .Some(r_rread) = handle_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"resources/read\",\"params\":{\"uri\":\"bloodcraft://design/tree\"}}",
+        ) else { assert false; return }
+        assert_single_line_valid_json(r_rread)
+        let crr = std.json.Cursor.new(r_rread)
+        let rc0 = crr.field("result")?.field("contents")?.index(0)?
+        assert rc0.field("mimeType")?.as_str()? == "application/json"
+        assert rc0.field("text")?.as_str()? == "{\"features\":[\"sketch_1\",\"extrude_1\"]}"
+
+        let .Some(r_rmiss) = handle_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"resources/read\",\"params\":{\"uri\":\"bloodcraft://missing\"}}",
+        ) else { assert false; return }
+        assert std.json.Cursor.new(r_rmiss).field("error")?.field("code")?.as_i64()? == ERR_INVALID_PARAMS
+
+        // prompts/list & prompts/get (ok and error)
+        let .Some(r_plist) = handle_line("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"prompts/list\"}") else { assert false; return }
+        assert_single_line_valid_json(r_plist)
+        let cpl = std.json.Cursor.new(r_plist)
+        let p0 = cpl.field("result")?.field("prompts")?.index(0)?
+        assert p0.field("name")?.as_str()? == "design_enclosure"
+        assert p0.field("arguments")?.index(0)?.field("required")?.as_bool()?
+
+        let .Some(r_pget) = handle_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"prompts/get\",\"params\":{\"name\":\"design_enclosure\",\"arguments\":{\"width_mm\":\"60\"}}}",
+        ) else { assert false; return }
+        assert_single_line_valid_json(r_pget)
+        let cpg = std.json.Cursor.new(r_pget)
+        assert cpg.field("result")?.field("description")?.as_str()? == "Guide parametric enclosure modeling."
+        assert cpg.field("result")?.field("messages")?.index(0)?.field("role")?.as_str()? == "user"
+        assert cpg.field("result")?.field("messages")?.index(0)?.field("content")?.field("text")?.as_str()? == "Design an enclosure with args: {\"width_mm\":\"60\"}"
+
+        let .Some(r_pmiss) = handle_line(
+            "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"prompts/get\",\"params\":{\"name\":\"unknown\"}}",
+        ) else { assert false; return }
+        assert std.json.Cursor.new(r_pmiss).field("error")?.field("code")?.as_i64()? == ERR_INVALID_PARAMS
+
+        // malformed JSON (-32700), invalid params preserving id (-32602), unknown method (-32601)
+        let .Some(r_bad) = handle_line("{broken") else { assert false; return }
+        let cbad = std.json.Cursor.new(r_bad)
+        assert cbad.field("id")?.kind()? is .Null
+        assert cbad.field("error")?.field("code")?.as_i64()? == ERR_PARSE_ERROR
+
+        let .Some(r_invp) = handle_line("{\"jsonrpc\":\"2.0\",\"id\":77,\"method\":\"tools/call\",\"params\":{}}") else { assert false; return }
+        let cinvp = std.json.Cursor.new(r_invp)
+        assert cinvp.field("id")?.as_i64()? == 77
+        assert cinvp.field("error")?.field("code")?.as_i64()? == ERR_INVALID_PARAMS
+
+        let .Some(r_unk) = handle_line("{\"jsonrpc\":\"2.0\",\"id\":88,\"method\":\"cad/unknown\"}") else { assert false; return }
+        let cunk = std.json.Cursor.new(r_unk)
+        assert cunk.field("id")?.as_i64()? == 88
+        assert cunk.field("error")?.field("code")?.as_i64()? == ERR_METHOD_NOT_FOUND
+    }
+}
+
+test "serve stdio frames crlf blank lines notifications eof line and keeps stderr clean" {
+    provide { std.sys.Stdio.Capture } {
+        provide { MockMcpHandler } {
+            std.sys.Stdio.Capture.feed_text("\r\n")
+            std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}\r\n")
+            std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+            // Final line intentionally omits trailing newline.
+            std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}")
+
+            let exit_code = serve_stdio()
+            assert exit_code == 0u8
+            assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            let lines = out.lines()
+            assert lines.len() == 2
+            assert_single_line_valid_json(lines[0])
+            assert_single_line_valid_json(lines[1])
+            assert std.json.Cursor.new(lines[0]).field("id")?.as_i64()? == 1
+            assert std.json.Cursor.new(lines[1]).field("id")?.as_i64()? == 2
+        }
+    }
+}
+
+test "serve stdio with limit resynchronizes after oversized line and invalid utf8" {
+    provide { std.sys.Stdio.Capture } {
+        provide { MockMcpHandler } {
+            let over = std.bytes.Bytes.new()
+            over.resize(96, 'a')
+            over.push_byte('\n')
+            std.sys.Stdio.Capture.feed(over.view_of())
+            let bad_utf8: [u8; 4] = ['{', 0xffu8, '}', '\n']
+            std.sys.Stdio.Capture.feed(bad_utf8)
+            std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\"}\n")
+
+            let code = serve_stdio_with_limit(64)
+            assert code == 0u8
+            assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+
+            let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+            assert lines.len() == 3
+            assert std.json.Cursor.new(lines[0]).field("error")?.field("code")?.as_i64()? == ERR_INVALID_REQUEST
+            assert std.json.Cursor.new(lines[1]).field("error")?.field("code")?.as_i64()? == ERR_PARSE_ERROR
+            assert std.json.Cursor.new(lines[2]).field("id")?.as_i64()? == 9
+        }
+    }
+}
+
+test "serve stdio exits cleanly on broken stdout pipe" {
+    provide { std.sys.Stdio.BrokenPipe } {
+        provide { MockMcpHandler } {
+            let code = serve_stdio()
+            assert code == 0u8
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. control_channel tests: info JSON, HTTP parser, Bearer auth, HTTP dispatch
+// ---------------------------------------------------------------------------
+
+test "control channel info json round trips and validates loopback urls" {
+    let info = ControlChannelInfo.loopback(DEFAULT_CONTROL_PORT, "sec-tok-99", 4242)
+    let json = format_control_info_json(info)
+    assert_single_line_valid_json(json)
+    let parsed = parse_control_info_json(json)?
+    assert parsed == info
+
+    assert is_loopback_url("http://127.0.0.1:27878")
+    assert is_loopback_url("http://localhost:8080/mcp")
+    assert is_loopback_url("http://[::1]:27878")
+    assert !is_loopback_url("http://192.168.1.5:27878")
+    assert !is_loopback_url("https://127.0.0.1:27878")
+    assert !is_loopback_url("http://127.0.0.1@evil.example:80")
+    assert !is_loopback_url("http://127.0.0.1:99999")
+
+    assert (try parse_control_info_json("{\"url\":\"http://evil.example:80\",\"token\":\"t\",\"pid\":1}"))
+        is .Err(McpError { code: ERR_INVALID_PARAMS, .. })
+    assert (try parse_control_info_json("{\"url\":\"http://127.0.0.1:27878\",\"token\":\"\",\"pid\":1}"))
+        is .Err(McpError { code: ERR_INVALID_PARAMS, .. })
+
+    provide { std.sys.MemFs } {
+        write_control_info_file("/control.json", info)?
+        let loaded = read_control_info_file("/control.json")?
+        assert loaded == info
+    }
+}
+
+test "parse http request handles headers content length and rejects smuggling" {
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"
+    let raw = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:27878\r\nauthorization: bearer my-secret-token\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: ${body.len()}\r\n\r\n${body}EXTRA_IGNORED"
+    let req = parse_http_request(raw)?
+    assert req.method == "POST"
+    assert req.path == "/mcp"
+    assert req.auth_bearer == .Some("my-secret-token")
+    assert req.content_type == "application/json; charset=utf-8"
+    assert req.body == body
+
+    // Incomplete headers
+    assert (try parse_http_request("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\n"))
+        is .Err(McpError { code: ERR_INVALID_REQUEST, .. })
+    // Transfer-Encoding rejected
+    assert (try parse_http_request("POST /mcp HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"))
+        is .Err(McpError { code: ERR_INVALID_REQUEST, .. })
+    // Truncated body rejected
+    assert (try parse_http_request("POST /mcp HTTP/1.1\r\nContent-Length: 50\r\n\r\nshort"))
+        is .Err(McpError { code: ERR_INVALID_REQUEST, .. })
+    // Duplicate Authorization rejected
+    assert (try parse_http_request("POST /mcp HTTP/1.1\r\nAuthorization: Bearer a\r\nAuthorization: Bearer b\r\n\r\n{}"))
+        is .Err(McpError { code: ERR_INVALID_REQUEST, .. })
+}
+
+test "check bearer auth enforces constant time match and rejects empty token" {
+    let base = HttpRequest {
+        method: "POST",
+        path: "/mcp",
+        auth_bearer: .Some("tok-123456"),
+        content_type: "application/json",
+        body: "{}",
+    }
+    assert check_bearer_auth(base, "tok-123456")
+    assert !check_bearer_auth(base, "tok-123457")
+    assert !check_bearer_auth(base, "tok-12345")
+    assert !check_bearer_auth(base, "")
+
+    let no_auth = HttpRequest {
+        method: "POST",
+        path: "/mcp",
+        auth_bearer: .None,
+        content_type: "application/json",
+        body: "{}",
+    }
+    assert !check_bearer_auth(no_auth, "tok-123456")
+    assert !check_bearer_auth(no_auth, "")
+}
+
+test "handle http mcp enforces auth method path content type and dispatches rpc" {
+    let token = "desktop-secret-token"
+    provide { MockMcpHandler } {
+        // 200 OK on /mcp
+        let ok_raw = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:27878\r\nAuthorization: Bearer ${token}\r\nContent-Type: application/json\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"box.create\",\"arguments\":{\"w\":12}}}"
+        let ok_req = parse_http_request(ok_raw)?
+        let (h_ok, b_ok) = split_http_response(handle_http_mcp(ok_req, token))?
+        assert h_ok.starts_with("HTTP/1.1 200 OK\r\n")
+        assert h_ok.contains("Content-Type: application/json")
+        assert_single_line_valid_json(b_ok)
+        assert std.json.Cursor.new(b_ok).field("result")?.field("structuredContent")?.field("bodyId")?.as_i64()? == 42
+
+        // 200 OK on /rpc endpoint and /mcp with query string
+        let rpc_req = HttpRequest {
+            method: "POST",
+            path: "/rpc",
+            auth_bearer: .Some(token.clone()),
+            content_type: "application/json",
+            body: "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}",
+        }
+        let (h_rpc, b_rpc) = split_http_response(handle_http_mcp(rpc_req, token))?
+        assert h_rpc.starts_with("HTTP/1.1 200 OK\r\n")
+        assert std.json.Cursor.new(b_rpc).field("id")?.as_i64()? == 2
+
+        let query_req = HttpRequest {
+            method: "POST",
+            path: "/mcp?session=abc",
+            auth_bearer: .Some(token.clone()),
+            content_type: "application/json",
+            body: "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}",
+        }
+        let (h_q, b_q) = split_http_response(handle_http_mcp(query_req, token))?
+        assert h_q.starts_with("HTTP/1.1 200 OK\r\n")
+        assert std.json.Cursor.new(b_q).field("id")?.as_i64()? == 3
+
+        // 202 Accepted on JSON-RPC notification
+        let notif_req = HttpRequest {
+            method: "POST",
+            path: "/mcp",
+            auth_bearer: .Some(token.clone()),
+            content_type: "application/json",
+            body: "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
+        }
+        let (h_notif, b_notif) = split_http_response(handle_http_mcp(notif_req, token))?
+        assert h_notif.starts_with("HTTP/1.1 202 Accepted\r\n")
+        assert b_notif.is_empty()
+
+        // 401 Unauthorized on wrong or missing token
+        let bad_auth = HttpRequest {
+            method: "POST",
+            path: "/mcp",
+            auth_bearer: .Some("wrong-token"),
+            content_type: "application/json",
+            body: "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}",
+        }
+        let (h_401, b_401) = split_http_response(handle_http_mcp(bad_auth, token))?
+        assert h_401.starts_with("HTTP/1.1 401 Unauthorized\r\n")
+        assert_single_line_valid_json(b_401)
+
+        let missing_auth = HttpRequest {
+            method: "POST",
+            path: "/mcp",
+            auth_bearer: .None,
+            content_type: "application/json",
+            body: "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}",
+        }
+        let (h_401b, _) = split_http_response(handle_http_mcp(missing_auth, token))?
+        assert h_401b.starts_with("HTTP/1.1 401 Unauthorized\r\n")
+
+        // 405 Method Not Allowed on GET
+        let get_req = HttpRequest {
+            method: "GET",
+            path: "/mcp",
+            auth_bearer: .Some(token.clone()),
+            content_type: "",
+            body: "",
+        }
+        let (h_405, b_405) = split_http_response(handle_http_mcp(get_req, token))?
+        assert h_405.starts_with("HTTP/1.1 405 Method Not Allowed\r\n")
+        assert_single_line_valid_json(b_405)
+
+        // 404 Not Found on unknown route
+        let nf_req = HttpRequest {
+            method: "POST",
+            path: "/other",
+            auth_bearer: .Some(token.clone()),
+            content_type: "application/json",
+            body: "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}",
+        }
+        let (h_404, b_404) = split_http_response(handle_http_mcp(nf_req, token))?
+        assert h_404.starts_with("HTTP/1.1 404 Not Found\r\n")
+        assert_single_line_valid_json(b_404)
+
+        // 400 Bad Request on malformed JSON body, invalid JSON-RPC, empty body, and wrong Content-Type
+        let bad_json = HttpRequest {
+            method: "POST",
+            path: "/mcp",
+            auth_bearer: .Some(token.clone()),
+            content_type: "application/json",
+            body: "{not-json",
+        }
+        let (h_400a, b_400a) = split_http_response(handle_http_mcp(bad_json, token))?
+        assert h_400a.starts_with("HTTP/1.1 400 Bad Request\r\n")
+        assert std.json.Cursor.new(b_400a).field("error")?.field("code")?.as_i64()? == ERR_PARSE_ERROR
+
+        let bad_rpc = HttpRequest {
+            method: "POST",
+            path: "/mcp",
+            auth_bearer: .Some(token.clone()),
+            content_type: "application/json",
+            body: "[]",
+        }
+        let (h_400_rpc, b_400_rpc) = split_http_response(handle_http_mcp(bad_rpc, token))?
+        assert h_400_rpc.starts_with("HTTP/1.1 400 Bad Request\r\n")
+        assert std.json.Cursor.new(b_400_rpc).field("error")?.field("code")?.as_i64()? == ERR_INVALID_REQUEST
+
+        let empty_body = HttpRequest {
+            method: "POST",
+            path: "/mcp",
+            auth_bearer: .Some(token.clone()),
+            content_type: "application/json",
+            body: "   ",
+        }
+        let (h_400b, _) = split_http_response(handle_http_mcp(empty_body, token))?
+        assert h_400b.starts_with("HTTP/1.1 400 Bad Request\r\n")
+
+        let bad_ct = HttpRequest {
+            method: "POST",
+            path: "/mcp",
+            auth_bearer: .Some(token.clone()),
+            content_type: "text/plain",
+            body: "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}",
+        }
+        let (h_400c, _) = split_http_response(handle_http_mcp(bad_ct, token))?
+        assert h_400c.starts_with("HTTP/1.1 400 Bad Request\r\n")
+    }
+}
+
+priv layer ChunkedStdio(chunks: Vec<str>): std.sys.Stdio needs { std.sys.Stdio } {
+    let idx: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let cur: u64 = idx.with { m =>
+            m.with { mut v =>
+                let c = v
+                v = c + 1u64
+                c
+            }
+        }
+        if cur >= chunks.len() {
+            return 0u64
+        }
+        let s = chunks[cur]
+        into.push_str(s)
+        s.len()
+    }
+    ..
+}
+
+test "serve stdio handles split crlf chunks and exact max line boundary" {
+    let req = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"ping\"}"
+    let limit = req.len()
+    provide { std.sys.Stdio.Capture } {
+        provide { ChunkedStdio(["{\"jsonrpc\":\"2.0\",", "\"id\":5,\"method\":\"ping\"}\r", "\n"]) } {
+            provide { MockMcpHandler } {
+                let code = serve_stdio_with_limit(limit)
+                assert code == 0u8
+            }
+        }
+        let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+        assert lines.len() == 1
+        assert std.json.Cursor.new(lines[0]).field("id")?.as_i64()? == 5
+        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+    }
+}
+
+test "formatters handle defaults fallbacks and empty optional fields cleanly" {
+    let init_min = format_initialize_reply(
+        .Null,
+        ServerInfo { name: "bc", version: "0.1", instructions: "", protocol_version: "" },
+    )
+    assert_single_line_valid_json(init_min)
+    let ci = std.json.Cursor.new(init_min)
+    assert ci.field("id")?.kind()? is .Null
+    assert ci.field("result")?.field("protocolVersion")?.as_str()? == DEFAULT_PROTOCOL_VERSION
+    assert ci.field("result")?.get_field("instructions")? is .None
+
+    let img_no_cap = ToolReply.image([1u8, 2u8, 3u8], "")
+    assert img_no_cap.content.len() == 1
+    let r_img = format_tool_call_reply(.Int(-7), img_no_cap)
+    assert_single_line_valid_json(r_img)
+    assert std.json.Cursor.new(r_img).field("id")?.as_i64()? == -7
+
+    let bad_schema_tools = format_tools_list_reply(
+        .Int(1),
+        [ToolDef { name: "t", title: "", description: "", input_schema_json: "{invalid", read_only: true }],
+    )
+    assert_single_line_valid_json(bad_schema_tools)
+    assert std.json.Cursor.new(bad_schema_tools).field("result")?.field("tools")?.index(0)?.field("inputSchema")?.field("type")?.as_str()? == "object"
+
+    let r_res = format_resource_read_reply(.Int(2), "bc://a", "", "hello")
+    assert_single_line_valid_json(r_res)
+    assert std.json.Cursor.new(r_res).field("result")?.field("contents")?.index(0)?.get_field("mimeType")? is .None
+
+    let r_prm = format_prompt_get_reply(.Int(3), "", "prompt text")
+    assert_single_line_valid_json(r_prm)
+    assert std.json.Cursor.new(r_prm).field("result")?.get_field("description")? is .None
+
+    // Bare LF smuggling inside HTTP header is rejected
+    assert (try parse_http_request("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\nAuthorization: Bearer x\r\n\r\n{}"))
+        is .Err(McpError { code: ERR_INVALID_REQUEST, .. })
+}

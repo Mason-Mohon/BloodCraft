@@ -1,0 +1,7 @@
+Package {
+    name: "bc_geom"
+    caps: []
+    deps: [
+        Dep { name: "bc_math", source: .Path { path: "../bc_math" } }
+    ]
+}

@@ -1,0 +1,267 @@
+namespace bc_geom
+
+test "analytic surface curvatures normals and uv projection roundtrip" {
+    // Sphere: K = 1/R^2, H = 1/R
+    let sp: Surface3D = .Sphere(SphereSurf.new(bc_math.Vec3.new(1.0, -2.0, 3.0), 4.0))
+    assert sp.surface_type_name() == "sphere"
+    let (ks, hs) = sp.gaussian_mean_curvature(0.7, 0.3)
+    assert bc_math.approx_f64(ks, 1.0 / 16.0, 1.0e-12)
+    assert bc_math.approx_f64(hs, 1.0 / 4.0, 1.0e-12)
+    let ps = sp.eval(1.2, -0.4)
+    let (us, vs) = sp.project_uv(ps)
+    assert sp.eval(us, vs).approx_eq(ps, 1.0e-11)
+    assert sp.normal(us, vs).approx_eq(ps.sub(bc_math.Vec3.new(1.0, -2.0, 3.0)).normalize(), 1.0e-11)
+
+    // Cylinder: K = 0, H = 1/(2*R)
+    let cyl: Surface3D = .Cylinder(CylinderSurf.new(bc_math.Plane.xy(), 5.0, 12.0))
+    assert cyl.surface_type_name() == "cylinder"
+    let (kc, hc) = cyl.gaussian_mean_curvature(1.1, 4.0)
+    assert bc_math.approx_f64(kc, 0.0, 1.0e-12)
+    assert bc_math.approx_f64(hc, 0.1, 1.0e-12)
+    let (_, _, cpc, dc) = cyl.closest_point(bc_math.Vec3.new(8.0, 0.0, 6.0))
+    assert cpc.approx_eq(bc_math.Vec3.new(5.0, 0.0, 6.0), 1.0e-11)
+    assert bc_math.approx_f64(dc, 3.0, 1.0e-11)
+
+    // Cone: K = 0, H = cos(alpha) / (2 * r(v))
+    let cone: Surface3D = .Cone(ConeSurf.new(bc_math.Plane.xy(), 4.0, 0.0, 4.0))
+    assert cone.surface_type_name() == "cone"
+    let (kcn, hcn) = cone.gaussian_mean_curvature(0.5, 2.0)
+    // At v=2, r=2, half-angle 45 deg -> cos(alpha) = sqrt(0.5), H = sqrt(0.5) / 4
+    assert bc_math.approx_f64(kcn, 0.0, 1.0e-12)
+    assert bc_math.approx_f64(hcn, std.f64.sqrt(0.5) / 4.0, 1.0e-11)
+
+    // Torus: outer equator K > 0, inner equator K < 0 (saddle), top K = 0
+    let tor: Surface3D = .Torus(TorusSurf.new(bc_math.Plane.xy(), 5.0, 2.0))
+    assert tor.surface_type_name() == "torus"
+    let (kt_out, ht_out) = tor.gaussian_mean_curvature(0.0, 0.0)
+    assert bc_math.approx_f64(kt_out, 1.0 / 14.0, 1.0e-12)
+    assert bc_math.approx_f64(ht_out, 0.5 * (0.5 + 1.0 / 7.0), 1.0e-12)
+    let (kt_in, _) = tor.gaussian_mean_curvature(0.0, std.f64.PI)
+    assert bc_math.approx_f64(kt_in, -1.0 / 6.0, 1.0e-12)
+    let (kt_top, ht_top) = tor.gaussian_mean_curvature(0.0, std.f64.HALF_PI)
+    assert bc_math.approx_f64(kt_top, 0.0, 1.0e-12)
+    assert bc_math.approx_f64(ht_top, 0.25, 1.0e-12)
+}
+
+test "nurbs surface bilinear loft cylinder curvature and coons patch boundaries" {
+    let bil = NurbsSurface.bilinear(
+        bc_math.Vec3.new(0.0, 0.0, 0.0),
+        bc_math.Vec3.new(2.0, 0.0, 0.0),
+        bc_math.Vec3.new(0.0, 3.0, 0.0),
+        bc_math.Vec3.new(2.0, 3.0, 1.0),
+    )
+    assert bil.eval(0.5, 0.5).approx_eq(bc_math.Vec3.new(1.0, 1.5, 0.25), 1.0e-12)
+    let (p, du, dv) = bil.derivs(0.5, 0.5)
+    assert p.approx_eq(bc_math.Vec3.new(1.0, 1.5, 0.25), 1.0e-12)
+    assert du.approx_eq(bc_math.Vec3.new(2.0, 0.0, 0.5), 1.0e-12)
+    assert dv.approx_eq(bc_math.Vec3.new(0.0, 3.0, 0.5), 1.0e-12)
+
+    // Loft two exact rational quadratic NURBS circles into an exact NURBS cylinder!
+    let c_bot = NurbsCurve3.circle(bc_math.Plane.xy(), 3.0)
+    let c_top = NurbsCurve3.circle(bc_math.Plane.xy().offset(10.0), 3.0)
+    let loft = NurbsSurface.loft_curves([c_bot, c_top])?
+    let (k_loft, h_loft) = loft.gaussian_mean_curvature(0.37, 0.5)
+    assert bc_math.approx_f64(k_loft, 0.0, 1.0e-9)
+    assert bc_math.approx_f64(h_loft, 1.0 / 6.0, 1.0e-8)
+
+    // 3-section smooth loft interpolates intermediate curve
+    let s0 = NurbsCurve3.from_points_fit([
+        bc_math.Vec3.new(0.0, 0.0, 0.0),
+        bc_math.Vec3.new(1.0, 0.5, 0.0),
+        bc_math.Vec3.new(2.0, 0.0, 0.0),
+    ], 2)?
+    let s1 = NurbsCurve3.from_points_fit([
+        bc_math.Vec3.new(0.0, 0.0, 2.0),
+        bc_math.Vec3.new(1.0, 1.5, 2.0),
+        bc_math.Vec3.new(2.0, 0.0, 2.0),
+    ], 2)?
+    let s2 = NurbsCurve3.from_points_fit([
+        bc_math.Vec3.new(0.0, 0.0, 4.0),
+        bc_math.Vec3.new(1.0, 0.5, 4.0),
+        bc_math.Vec3.new(2.0, 0.0, 4.0),
+    ], 2)?
+    let loft3 = NurbsSurface.loft_curves([s0, s1, s2])?
+    assert loft3.eval(0.5, 0.5).approx_eq(bc_math.Vec3.new(1.0, 1.5, 2.0), 1.0e-6)
+
+    // Coons patch matches all 4 curved boundaries to machine precision
+    let u0 = NurbsCurve3.from_points_fit([
+        bc_math.Vec3.new(0.0, 0.0, 0.0),
+        bc_math.Vec3.new(1.0, 0.0, 0.5),
+        bc_math.Vec3.new(2.0, 0.0, 0.0),
+    ], 2)?
+    let u1 = NurbsCurve3.from_points_fit([
+        bc_math.Vec3.new(0.0, 2.0, 0.0),
+        bc_math.Vec3.new(1.0, 2.0, -0.5),
+        bc_math.Vec3.new(2.0, 2.0, 0.0),
+    ], 2)?
+    let v0 = NurbsCurve3.from_points_fit([
+        bc_math.Vec3.new(0.0, 0.0, 0.0),
+        bc_math.Vec3.new(0.0, 1.0, 0.25),
+        bc_math.Vec3.new(0.0, 2.0, 0.0),
+    ], 2)?
+    let v1 = NurbsCurve3.from_points_fit([
+        bc_math.Vec3.new(2.0, 0.0, 0.0),
+        bc_math.Vec3.new(2.0, 1.0, 0.75),
+        bc_math.Vec3.new(2.0, 2.0, 0.0),
+    ], 2)?
+    let patch = NurbsSurface.coons_patch(u0, u1, v0, v1)?
+    for i in 0..=10u64 {
+        let t = i.to_f64() / 10.0
+        assert patch.eval(t, 0.0).approx_eq(u0.eval(t), 1.0e-11)
+        assert patch.eval(t, 1.0).approx_eq(u1.eval(t), 1.0e-11)
+        assert patch.eval(0.0, t).approx_eq(v0.eval(t), 1.0e-11)
+        assert patch.eval(1.0, t).approx_eq(v1.eval(t), 1.0e-11)
+    }
+
+    // Closest point projection onto NURBS surface
+    let target = patch.eval(0.4, 0.6)
+    let lifted = target.add(patch.normal(0.4, 0.6).scale(1.25))
+    let (pu, pv, cp, dist) = patch.closest_point(lifted)
+    assert bc_math.approx_f64(pu, 0.4, 1.0e-5)
+    assert bc_math.approx_f64(pv, 0.6, 1.0e-5)
+    assert cp.approx_eq(target, 1.0e-5)
+    assert bc_math.approx_f64(dist, 1.25, 1.0e-5)
+}
+
+test "ray surface intersection analytic torus and nurbs" {
+    // Sphere: ray along +X from (-10, 0, 0) hits at t=7 and t=13 for R=3
+    let sp: Surface3D = .Sphere(SphereSurf.new(bc_math.Vec3.zero(), 3.0))
+    let rx = bc_math.Ray3.new(bc_math.Vec3.new(-10.0, 0.0, 0.0), bc_math.Vec3.unit_x())
+    let sp_hits = intersect_ray_surface(rx, sp)
+    assert sp_hits.len() == 2
+    assert bc_math.approx_f64(sp_hits[0].t, 7.0, 1.0e-11)
+    assert bc_math.approx_f64(sp_hits[1].t, 13.0, 1.0e-11)
+
+    // Cylinder: ray at z=5 hits finite cylinder [0, 10], ray at z=15 misses
+    let cyl: Surface3D = .Cylinder(CylinderSurf.new(bc_math.Plane.xy(), 2.0, 10.0))
+    let r_hit = bc_math.Ray3.new(bc_math.Vec3.new(-5.0, 0.0, 5.0), bc_math.Vec3.unit_x())
+    let r_miss = bc_math.Ray3.new(bc_math.Vec3.new(-5.0, 0.0, 15.0), bc_math.Vec3.unit_x())
+    let ch = intersect_ray_surface(r_hit, cyl)
+    assert ch.len() == 2 && bc_math.approx_f64(ch[0].t, 3.0, 1.0e-11)
+    assert intersect_ray_surface(r_miss, cyl).is_empty()
+
+    // Cone: frustum r_bot=4, r_top=0, h=4 -> at z=2, r=2 -> hits at x=-2 and x=+2
+    let cone: Surface3D = .Cone(ConeSurf.new(bc_math.Plane.xy(), 4.0, 0.0, 4.0))
+    let rc = bc_math.Ray3.new(bc_math.Vec3.new(-10.0, 0.0, 2.0), bc_math.Vec3.unit_x())
+    let cnh = intersect_ray_surface(rc, cone)
+    assert cnh.len() == 2
+    assert bc_math.approx_f64(cnh[0].t, 8.0, 1.0e-10)
+    assert bc_math.approx_f64(cnh[1].t, 12.0, 1.0e-10)
+
+    // Torus: R=5, r=1 -> ray along X at y=0, z=0 from x=-10 hits at x = -6, -4, +4, +6 (4 roots!)
+    let tor: Surface3D = .Torus(TorusSurf.new(bc_math.Plane.xy(), 5.0, 1.0))
+    let th = intersect_ray_surface(rx, tor)
+    assert th.len() == 4
+    assert bc_math.approx_f64(th[0].t, 4.0, 1.0e-7)
+    assert bc_math.approx_f64(th[1].t, 6.0, 1.0e-7)
+    assert bc_math.approx_f64(th[2].t, 14.0, 1.0e-7)
+    assert bc_math.approx_f64(th[3].t, 16.0, 1.0e-7)
+
+    // NURBS bilinear saddle surface hit via tessellation seed + 3x3 Newton
+    let bil: Surface3D = .Nurbs(NurbsSurface.bilinear(
+        bc_math.Vec3.new(0.0, 0.0, 0.0),
+        bc_math.Vec3.new(2.0, 0.0, 0.0),
+        bc_math.Vec3.new(0.0, 2.0, 0.0),
+        bc_math.Vec3.new(2.0, 2.0, 4.0),
+    ))
+    let rn = bc_math.Ray3.new(bc_math.Vec3.new(1.0, 1.0, -5.0), bc_math.Vec3.unit_z())
+    let nh = intersect_ray_surface(rn, bil)
+    assert nh.len() == 1
+    assert bc_math.approx_f64(nh[0].t, 6.0, 1.0e-9)
+    assert nh[0].point.approx_eq(bc_math.Vec3.new(1.0, 1.0, 1.0), 1.0e-9)
+}
+
+test "surface plane intersection sphere cylinder oblique and nurbs" {
+    // Sphere R=5 cut by plane z=3 -> exact circle of radius 4
+    let sp: Surface3D = .Sphere(SphereSurf.new(bc_math.Vec3.zero(), 5.0))
+    let z3 = bc_math.Plane.xy().offset(3.0)
+    let sc = intersect_surface_plane(sp, z3)
+    assert sc.len() == 1
+    assert bc_math.approx_f64(sc[0].length(), 8.0 * std.f64.PI, 1.0e-10)
+    for i in 0..=12u64 {
+        let pt = sc[0].eval(i.to_f64() / 12.0)
+        assert bc_math.approx_f64(pt.len(), 5.0, 1.0e-11)
+        assert bc_math.approx_f64(z3.signed_distance(pt), 0.0, 1.0e-11)
+    }
+
+    // Cylinder R=2 cut obliquely by 45-degree plane -> exact NURBS ellipse on BOTH cylinder and plane
+    let cyl: Surface3D = .Cylinder(CylinderSurf.new(bc_math.Plane.xy(), 2.0, 20.0))
+    let oblique = bc_math.Plane.from_origin_normal(
+        bc_math.Vec3.new(0.0, 0.0, 10.0),
+        bc_math.Vec3.new(1.0, 0.0, 1.0),
+    )
+    let ec = intersect_surface_plane(cyl, oblique)
+    assert ec.len() == 1
+    for i in 0..=16u64 {
+        let pt = ec[0].eval(i.to_f64() / 16.0)
+        assert bc_math.approx_f64(std.f64.hypot(pt.x, pt.y), 2.0, 1.0e-11)
+        assert bc_math.approx_f64(oblique.signed_distance(pt), 0.0, 1.0e-11)
+    }
+
+    // NURBS bilinear tilted sheet cut by plane z=0.5 -> contour lying on both
+    let bil: Surface3D = .Nurbs(NurbsSurface.bilinear(
+        bc_math.Vec3.new(0.0, 0.0, 0.0),
+        bc_math.Vec3.new(2.0, 0.0, 1.0),
+        bc_math.Vec3.new(0.0, 2.0, 0.0),
+        bc_math.Vec3.new(2.0, 2.0, 1.0),
+    ))
+    let z_half = bc_math.Plane.xy().offset(0.5)
+    let nc = intersect_surface_plane(bil, z_half)
+    assert !nc.is_empty()
+    let mid = nc[0].eval(0.5)
+    assert bc_math.approx_f64(mid.x, 1.0, 1.0e-5)
+    assert bc_math.approx_f64(mid.z, 0.5, 1.0e-5)
+}
+
+test "surface3d transforms mixed degree loft and torus cone plane intersections" {
+    let tr = bc_math.Mat4.translation(bc_math.Vec3.new(5.0, -3.0, 2.0))
+    let pl: Surface3D = .Planar(bc_math.Plane.xy())
+    assert pl.surface_type_name() == "planar"
+    let (kp, hp) = pl.gaussian_mean_curvature(0.0, 0.0)
+    assert bc_math.approx_f64(kp, 0.0, 1.0e-12) && bc_math.approx_f64(hp, 0.0, 1.0e-12)
+    let pl_t = pl.transform(tr)
+    assert pl_t.eval(0.0, 0.0).approx_eq(bc_math.Vec3.new(5.0, -3.0, 2.0), 1.0e-12)
+
+    // Plane-plane intersection lies on both planes
+    let cut_xz = bc_math.Plane.xz().offset(2.0)
+    let pp_curves = intersect_surface_plane(pl_t, cut_xz)
+    assert pp_curves.len() == 1
+    let p_mid = pp_curves[0].eval(0.5)
+    assert bc_math.approx_f64(cut_xz.signed_distance(p_mid), 0.0, 1.0e-11)
+    assert bc_math.approx_f64(p_mid.z, 2.0, 1.0e-11)
+
+    // Mixed-degree loft: degree-1 line to degree-2 quadratic arch
+    let line_c = NurbsCurve3 {
+        degree: 1
+        knots: [0.0, 0.0, 1.0, 1.0]
+        ctrl: [bc_math.Vec3.new(0.0, 0.0, 0.0), bc_math.Vec3.new(2.0, 0.0, 0.0)]
+        weights: [1.0, 1.0]
+    }
+    let arch_c = NurbsCurve3 {
+        degree: 2
+        knots: [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]
+        ctrl: [
+            bc_math.Vec3.new(0.0, 0.0, 2.0),
+            bc_math.Vec3.new(1.0, 1.0, 2.0),
+            bc_math.Vec3.new(2.0, 0.0, 2.0),
+        ]
+        weights: [1.0, 1.0, 1.0]
+    }
+    let mixed_loft = NurbsSurface.loft_curves([line_c, arch_c])?
+    assert mixed_loft.eval(0.5, 0.0).approx_eq(bc_math.Vec3.new(1.0, 0.0, 0.0), 1.0e-8)
+    assert mixed_loft.eval(0.5, 1.0).approx_eq(bc_math.Vec3.new(1.0, 0.5, 2.0), 1.0e-8)
+
+    // Cone cut horizontally at z=2 -> contour lies on cone and plane z=2
+    let cone: Surface3D = .Cone(ConeSurf.new(bc_math.Plane.xy(), 4.0, 0.0, 4.0))
+    let z2 = bc_math.Plane.xy().offset(2.0)
+    let cone_cuts = intersect_surface_plane(cone, z2)
+    assert !cone_cuts.is_empty()
+    let pt_cc = cone_cuts[0].eval(0.5)
+    assert bc_math.approx_f64(z2.signed_distance(pt_cc), 0.0, 1.0e-4)
+    assert bc_math.approx_f64(std.f64.hypot(pt_cc.x, pt_cc.y), 2.0, 1.0e-2)
+
+    // Torus cut by plane z=0 -> produces 2 closed concentric contours (R-r=3 and R+r=7)
+    let tor: Surface3D = .Torus(TorusSurf.new(bc_math.Plane.xy(), 5.0, 2.0))
+    let tor_cuts = intersect_surface_plane(tor, bc_math.Plane.xy())
+    assert tor_cuts.len() >= 2
+}

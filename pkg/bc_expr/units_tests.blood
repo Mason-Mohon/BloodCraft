@@ -1,0 +1,154 @@
+/// Unit tests for `units.blood` (dimensional unit algebra, conversions, and formatting).
+namespace bc_expr
+
+priv fn assert_close(a: f64, b: f64, tol: f64) {
+    assert (a - b).abs() <= tol
+}
+
+test "units length conversion factors to canonical mm" {
+    assert_close(Quantity.length(1.0, .Mm).value, 1.0, 1.0e-12)
+    assert_close(Quantity.length(1.0, .Cm).value, 10.0, 1.0e-12)
+    assert_close(Quantity.length(1.0, .M).value, 1000.0, 1.0e-12)
+    assert_close(Quantity.length(1000.0, .Um).value, 1.0, 1.0e-12)
+    assert_close(Quantity.length(1.0, .In).value, 25.4, 1.0e-12)
+    assert_close(Quantity.length(1.0, .Ft).value, 304.8, 1.0e-12)
+    assert_close(Quantity.length(1000.0, .Mil).value, 25.4, 1.0e-12)
+
+    assert Quantity.length(2.0, .In).in_length(.Mm)? == 50.8
+    assert_close(Quantity.length(304.8, .Mm).in_length(.Ft)?, 1.0, 1.0e-12)
+    assert LengthUnit.from_str("µm") == .Some(.Um)
+    assert LengthUnit.from_str("μm") == .Some(.Um)
+    assert LengthUnit.from_str("inch") == .Some(.In)
+    assert LengthUnit.from_str("\"") == .Some(.In)
+    assert LengthUnit.from_str("bogus") == .None
+}
+
+test "units angle and mass conversion factors" {
+    assert_close(Quantity.angle(180.0, .Deg).value, std.f64.PI, 1.0e-12)
+    assert_close(Quantity.angle(1.0, .Turn).value, std.f64.TAU, 1.0e-12)
+    assert_close(Quantity.angle(std.f64.HALF_PI, .Rad).in_angle(.Deg)?, 90.0, 1.0e-12)
+    assert AngleUnit.from_str("°") == .Some(.Deg)
+    assert AngleUnit.from_str("turn") == .Some(.Turn)
+
+    assert_close(Quantity.mass(1.0, .Kg).value, 1000.0, 1.0e-12)
+    assert_close(Quantity.mass(1000.0, .Mg).value, 1.0, 1.0e-12)
+    assert_close(Quantity.mass(1.0, .Lb).value, 453.592_37, 1.0e-9)
+    assert_close(Quantity.mass(16.0, .Oz).in_mass(.Lb)?, 1.0, 1.0e-12)
+    assert MassUnit.from_str("lb") == .Some(.Lb)
+    assert MassUnit.from_str("oz") == .Some(.Oz)
+}
+
+test "units parse unit covers all CAD suffix categories" {
+    let mm: Option<UnitSpec> = parse_unit("mm")
+    assert mm == .Some(UnitSpec { factor: 1.0, dim: .Length })
+    assert parse_unit("µm") == .Some(UnitSpec { factor: 0.001, dim: .Length })
+    assert parse_unit("°") is .Some(UnitSpec { dim: .Angle, .. })
+    assert parse_unit("mm2") == .Some(UnitSpec { factor: 1.0, dim: .Area })
+    assert parse_unit("mm²") == .Some(UnitSpec { factor: 1.0, dim: .Area })
+    assert parse_unit("mm3") == .Some(UnitSpec { factor: 1.0, dim: .Volume })
+    assert parse_unit("mm³") == .Some(UnitSpec { factor: 1.0, dim: .Volume })
+    assert parse_unit("s") == .Some(UnitSpec { factor: 1.0, dim: .Time })
+    assert parse_unit("ms") == .Some(UnitSpec { factor: 0.001, dim: .Time })
+    assert parse_unit("N") == .Some(UnitSpec { factor: 1.0, dim: .Force })
+    assert parse_unit("MPa") == .Some(UnitSpec { factor: 1.0, dim: .Pressure })
+    assert parse_unit("Pa") == .Some(UnitSpec { factor: 1.0e-6, dim: .Pressure })
+    // Common CAD parameter names must NOT be reserved as units.
+    assert parse_unit("L") == .None
+    assert parse_unit("l") == .None
+    assert parse_unit("t") == .None
+    assert parse_unit("unknown_u") == .None
+}
+
+test "units dimensional multiplication division and powers" {
+    assert dim_mul(.Length, .Length) == .Some(.Area)
+    assert dim_mul(.Area, .Length) == .Some(.Volume)
+    assert dim_mul(.Length, .Area) == .Some(.Volume)
+    assert dim_mul(.Pressure, .Area) == .Some(.Force)
+    assert dim_mul(.Scalar, .Time) == .Some(.Time)
+    assert dim_mul(.Length, .Angle) == .None
+    assert dim_mul(.Area, .Area) == .None
+
+    assert dim_div(.Length, .Length) == .Some(.Scalar)
+    assert dim_div(.Angle, .Angle) == .Some(.Scalar)
+    assert dim_div(.Area, .Length) == .Some(.Length)
+    assert dim_div(.Volume, .Length) == .Some(.Area)
+    assert dim_div(.Volume, .Area) == .Some(.Length)
+    assert dim_div(.Force, .Area) == .Some(.Pressure)
+    assert dim_div(.Force, .Pressure) == .Some(.Area)
+    assert dim_div(.Length, .Scalar) == .Some(.Length)
+    assert dim_div(.Length, .Angle) == .None
+
+    assert dim_pow(.Length, 2.0) == .Some(.Area)
+    assert dim_pow(.Length, 3.0) == .Some(.Volume)
+    assert dim_pow(.Area, 0.5) == .Some(.Length)
+    assert dim_pow(.Volume, 1.0 / 3.0) == .Some(.Length)
+    assert dim_pow(.Length, 0.0) == .Some(.Scalar)
+    assert dim_pow(.Length, 1.5) == .None
+    assert dim_sqrt(.Area) == .Some(.Length)
+    assert dim_sqrt(.Length) == .None
+    assert dim_cbrt(.Volume) == .Some(.Length)
+    assert dim_cbrt(.Area) == .None
+}
+
+test "units quantity algebra force area pressure and errors" {
+    let w: Quantity = Quantity.length(10.0, .Mm)
+    let h: Quantity = Quantity.length(20.0, .Mm)
+    let area: Quantity = w.mul(h)?
+    assert area.dim == .Area
+    assert_close(area.value, 200.0, 1.0e-12)
+
+    // 1000 N / 200 mm^2 = 5 MPa exact in canonical CAD units!
+    let f: Quantity = Quantity.force_n(1000.0)
+    let stress: Quantity = f.div(area)?
+    assert stress.dim == .Pressure
+    assert_close(stress.value, 5.0, 1.0e-12)
+    assert_close(stress.in_unit("Pa")?, 5_000_000.0, 1.0e-6)
+
+    // Round-trip: 5 MPa * 200 mm^2 = 1000 N
+    let force_back: Quantity = stress.mul(area)?
+    assert force_back.dim == .Force
+    assert_close(force_back.value, 1000.0, 1.0e-12)
+
+    // ULP-snapped modulo: 3 in % 1 in == 0
+    let rem: Quantity = Quantity.length(3.0, .In).rem(Quantity.length(1.0, .In))?
+    assert rem.dim == .Length
+    assert_close(rem.value, 0.0, 1.0e-12)
+
+    // Dimensional mismatch errors
+    let bad_add: Result<Quantity, ExprError> = try Quantity.length_mm(10.0).add(Quantity.angle_rad(1.0))
+    assert bad_add.is_err()
+    let bad_mul: Result<Quantity, ExprError> = try Quantity.length_mm(10.0).mul(Quantity.mass_g(5.0))
+    assert bad_mul.is_err()
+    let bad_div0: Result<Quantity, ExprError> = try Quantity.length_mm(10.0).div(Quantity.scalar(0.0))
+    assert bad_div0.is_err()
+}
+
+test "units formatting quantities in display units" {
+    let inch_len: Quantity = Quantity.length_mm(50.8)
+    assert inch_len.format("in", 4)? == "2 in"
+    assert inch_len.format("mm", 2)? == "50.8 mm"
+    assert inch_len.format("\"", 2)? == "2\""
+    assert inch_len.format_length(.Cm, 3)? == "5.08 cm"
+
+    let ang: Quantity = Quantity.angle(45.0, .Deg)
+    assert ang.format("deg", 2)? == "45 deg"
+    assert ang.format("°", 2)? == "45°"
+    assert ang.format_angle(.Turn, 4)? == "0.125 turn"
+    assert ang.format_default(2) == "45 deg"
+
+    let mass: Quantity = Quantity.mass_g(1500.0)
+    assert mass.format_mass(.Kg, 2)? == "1.5 kg"
+
+    let s: Quantity = Quantity.scalar(-0.0)
+    assert s.format("", 4)? == "0"
+    assert s.format_default(2) == "0"
+
+    // Large decimals parameter clamps safely without trapping.
+    assert Quantity.scalar(3.25).format("", 99)? == "3.25"
+
+    // Wrong display unit dimension fails cleanly.
+    let bad_fmt: Result<str, ExprError> = try inch_len.format("deg", 2)
+    assert bad_fmt.is_err()
+    let bad_u: Result<str, ExprError> = try inch_len.format("furlong", 2)
+    assert bad_u.is_err()
+}

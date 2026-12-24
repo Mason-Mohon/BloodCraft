@@ -1,0 +1,212 @@
+/// Unit tests for `eval.blood` (constants, all math functions, dimensional checks, hostile inputs).
+namespace bc_expr
+
+priv fn assert_near(actual: f64, expected: f64, tol: f64) {
+    assert (actual - expected).abs() <= tol
+}
+
+priv fn assert_eval_err(src: str, env: Map<str, Quantity>) {
+    let res: Result<Quantity, ExprError> = try eval_str(src, env)
+    assert res.is_err()
+}
+
+test "eval builtin constants and variables" {
+    let env: Map<str, Quantity> = Map.new()
+    env.insert("wall", Quantity.length_mm(3.5))
+    env.insert("L", Quantity.length(2.0, .In))
+
+    assert_near(eval_scalar("PI", env)?, std.f64.PI, 1.0e-15)
+    assert_near(eval_scalar("pi", env)?, std.f64.PI, 1.0e-15)
+    assert_near(eval_scalar("TAU", env)?, std.f64.TAU, 1.0e-15)
+    assert_near(eval_scalar("tau", env)?, std.f64.TAU, 1.0e-15)
+    assert_near(eval_scalar("E", env)?, std.f64.E, 1.0e-15)
+    assert_near(eval_scalar("e", env)?, std.f64.E, 1.0e-15)
+    assert eval_scalar("true", env)? == 1.0
+    assert eval_scalar("false", env)? == 0.0
+
+    assert_near(eval_length_mm("L + 2 * wall", env)?, 50.8 + 7.0, 1.0e-12)
+}
+
+test "eval trigonometric and inverse trig functions with deg and rad" {
+    let env: Map<str, Quantity> = Map.new()
+
+    // Exact quarter turns
+    assert eval_scalar("sin(0 deg)", env)? == 0.0
+    assert eval_scalar("sin(90 deg)", env)? == 1.0
+    assert eval_scalar("cos(90 deg)", env)? == 0.0
+    assert eval_scalar("sin(180 deg)", env)? == 0.0
+    assert eval_scalar("cos(180 deg)", env)? == -1.0
+    assert eval_scalar("sin(270 deg)", env)? == -1.0
+    assert eval_scalar("tan(180 deg)", env)? == 0.0
+
+    // Angles in degrees, radians, and bare scalar radians
+    let half_sqrt2: f64 = std.f64.sqrt(2.0) / 2.0
+    assert_near(eval_scalar("sin(45 deg)", env)?, half_sqrt2, 1.0e-12)
+    assert_near(eval_scalar("cos(45 deg)", env)?, half_sqrt2, 1.0e-12)
+    assert_near(eval_scalar("sin(PI / 4)", env)?, half_sqrt2, 1.0e-12)
+    assert_near(eval_scalar("sin(rad(45))", env)?, half_sqrt2, 1.0e-12)
+    assert_near(eval_scalar("tan(45 deg)", env)?, 1.0, 1.0e-12)
+
+    // Inverse trig returns Angle in canonical radians
+    let a1: Quantity = eval_str("asin(1)", env)?
+    assert a1.dim == .Angle && (a1.value - std.f64.HALF_PI).abs() < 1.0e-12
+    assert_near(eval_scalar("deg(asin(1))", env)?, 90.0, 1.0e-12)
+    assert_near(eval_scalar("deg(acos(0))", env)?, 90.0, 1.0e-12)
+    assert_near(eval_scalar("deg(atan(1))", env)?, 45.0, 1.0e-12)
+    assert_near(eval_scalar("deg(atan2(10 mm, 10 mm))", env)?, 45.0, 1.0e-12)
+    // ULP snap near 1.0: `76.2 mm / 3 in`
+    assert_near(eval_scalar("deg(asin(76.2 mm / 3 in))", env)?, 90.0, 1.0e-12)
+
+    // deg and rad round-trips
+    assert_near(eval_scalar("deg(PI)", env)?, 180.0, 1.0e-12)
+    assert_near(eval_scalar("deg(rad(37))", env)?, 37.0, 1.0e-12)
+    assert_near(eval_angle_rad("rad(90 deg)", env)?, std.f64.HALF_PI, 1.0e-12)
+
+    // Domain and dimension errors
+    assert_eval_err("asin(1.5)", env)
+    assert_eval_err("acos(-1.5)", env)
+    assert_eval_err("sin(10 mm)", env)
+    assert_eval_err("atan2(10 mm, 5 deg)", env)
+    assert_eval_err("deg(10 mm)", env)
+    assert_eval_err("rad(10 mm)", env)
+}
+
+test "eval hyperbolic roots logs powers rounding clamping and hypot" {
+    let env: Map<str, Quantity> = Map.new()
+
+    // Hyperbolic
+    assert_near(eval_scalar("sinh(0)", env)?, 0.0, 1.0e-12)
+    assert_near(eval_scalar("cosh(0)", env)?, 1.0, 1.0e-12)
+    assert_near(eval_scalar("tanh(0)", env)?, 0.0, 1.0e-12)
+    assert_near(eval_scalar("asinh(sinh(1.2))", env)?, 1.2, 1.0e-11)
+    assert_near(eval_scalar("acosh(cosh(1.5))", env)?, 1.5, 1.0e-11)
+    assert_near(eval_scalar("atanh(tanh(0.4))", env)?, 0.4, 1.0e-11)
+
+    // Roots and powers with dimensional propagation
+    assert_near(eval_scalar("sqrt(9)", env)?, 3.0, 1.0e-12)
+    let side: Quantity = eval_str("sqrt(100 mm2)", env)?
+    assert side.dim == .Length && (side.value - 10.0).abs() < 1.0e-12
+    let cube_edge: Quantity = eval_str("cbrt(27000 mm3)", env)?
+    assert cube_edge.dim == .Length && (cube_edge.value - 30.0).abs() < 1.0e-11
+    assert_near(eval_scalar("cbrt(-8)", env)?, -2.0, 1.0e-12)
+    assert_near(eval_scalar("pow(2, 10)", env)?, 1024.0, 1.0e-12)
+    let vol: Quantity = eval_str("pow(10 mm, 3)", env)?
+    assert vol.dim == .Volume && (vol.value - 1000.0).abs() < 1.0e-12
+
+    // Exp and logs
+    assert_near(eval_scalar("exp(0)", env)?, 1.0, 1.0e-12)
+    assert_near(eval_scalar("ln(E)", env)?, 1.0, 1.0e-12)
+    assert_near(eval_scalar("log(1000)", env)?, 3.0, 1.0e-12)
+    assert_near(eval_scalar("log(8, 2)", env)?, 3.0, 1.0e-12)
+    assert_near(eval_scalar("log2(64)", env)?, 6.0, 1.0e-12)
+    assert_near(eval_scalar("log10(100)", env)?, 2.0, 1.0e-12)
+
+    // abs, sign, min, max, clamp, floor, ceil, round, trunc, hypot
+    let abs_len: Quantity = eval_str("abs(-12.5 mm)", env)?
+    assert abs_len.dim == .Length && (abs_len.value - 12.5).abs() < 1.0e-12
+    assert eval_scalar("sign(-42 mm)", env)? == -1.0
+    assert eval_scalar("sign(0)", env)? == 0.0
+    assert eval_scalar("sign(5)", env)? == 1.0
+    assert_near(eval_length_mm("min(30 mm, 1 in, 5 cm)", env)?, 25.4, 1.0e-12)
+    assert_near(eval_length_mm("max(30 mm, 1 in, 5 cm)", env)?, 50.0, 1.0e-12)
+    assert_near(eval_length_mm("clamp(120 mm, 10 mm, 100 mm)", env)?, 100.0, 1.0e-12)
+    assert_near(eval_length_mm("clamp(5 mm, 10 mm, 100 mm)", env)?, 10.0, 1.0e-12)
+    assert eval_scalar("floor(3 in / 1 in)", env)? == 3.0
+    assert eval_scalar("floor(2.9)", env)? == 2.0
+    assert eval_scalar("ceil(2.1)", env)? == 3.0
+    assert eval_scalar("round(2.6)", env)? == 3.0
+    assert eval_scalar("trunc(-2.9)", env)? == -2.0
+    let diag: Quantity = eval_str("hypot(30 mm, 40 mm)", env)?
+    assert diag.dim == .Length && (diag.value - 50.0).abs() < 1.0e-12
+
+    // SolidCraft comparison & mod helpers
+    assert eval_scalar("mod(10, 3)", env)? == 1.0
+    assert eval_scalar("lt(1, 2)", env)? == 1.0
+    assert eval_scalar("le(2, 2)", env)? == 1.0
+    assert eval_scalar("gt(3, 2)", env)? == 1.0
+    assert eval_scalar("ge(2, 3)", env)? == 0.0
+    assert eval_scalar("eq(0.1 + 0.2, 0.3)", env)? == 1.0
+    assert eval_scalar("ne(1, 2)", env)? == 1.0
+}
+
+test "eval short circuiting conditionals and logical operators" {
+    let env: Map<str, Quantity> = Map.new()
+    env.insert("x", Quantity.scalar(0.0))
+
+    // Untaken division-by-zero branches must NOT evaluate or fail.
+    assert eval_scalar("if(x != 0, 10 / x, 42)", env)? == 42.0
+    assert eval_scalar("x != 0 ? 10 / x : 99", env)? == 99.0
+    assert eval_scalar("false && (1 / 0 == 0)", env)? == 0.0
+    assert eval_scalar("true || (1 / 0 == 0)", env)? == 1.0
+    assert eval_scalar("0.1 + 0.2 == 0.3", env)? == 1.0
+    assert eval_scalar("3 in == 76.2 mm", env)? == 1.0
+    assert eval_scalar("1e-10 == 0", env)? == 0.0
+}
+
+test "eval typed wrappers enforce dimensions" {
+    let env: Map<str, Quantity> = Map.new()
+    assert_near(eval_length_mm("140", env)?, 140.0, 1.0e-12)
+    assert_near(eval_length_mm("2 in", env)?, 50.8, 1.0e-12)
+    assert_near(eval_angle_rad("45 deg", env)?, std.f64.PI / 4.0, 1.0e-12)
+    assert_near(eval_angle_rad("1.5", env)?, 1.5, 1.0e-12)
+    assert_near(eval_scalar("10 mm / 2 mm", env)?, 5.0, 1.0e-12)
+
+    let r1: Result<f64, ExprError> = try eval_length_mm("45 deg", env)
+    assert r1.is_err()
+    let r2: Result<f64, ExprError> = try eval_angle_rad("10 mm", env)
+    assert r2.is_err()
+    let r3: Result<f64, ExprError> = try eval_scalar("10 mm", env)
+    assert r3.is_err()
+}
+
+test "eval hostile inputs domain errors NaN Inf and flat chains" {
+    let env: Map<str, Quantity> = Map.new()
+    env.insert("bad_nan", Quantity.scalar(std.f64.NAN))
+    env.insert("bad_inf", Quantity.scalar(std.f64.INFINITY))
+
+    // Division and modulo by zero
+    assert_eval_err("10 / 0", env)
+    assert_eval_err("10 mm / 0 mm", env)
+    assert_eval_err("10 % 0", env)
+
+    // Unknown var and unknown function and arity errors
+    assert_eval_err("does_not_exist + 1", env)
+    assert_eval_err("unknown_fn(1, 2)", env)
+    assert_eval_err("sin(1, 2)", env)
+    assert_eval_err("min()", env)
+    assert_eval_err("clamp(5, 10, 1)", env)
+
+    // Dimensional errors
+    assert_eval_err("10 mm + 5 deg", env)
+    assert_eval_err("10 mm + 5", env)
+    assert_eval_err("10 mm * 5 deg", env)
+    assert_eval_err("10 mm < 5 kg", env)
+    assert_eval_err("sqrt(10 mm)", env)
+    assert_eval_err("cbrt(10 mm2)", env)
+    assert_eval_err("2 ^ (1 mm)", env)
+
+    // Math domain / NaN / Inf errors
+    assert_eval_err("sqrt(-1)", env)
+    assert_eval_err("ln(0)", env)
+    assert_eval_err("ln(-5)", env)
+    assert_eval_err("log(10, 1)", env)
+    assert_eval_err("acosh(0.5)", env)
+    assert_eval_err("atanh(1.0)", env)
+    assert_eval_err("pow(-2, 0.5)", env)
+    assert_eval_err("exp(1000)", env)
+    assert_eval_err("1e308 * 10", env)
+    assert_eval_err("bad_nan + 1", env)
+    assert_eval_err("bad_inf + 1", env)
+
+    // Invalid manually-constructed AST does not trap
+    let broken_ast: Expr = Expr { nodes: [], root: 99 }
+    let r_broken: Result<Quantity, ExprError> = try eval_expr(broken_ast, env)
+    assert r_broken.is_err()
+
+    // Flat 100-term sum succeeds cleanly without hitting depth limit
+    let long_sum: str = "1"
+    for _i in 1..100 {
+        long_sum.push("+1")
+    }
+    assert eval_scalar(long_sum, env)? == 100.0
+}

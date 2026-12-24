@@ -1,0 +1,161 @@
+namespace bc_geom
+
+test "line3 circle3 arc3 and helix3 geometry and transforms" {
+    let l = Line3.new(bc_math.Vec3.new(0.0, 0.0, 0.0), bc_math.Vec3.new(3.0, 4.0, 12.0))
+    assert bc_math.approx_f64(l.length(), 13.0, 1.0e-12)
+    let (_, cp, d) = l.closest_point(bc_math.Vec3.new(0.0, 0.0, 13.0))
+    assert d > 0.0 && bc_math.approx_f64(cp.dist(bc_math.Vec3.new(0.0, 0.0, 13.0)), d, 1.0e-12)
+
+    let pl = bc_math.Plane.from_origin_normal(
+        bc_math.Vec3.new(1.0, 2.0, 3.0),
+        bc_math.Vec3.new(1.0, 1.0, 1.0),
+    )
+    let c3 = Circle3.new(pl, 5.0)
+    assert bc_math.approx_f64(c3.length(), 10.0 * std.f64.PI, 1.0e-12)
+    let cb = c3.aabb()
+    for i in 0..=32u64 {
+        let p = c3.eval(i.to_f64() / 32.0)
+        assert bc_math.approx_f64(p.dist(pl.origin), 5.0, 1.0e-11)
+        assert cb.contains_point(p)
+    }
+
+    let arc = Arc3.new(bc_math.Plane.xy(), 2.0, 0.0, std.f64.HALF_PI)
+    assert bc_math.approx_f64(arc.length(), std.f64.PI, 1.0e-12)
+    assert arc.eval(1.0).approx_eq(bc_math.Vec3.new(0.0, 2.0, 0.0), 1.0e-12)
+
+    // Untapered helix exact length = turns * sqrt((2*pi*R)^2 + pitch^2)
+    let h = Helix3.new(bc_math.Plane.xy(), 3.0, 4.0, 2.5, 0.0)
+    let expected_len = 2.5 * std.f64.hypot(std.f64.TAU * 3.0, 4.0)
+    assert bc_math.approx_f64(h.length(), expected_len, 1.0e-10)
+    assert h.eval(1.0).approx_eq(bc_math.Vec3.new(-3.0, 0.0, 10.0), 1.0e-11)
+
+    // Tapered helix length exceeds untapered and matches derivative integral
+    let ht = Helix3.new(bc_math.Plane.xy(), 3.0, 4.0, 2.0, 0.2)
+    assert ht.length() > 2.0 * std.f64.hypot(std.f64.TAU * 3.0, 4.0)
+    let (t_h, pt_h, d_h) = ht.closest_point(ht.eval(0.42))
+    assert bc_math.approx_f64(t_h, 0.42, 1.0e-6)
+    assert d_h < 1.0e-8 && pt_h.approx_eq(ht.eval(0.42), 1.0e-7)
+}
+
+test "nurbs curve3 basis derivatives circle exactness fit and knot insertion" {
+    let pl = bc_math.Plane.from_origin_normal(
+        bc_math.Vec3.new(2.0, -3.0, 5.0),
+        bc_math.Vec3.new(0.0, 3.0, 4.0),
+    )
+    let r = 4.0
+    let nc = NurbsCurve3.circle(pl, r)
+
+    // Partition of unity for basis functions & zero sum for derivatives
+    let span = nc.find_span(0.33)
+    let bf = nc.basis_funs(span, 0.33)
+    let sum0: f64 = 0.0
+    for i in 0..bf.len() { sum0 += bf[i] }
+    assert bc_math.approx_f64(sum0, 1.0, 1.0e-12)
+
+    let ders = nc.ders_basis_funs(span, 0.33, 2)
+    let sum1: f64 = 0.0
+    let sum2: f64 = 0.0
+    for i in 0..ders[1].len() {
+        sum1 += ders[1][i]
+        sum2 += ders[2][i]
+    }
+    assert bc_math.approx_f64(sum1, 0.0, 1.0e-11)
+    assert bc_math.approx_f64(sum2, 0.0, 1.0e-11)
+
+    // Exact circle points, curvature = 1/R, inward principal normal, and exact arc length
+    for i in 0..=24u64 {
+        let t = i.to_f64() / 24.0
+        let pt = nc.eval(t)
+        assert bc_math.approx_f64(pt.dist(pl.origin), r, 1.0e-11)
+        assert bc_math.approx_f64(nc.curvature(t), 1.0 / r, 1.0e-9)
+        let inward = pl.origin.sub(pt).normalize()
+        assert nc.normal(t).approx_eq(inward, 1.0e-8)
+    }
+    assert bc_math.approx_f64(nc.arc_length(32), std.f64.TAU * r, 1.0e-8)
+
+    // Knot insertion preserves exact 3D curve
+    let ins = nc.knot_insert(0.15).knot_insert(0.82)
+    assert ins.ctrl.len() == nc.ctrl.len() + 2
+    for i in 0..=20u64 {
+        let t = i.to_f64() / 20.0
+        assert nc.eval(t).approx_eq(ins.eval(t), 1.0e-11)
+    }
+
+    // Global cubic B-spline interpolation through 6 3D points
+    let pts = [
+        bc_math.Vec3.new(0.0, 0.0, 0.0),
+        bc_math.Vec3.new(1.0, 2.0, 1.0),
+        bc_math.Vec3.new(3.0, 2.5, 2.0),
+        bc_math.Vec3.new(5.0, 1.0, 3.5),
+        bc_math.Vec3.new(7.0, -1.0, 4.0),
+        bc_math.Vec3.new(9.0, 0.5, 6.0),
+    ]
+    let fit = NurbsCurve3.from_points_fit(pts, 3)?
+    assert fit.eval(0.0).approx_eq(pts[0], 1.0e-10)
+    assert fit.eval(1.0).approx_eq(pts[5], 1.0e-10)
+    for i in 0..pts.len() {
+        let tc = fit.closest_param(pts[i])
+        assert fit.eval(tc).dist(pts[i]) < 1.0e-9
+    }
+
+    // Non-uniform scale transform on Curve3D.Circle promotes to exact NURBS ellipse
+    let c3d: Curve3D = .Circle(Circle3.new(bc_math.Plane.xy(), 2.0))
+    let stretched = c3d.transform(bc_math.Mat4.scale(bc_math.Vec3.new(3.0, 1.5, 1.0)))
+    assert stretched is .Nurbs(_)
+    assert stretched.eval(0.0).approx_eq(bc_math.Vec3.new(6.0, 0.0, 0.0), 1.0e-11)
+    assert stretched.eval(0.25).approx_eq(bc_math.Vec3.new(0.0, 3.0, 0.0), 1.0e-11)
+}
+
+test "bishop parallel transport frames along inflection curve and helix" {
+    // S-curve with inflection point where Frenet frames would flip 180 degrees
+    let s_pts = [
+        bc_math.Vec3.new(0.0, 0.0, 0.0),
+        bc_math.Vec3.new(2.0, 2.0, 0.5),
+        bc_math.Vec3.new(4.0, 0.0, 1.0),
+        bc_math.Vec3.new(6.0, -2.0, 1.5),
+        bc_math.Vec3.new(8.0, 0.0, 2.0),
+    ]
+    let s_curve: Curve3D = .Nurbs(NurbsCurve3.from_points_fit(s_pts, 3)?)
+    let frames = compute_frames(s_curve, 41)
+    assert frames.len() == 41
+
+    for i in 0..frames.len() {
+        let f = frames[i]
+        assert bc_math.approx_f64(f.x_axis.len(), 1.0, 1.0e-11)
+        assert bc_math.approx_f64(f.y_axis.len(), 1.0, 1.0e-11)
+        assert bc_math.approx_f64(f.normal.len(), 1.0, 1.0e-11)
+        assert bc_math.approx_f64(f.x_axis.dot(f.y_axis), 0.0, 1.0e-11)
+        assert bc_math.approx_f64(f.x_axis.dot(f.normal), 0.0, 1.0e-11)
+        assert f.x_axis.cross(f.y_axis).approx_eq(f.normal, 1.0e-11)
+        if i > 0 {
+            // Smooth rotation-minimizing transport: no flip across inflection point!
+            assert frames[i - 1].x_axis.dot(f.x_axis) > 0.95
+        }
+    }
+}
+
+test "clamped uniform knots curve3d unified dispatch and helix bishop frames" {
+    let ks = NurbsCurve3.clamped_uniform_knots(6, 3)
+    assert ks.len() == 10
+    assert bc_math.approx_f64(ks[0], 0.0, 1.0e-12)
+    assert bc_math.approx_f64(ks[3], 0.0, 1.0e-12)
+    assert bc_math.approx_f64(ks[6], 1.0, 1.0e-12)
+    assert bc_math.approx_f64(ks[9], 1.0, 1.0e-12)
+
+    let tr = bc_math.Mat4.translation(bc_math.Vec3.new(10.0, -5.0, 2.0))
+    let c_line: Curve3D = .Line(Line3.new(bc_math.Vec3.zero(), bc_math.Vec3.new(0.0, 0.0, 5.0)))
+    let c_arc: Curve3D = .Arc(Arc3.new(bc_math.Plane.xy(), 3.0, 0.0, std.f64.PI))
+    let c_helix: Curve3D = .Helix(Helix3.new(bc_math.Plane.xy(), 2.0, 3.0, 1.0, 0.0))
+
+    assert c_line.transform(tr).eval(0.0).approx_eq(bc_math.Vec3.new(10.0, -5.0, 2.0), 1.0e-12)
+    assert bc_math.approx_f64(c_arc.transform(tr).length(), 3.0 * std.f64.PI, 1.0e-11)
+    assert c_helix.tessellate(1.0e-2).len() > 16
+
+    let h_frames = compute_frames(c_helix, 25)
+    assert h_frames.len() == 25
+    assert h_frames[0].origin.approx_eq(c_helix.eval(0.0), 1.0e-12)
+    assert h_frames[24].origin.approx_eq(c_helix.eval(1.0), 1.0e-12)
+    for i in 0..h_frames.len() {
+        assert h_frames[i].x_axis.cross(h_frames[i].y_axis).approx_eq(h_frames[i].normal, 1.0e-11)
+    }
+}

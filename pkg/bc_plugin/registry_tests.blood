@@ -1,0 +1,124 @@
+/// Plugin registry install, approval, enablement, and sandboxed command runs.
+namespace bc_plugin
+
+priv fn box_manifest() -> PluginManifest fails { PluginError } {
+    parse_manifest("{\"id\":\"hello-box\",\"name\":\"Hello Box\",\"version\":\"1.0.0\",\"entry_wasm\":\"plugin.wasm\",\"capabilities\":[\"register_command\",\"write_design\"],\"commands\":[{\"id\":\"hello-box.make\",\"title\":\"Make Box\",\"description\":\"emit a box\",\"input_schema\":\"{}\"}]}")?
+}
+
+test "install approve enable and run host command" {
+    let reg = PluginRegistry.new()
+    PluginRegistry.install(mut reg, box_manifest(), module_host_emit())?
+    assert PluginRegistry.len(reg) == 1
+    let caps: Vec<PluginCapability> = []
+    caps.push(.RegisterCommand)
+    caps.push(.WriteDesign)
+    PluginRegistry.approve(mut reg, "hello-box", caps)?
+    PluginRegistry.enable(mut reg, "hello-box")?
+    let result = PluginRegistry.run_command(mut reg, "hello-box", "hello-box.make", [], ResourceLimits.standard())?
+    assert result.emitted_commands.len() == 1
+    assert result.emitted_commands[0] == "{\"op\":\"box\"}"
+    assert result.fuel_used > 0
+    let snap = PluginRegistry.inspect(reg, "hello-box")
+    assert snap is .Some
+}
+
+test "run refuses a disabled plugin" {
+    let reg = PluginRegistry.new()
+    PluginRegistry.install(mut reg, box_manifest(), module_host_emit())?
+    let caps: Vec<PluginCapability> = []
+    caps.push(.RegisterCommand)
+    caps.push(.WriteDesign)
+    PluginRegistry.approve(mut reg, "hello-box", caps)?
+    try {
+        let _ = PluginRegistry.run_command(mut reg, "hello-box", "hello-box.make", [], ResourceLimits.standard())?
+        assert false
+    } catch {
+        PluginError { code, message: _, fix_hint: _ } => {
+            assert code == "disabled"
+        }
+    }
+}
+
+test "run refuses missing capability grant" {
+    let reg = PluginRegistry.new()
+    PluginRegistry.install(mut reg, box_manifest(), module_host_emit())?
+    let caps: Vec<PluginCapability> = []
+    caps.push(.RegisterCommand)
+    PluginRegistry.approve(mut reg, "hello-box", caps)?
+    PluginRegistry.enable(mut reg, "hello-box")?
+    try {
+        let _ = PluginRegistry.run_command(mut reg, "hello-box", "hello-box.make", [], ResourceLimits.standard())?
+        assert false
+    } catch {
+        PluginError { code, message: _, fix_hint: _ } => {
+            assert code == "missing_grant"
+        }
+    }
+}
+
+test "enable refuses unapproved plugin" {
+    let reg = PluginRegistry.new()
+    PluginRegistry.install(mut reg, box_manifest(), module_host_emit())?
+    try {
+        PluginRegistry.enable(mut reg, "hello-box")?
+        assert false
+    } catch {
+        PluginError { code, message: _, fix_hint: _ } => {
+            assert code == "not_approved"
+        }
+    }
+}
+
+test "duplicate install is refused" {
+    let reg = PluginRegistry.new()
+    PluginRegistry.install(mut reg, box_manifest(), module_host_emit())?
+    try {
+        PluginRegistry.install(mut reg, box_manifest(), module_host_emit())?
+        assert false
+    } catch {
+        PluginError { code, message: _, fix_hint: _ } => {
+            assert code == "duplicate_plugin"
+        }
+    }
+}
+
+test "uninstall removes the plugin" {
+    let reg = PluginRegistry.new()
+    PluginRegistry.install(mut reg, box_manifest(), module_const_add())?
+    PluginRegistry.uninstall(mut reg, "hello-box")?
+    assert PluginRegistry.len(reg) == 0
+    assert PluginRegistry.inspect(reg, "hello-box") is .None
+}
+
+test "install refuses invalid wasm" {
+    let reg = PluginRegistry.new()
+    let junk: Vec<u8> = []
+    junk.push(0u8)
+    try {
+        PluginRegistry.install(mut reg, box_manifest(), junk)?
+        assert false
+    } catch {
+        PluginError { code, message: _, fix_hint: _ } => {
+            assert code == "truncated" || code == "bad_magic"
+        }
+    }
+}
+
+test "disable after enable blocks the next run" {
+    let reg = PluginRegistry.new()
+    PluginRegistry.install(mut reg, box_manifest(), module_const_add())?
+    let caps: Vec<PluginCapability> = []
+    caps.push(.RegisterCommand)
+    caps.push(.WriteDesign)
+    PluginRegistry.approve(mut reg, "hello-box", caps)?
+    PluginRegistry.enable(mut reg, "hello-box")?
+    PluginRegistry.disable(mut reg, "hello-box")?
+    try {
+        let _ = PluginRegistry.run_command(mut reg, "hello-box", "hello-box.make", [], ResourceLimits.standard())?
+        assert false
+    } catch {
+        PluginError { code, message: _, fix_hint: _ } => {
+            assert code == "disabled"
+        }
+    }
+}

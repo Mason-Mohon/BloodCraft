@@ -1,0 +1,300 @@
+namespace bc_standards
+
+// Sections use a centred bounding box in mm. Outer loops run CCW, voids
+// clockwise, with the first vertex repeated. Ix and Iy are centroidal.
+// Catalog lookup builds only the selected geometry. Parametric constructors
+// return None when the dimensions cannot enclose a positive section.
+
+@derive(Copy, Eq, Show)
+pub enum ProfileFamily {
+    SquareTube, RectTube, RoundPipe, IBeam, HBeam, CChannel, EqualAngle,
+    UnequalAngle, FlatBar, RoundBar, TSection, Extrusion2020,
+}
+
+pub struct StructuralProfile {
+    pub id: str,
+    pub family: ProfileFamily,
+    pub standard: str,
+    pub width_mm: f64,
+    pub height_mm: f64,
+    pub thickness_mm: f64,
+    pub web_thickness_mm: f64,
+    pub area_mm2: f64,
+    pub mass_kg_per_m: f64,
+    pub ix_mm4: f64,
+    pub iy_mm4: f64,
+    pub outer_loop: Vec<(f64, f64)>,
+    pub inner_loop: Vec<(f64, f64)>,
+}
+
+priv struct Section {
+    priv id: str = "Custom",
+    priv key: str = "",
+    priv family: ProfileFamily,
+    priv standard: str = "Parametric",
+    priv w: f64,
+    priv h: f64,
+    priv t: f64,
+    priv web: f64,
+    priv root: f64 = 0.0,
+    priv toe: f64 = 0.0,
+    priv slope: f64 = 0.0,
+}
+
+/// Sharp-corner hollow stock, width along X and height along Y.
+pub fn make_rect_tube(width: f64, height: f64, wall: f64) -> Option<StructuralProfile> {
+    let f: ProfileFamily = if width == height { .SquareTube } else { .RectTube }
+    build_section(Section { family: f, w: width, h: height, t: wall, web: wall })
+}
+
+/// Outside diameter and radial wall thickness.
+pub fn make_round_pipe(diameter: f64, wall: f64) -> Option<StructuralProfile> {
+    build_section(Section { family: .RoundPipe, w: diameter, h: diameter, t: wall, web: wall })
+}
+
+pub fn make_i_beam(width: f64, height: f64, web: f64, flange: f64) -> Option<StructuralProfile> {
+    build_section(Section { family: .IBeam, w: width, h: height, t: flange, web })
+}
+
+/// The web runs along the left edge. The mouth faces +X.
+pub fn make_c_channel(width: f64, height: f64, web: f64, flange: f64) -> Option<StructuralProfile> {
+    build_section(Section { family: .CChannel, w: width, h: height, t: flange, web })
+}
+
+/// The heel is at the lower left.
+pub fn make_angle(width: f64, height: f64, thickness: f64) -> Option<StructuralProfile> {
+    let f: ProfileFamily = if width == height { .EqualAngle } else { .UnequalAngle }
+    build_section(Section { family: f, w: width, h: height, t: thickness, web: thickness })
+}
+
+pub fn make_flat_bar(width: f64, thickness: f64) -> Option<StructuralProfile> {
+    build_section(Section { family: .FlatBar, w: width, h: thickness, t: thickness, web: thickness })
+}
+
+pub fn make_round_bar(diameter: f64) -> Option<StructuralProfile> {
+    build_section(Section { family: .RoundBar, w: diameter, h: diameter, t: diameter, web: diameter })
+}
+
+pub fn make_t_section(width: f64, height: f64, web: f64, flange: f64) -> Option<StructuralProfile> {
+    build_section(Section { family: .TSection, w: width, h: height, t: flange, web })
+}
+
+priv fn fits(s: Section) -> bool {
+    for d in [s.w, s.h, s.t, s.web] {
+        if !(d > 0.0 && std.f64.is_finite(d)) { return false }
+    }
+    match s.family {
+        .RoundPipe | .RectTube | .SquareTube => 2.0 * s.t < std.f64.min(s.w, s.h),
+        .IBeam | .HBeam | .CChannel => s.web < s.w && 2.0 * s.t < s.h,
+        .EqualAngle | .UnequalAngle | .TSection => s.web < s.w && s.t < s.h,
+        .RoundBar | .FlatBar | .Extrusion2020 => true,
+    }
+}
+
+// Signed integrals about the origin. Reversing a loop subtracts its material.
+@derive(Copy)
+priv struct Moments {
+    priv area: f64 = 0.0,
+    priv x: f64 = 0.0,
+    priv y: f64 = 0.0,
+    priv xx: f64 = 0.0,
+    priv yy: f64 = 0.0,
+}
+
+priv fn edge(mut m: Moments, a: (f64, f64), b: (f64, f64)) {
+    let (x, y) = a
+    let (u, v) = b
+    let area = (x * v - y * u) * 0.5
+    m.area += area
+    m.x += area * (x + u) / 3.0
+    m.y += area * (y + v) / 3.0
+    m.xx += area * (x * x + x * u + u * u) / 6.0
+    m.yy += area * (y * y + y * v + v * v) / 6.0
+}
+
+// Add the circular segment between a chord and the true arc. Integrate
+// the sector minus its triangle in axes aligned with the arc bisector,
+// then rotate and translate. Section properties do not depend on sampling.
+priv fn segment(mut m: Moments, x: f64, y: f64, r: f64, mid: f64, sweep: f64) {
+    let rr = r * r
+    let sine = std.f64.sin(sweep)
+    let tri = rr * sine * 0.5
+    let area = rr * 0.5 * (sweep - sine)
+    let a = std.f64.sin(sweep * 0.5)
+    let q = (2.0 / 3.0) * rr * r * a * a * a
+    let axial = rr * (rr * (sweep + sine) / 8.0 - tri * (1.0 - a * a) / 2.0)
+    let transverse = rr * (rr * (sweep - sine) / 8.0 - tri * a * a / 6.0)
+    let c = std.f64.cos(mid)
+    let s = std.f64.sin(mid)
+    m.area += area
+    m.x += area * x + q * c
+    m.y += area * y + q * s
+    m.xx += axial * c * c + transverse * s * s + 2.0 * x * q * c + area * x * x
+    m.yy += axial * s * s + transverse * c * c + 2.0 * y * q * s + area * y * y
+}
+
+priv fn circle(mut m: Moments, radius: f64, sign: f64) -> Vec<(f64, f64)> {
+    let area = sign * std.f64.PI * radius * radius
+    m.area += area
+    m.xx += area * radius * radius / 4.0
+    m.yy += area * radius * radius / 4.0
+    let points = Vec.with_capacity<(f64, f64)>(257)
+    for i in 0..256 {
+        points.push(polar(radius, sign * std.f64.TAU * i.to_f64() / 256.0))
+    }
+    points.push((radius, 0.0))
+    points
+}
+
+// Each vertex names its tangent fillet radius. Concave roots turn
+// clockwise, so the same construction handles heels, toes and voids.
+priv fn contour(mut m: Moments, vertices: Vec<(f64, f64, f64)>) -> Vec<(f64, f64)> {
+    let n = vertices.len()
+    let points = Vec.with_capacity<(f64, f64)>(n + 1)
+    for i in 0..n {
+        let (x, y, r) = vertices[i]
+        let (px, py, _) = vertices[(i + n - 1) % n]
+        let (nx, ny, _) = vertices[(i + 1) % n]
+        let before = points.len()
+        let start = (x, y)
+        let finish = (x, y)
+        if r > 0.0 {
+            let heading = std.f64.atan2(y - py, x - px)
+            let delta = std.f64.atan2(ny - y, nx - x) - heading
+            let turn = std.f64.atan2(std.f64.sin(delta), std.f64.cos(delta))
+            let radial = heading - std.f64.copysign(std.f64.HALF_PI, turn)
+            let offset = r * std.f64.abs(std.f64.tan(0.5 * turn))
+            let cx = x - offset * std.f64.cos(heading) - r * std.f64.cos(radial)
+            let cy = y - offset * std.f64.sin(heading) - r * std.f64.sin(radial)
+            for j in 0..=32 {
+                let (dx, dy) = polar(r, radial + turn * j.to_f64() / 32.0)
+                finish = (cx + dx, cy + dy)
+                if j == 0 { start = finish }
+                if j < 32 { points.push(finish) }
+            }
+            segment(mut m, cx, cy, r, radial + 0.5 * turn, turn)
+            edge(mut m, start, finish)
+        }
+        if i > 0 { edge(mut m, points[before - 1], start) }
+        points.push(finish)
+    }
+    edge(mut m, points[points.len() - 1], points[0])
+    let first = points[0]
+    points.push(first)
+    points
+}
+
+// Generic four-slot extrusion with a central tapping bore. Lip, slot
+// opening, chamber and hub dimensions vary by series. Die-specific
+// corner lightening pockets are outside the single-void section model.
+priv fn extrusion(mut m: Moments, s: Section) -> Vec<(f64, f64)> {
+    let a = s.w / 2.0
+    let slot = s.web / 2.0
+    let pocket = a * 0.56
+    let hub = a * 0.39
+    let face: [(f64, f64); 11] = [
+        (-a, -a), (-slot, -a), (-slot, s.t - a), (-pocket, s.t - a),
+        (-pocket, -0.66 * a), (-0.29 * a, -hub), (0.29 * a, -hub),
+        (pocket, -0.66 * a), (pocket, s.t - a), (slot, s.t - a), (slot, -a),
+    ]
+    let vertices: Vec<(f64, f64, f64)> = []
+    for i in 0..4 {
+        for p in face {
+            let (x, y) = p
+            vertices.push(match i {
+                0 => (x, y, 0.0),
+                1 => (-y, x, 0.0),
+                2 => (-x, -y, 0.0),
+                _ => (y, -x, 0.0),
+            })
+        }
+    }
+    contour(mut m, vertices)
+}
+
+priv fn perimeter(mut m: Moments, s: Section) -> Vec<(f64, f64)> {
+    let x = s.w / 2.0
+    let y = s.h / 2.0
+    let b = s.web / 2.0
+    let a = y - s.t
+    let r = s.root
+    let q = s.toe
+    match s.family {
+        .RoundPipe | .RoundBar => circle(mut m, x, 1.0),
+        .RectTube | .SquareTube | .FlatBar => contour(mut m, [
+            (-x, -y, r), (x, -y, r), (x, y, r), (-x, y, r),
+        ]),
+        .IBeam | .HBeam => contour(mut m, [
+            (-x, -y, 0.0), (x, -y, 0.0), (x, -a, 0.0), (b, -a, r),
+            (b, a, r), (x, a, 0.0), (x, y, 0.0), (-x, y, 0.0),
+            (-x, a, 0.0), (-b, a, r), (-b, -a, r), (-x, -a, 0.0),
+        ]),
+        .CChannel => {
+            let web = s.web - x
+            let dy = (x - web) * s.slope / 2.0
+            contour(mut m, [
+                (-x, -y, 0.0), (x, -y, 0.0), (x, -a - dy, q), (web, dy - a, r),
+                (web, a - dy, r), (x, a + dy, q), (x, y, 0.0), (-x, y, 0.0),
+            ])
+        },
+        .EqualAngle | .UnequalAngle => contour(mut m, [
+            (-x, -y, 0.0), (x, -y, 0.0), (x, -a, q), (s.t - x, -a, r),
+            (s.t - x, y, q), (-x, y, 0.0),
+        ]),
+        .TSection => contour(mut m, [
+            (-b, -y, 0.0), (b, -y, 0.0), (b, a, r), (x, a, 0.0),
+            (x, y, 0.0), (-x, y, 0.0), (-x, a, 0.0), (-b, a, r),
+        ]),
+        .Extrusion2020 => extrusion(mut m, s),
+    }
+}
+
+priv fn build_section(s: Section) -> Option<StructuralProfile> {
+    if !fits(s) { return .None }
+    let m = Moments {}
+    let outer_loop = perimeter(mut m, s)
+    let inner_loop: Vec<(f64, f64)> = match s.family {
+        .SquareTube | .RectTube => {
+            let x = s.w / 2.0 - s.t
+            let y = s.h / 2.0 - s.t
+            let r = s.toe
+            contour(mut m, [(-x, -y, r), (-x, y, r), (x, y, r), (x, -y, r)])
+        },
+        .RoundPipe => circle(mut m, s.w / 2.0 - s.t, -1.0),
+        .Extrusion2020 => circle(mut m, s.root, -1.0),
+        _ => [],
+    }
+    let ix = m.yy - m.y * m.y / m.area
+    let iy = m.xx - m.x * m.x / m.area
+    if !(m.area > 0.0 && ix > 0.0 && iy > 0.0 && std.f64.is_finite(ix) && std.f64.is_finite(iy)) { return .None }
+    let density = if s.family == .Extrusion2020 { 2700.0 } else { 7850.0 }
+    .Some(StructuralProfile {
+        id: s.id.clone(), family: s.family, standard: s.standard.clone(),
+        width_mm: s.w, height_mm: s.h, thickness_mm: s.t, web_thickness_mm: s.web,
+        area_mm2: m.area, mass_kg_per_m: m.area * density / 1000000.0,
+        ix_mm4: ix, iy_mm4: iy, outer_loop, inner_loop,
+    })
+}
+
+/// Stable catalog identifiers, including depth-first RHS designations.
+pub fn list_profiles() -> Vec<str> {
+    let names = Vec.with_capacity<str>(SECTIONS.len())
+    for s in SECTIONS { names.push(s.id.clone()) }
+    names
+}
+
+/// Accept compact IDs or spaced designations with x, × or * between sizes.
+pub fn lookup_profile(id: str) -> Option<StructuralProfile> {
+    if id.len() > 64 { return .None }
+    let key = std.text.ascii_lower_str(id).replace(" ", "").replace("×", "x").replace("*", "x")
+    key = match key {
+        "extrusion2020" | "t-slot2020" => "2020",
+        "extrusion3030" | "t-slot3030" => "3030",
+        "extrusion4040" | "t-slot4040" => "4040",
+        _ => key,
+    }
+    for s in SECTIONS {
+        if std.text.eq_ignore_ascii_case(s.key, key) { return build_section(s) }
+    }
+    .None
+}

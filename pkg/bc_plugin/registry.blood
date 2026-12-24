@@ -1,0 +1,201 @@
+/// Installed-plugin registry: approval grants, enablement, inspection, and sandboxed runs.
+///
+/// Installing a package stores bytes and a validated manifest. It does not grant
+/// capabilities and does not run Wasm. `run_command` decodes, instantiates, and
+/// calls the matching export under the supplied resource limits.
+namespace bc_plugin
+
+/// One installed plugin and the host's approval state for it.
+pub struct InstalledPlugin {
+    pub manifest: PluginManifest
+    pub wasm: Vec<u8>
+    pub enabled: bool
+    pub approved: bool
+    pub granted: Vec<PluginCapability>
+}
+
+/// Registry of installed plugins. The host is the only authority that approves grants.
+pub struct PluginRegistry {
+    priv plugins: Vec<InstalledPlugin>
+}
+
+/// Result of a successful plugin command: Wasm results, CAD commands, logs, and fuel.
+pub struct PluginRunResult {
+    pub values: Vec<WasmVal>
+    pub emitted_commands: Vec<str>
+    pub logs: Vec<str>
+    pub fuel_used: u64
+}
+
+/// Empty registry.
+pub fn PluginRegistry.new() -> PluginRegistry {
+    PluginRegistry { plugins: [] }
+}
+
+priv fn find_index(reg: PluginRegistry, id: str) -> Option<u64> {
+    for i in 0..reg.plugins.len() {
+        if reg.plugins[i].manifest.id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn missing(id: str) -> PluginError {
+    plugin_err("unknown_plugin", "plugin '${id}' is not installed", "install the plugin before approving or running it")
+}
+
+/// Validates `manifest`, decodes `wasm` once, and stores the package disabled until approval.
+pub fn PluginRegistry.install(mut reg: PluginRegistry, manifest: PluginManifest, wasm: Vec<u8>) fails { PluginError } {
+    let errs = validate_manifest(manifest)
+    if errs.len() > 0 {
+        fail errs[0].clone()
+    }
+    if find_index(reg, manifest.id) is .Some(_) {
+        fail plugin_err("duplicate_plugin", "plugin '${manifest.id}' is already installed", "uninstall it before installing again")
+    }
+    let _mod = decode_module(wasm.view_of())?
+    let granted: Vec<PluginCapability> = []
+    reg.plugins.push(InstalledPlugin {
+        manifest: PluginManifest {
+            id: manifest.id.clone(),
+            name: manifest.name.clone(),
+            version: manifest.version.clone(),
+            description: manifest.description.clone(),
+            author: manifest.author.clone(),
+            entry_wasm: manifest.entry_wasm.clone(),
+            capabilities: manifest.capabilities.clone(),
+            commands: manifest.commands.clone(),
+            importers: manifest.importers.clone(),
+            themes: manifest.themes.clone(),
+        },
+        wasm: wasm.clone(),
+        enabled: false,
+        approved: false,
+        granted: move granted,
+    })
+}
+
+/// Removes the plugin named `id`.
+pub fn PluginRegistry.uninstall(mut reg: PluginRegistry, id: str) fails { PluginError } {
+    let .Some(i) = find_index(reg, id) else {
+        fail missing(id)
+    }
+    let _ = try {
+        reg.plugins.remove(i)?
+    } catch {
+        std.NotFound {} => fail missing(id)
+    }
+}
+
+/// Records that the user granted `caps`. Grants never include net.
+pub fn PluginRegistry.approve(mut reg: PluginRegistry, id: str, caps: Vec<PluginCapability>) fails { PluginError } {
+    let .Some(i) = find_index(reg, id) else {
+        fail missing(id)
+    }
+    let granted: Vec<PluginCapability> = []
+    for c in caps {
+        granted.push(c)
+    }
+    reg.plugins[i].granted = move granted
+    reg.plugins[i].approved = true
+}
+
+/// Enables an approved plugin so `run_command` will execute it.
+pub fn PluginRegistry.enable(mut reg: PluginRegistry, id: str) fails { PluginError } {
+    let .Some(i) = find_index(reg, id) else {
+        fail missing(id)
+    }
+    if !reg.plugins[i].approved {
+        fail plugin_err("not_approved", "plugin '${id}' is not approved", "approve requested capabilities before enabling")
+    }
+    reg.plugins[i].enabled = true
+}
+
+/// Disables `id` without uninstalling it.
+pub fn PluginRegistry.disable(mut reg: PluginRegistry, id: str) fails { PluginError } {
+    let .Some(i) = find_index(reg, id) else {
+        fail missing(id)
+    }
+    reg.plugins[i].enabled = false
+}
+
+/// Snapshot of an installed plugin, or none if `id` is unknown.
+pub fn PluginRegistry.inspect(reg: PluginRegistry, id: str) -> Option<InstalledPlugin> {
+    let .Some(i) = find_index(reg, id) else {
+        return .None
+    }
+    .Some(reg.plugins[i].clone())
+}
+
+/// Number of installed plugins.
+pub fn PluginRegistry.len(reg: PluginRegistry) -> u64 {
+    reg.plugins.len()
+}
+
+priv fn has_cap(granted: Vec<PluginCapability>, want: PluginCapability) -> bool {
+    for c in granted {
+        if c == want {
+            return true
+        }
+    }
+    false
+}
+
+priv fn command_export(plugin: InstalledPlugin, command_id: str) -> str fails { PluginError } {
+    let found = false
+    for cmd in plugin.manifest.commands {
+        if cmd.id == command_id {
+            found = true
+        }
+    }
+    if !found && plugin.manifest.commands.len() > 0 {
+        fail plugin_err("unknown_command", "command '${command_id}' is not in the manifest", "register the command id in the plugin manifest")
+    }
+    command_id.clone()
+}
+
+/// Runs `command_id` of plugin `id` under `limits`.
+///
+/// The guest export is `command_id` when present, otherwise `run`.
+/// Returns Wasm results plus emitted CAD command JSON, log lines, and fuel used.
+pub fn PluginRegistry.run_command(
+    mut reg: PluginRegistry,
+    id: str,
+    command_id: str,
+    args: Vec<WasmVal>,
+    limits: ResourceLimits,
+) -> PluginRunResult fails { PluginError } {
+    let .Some(i) = find_index(reg, id) else {
+        fail missing(id)
+    }
+    if !reg.plugins[i].approved {
+        fail plugin_err("not_approved", "plugin '${id}' is not approved", "approve the plugin before running it")
+    }
+    if !reg.plugins[i].enabled {
+        fail plugin_err("disabled", "plugin '${id}' is disabled", "enable the plugin before running it")
+    }
+    for cap in reg.plugins[i].manifest.capabilities {
+        if !has_cap(reg.plugins[i].granted, cap) {
+            fail plugin_err(
+                "missing_grant",
+                "plugin '${id}' requested a capability that was not granted",
+                "approve every capability listed in the manifest",
+            )
+        }
+    }
+    let _ = command_export(reg.plugins[i], command_id)?
+    let module = decode_module(reg.plugins[i].wasm.view_of())?
+    let inst = WasmInstance.instantiate(module, limits)?
+    let export_name: str = command_id.clone()
+    if !WasmInstance.has_export(inst, export_name) {
+        export_name = "run"
+    }
+    let values = WasmInstance.call(mut inst, export_name, args)?
+    PluginRunResult {
+        values: move values,
+        emitted_commands: WasmInstance.emitted_commands(inst),
+        logs: WasmInstance.logs(inst),
+        fuel_used: WasmInstance.fuel_consumed(inst),
+    }
+}

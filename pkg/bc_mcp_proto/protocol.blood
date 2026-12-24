@@ -1,0 +1,844 @@
+/// Pure-Blood Model Context Protocol (MCP) and JSON-RPC 2.0 types, parser, and formatters.
+namespace bc_mcp_proto
+
+/// JSON-RPC 2.0 Parse error (`-32700`).
+pub const ERR_PARSE_ERROR: i64 = -32700
+
+/// JSON-RPC 2.0 Invalid Request (`-32600`).
+pub const ERR_INVALID_REQUEST: i64 = -32600
+
+/// JSON-RPC 2.0 Method not found (`-32601`).
+pub const ERR_METHOD_NOT_FOUND: i64 = -32601
+
+/// JSON-RPC 2.0 Invalid params (`-32602`).
+pub const ERR_INVALID_PARAMS: i64 = -32602
+
+/// JSON-RPC 2.0 Internal error (`-32603`).
+pub const ERR_INTERNAL_ERROR: i64 = -32603
+
+/// Default MCP protocol revision advertised when `ServerInfo.protocol_version` is empty.
+pub const DEFAULT_PROTOCOL_VERSION: str = "2025-11-25"
+
+/// Typed JSON-RPC 2.0 / MCP error carrying a standard numeric error code and message.
+@derive(Eq, Show)
+pub struct McpError {
+    pub code: i64
+    pub message: str
+}
+
+/// Constructs an `McpError` with explicit `code` and `message`.
+pub fn McpError.new(code: i64, message: str) -> McpError {
+    McpError { code, message: message.clone() }
+}
+
+/// Constructs a `-32700` Parse error.
+pub fn McpError.parse_error(message: str) -> McpError {
+    McpError { code: ERR_PARSE_ERROR, message: message.clone() }
+}
+
+/// Constructs a `-32600` Invalid Request error.
+pub fn McpError.invalid_request(message: str) -> McpError {
+    McpError { code: ERR_INVALID_REQUEST, message: message.clone() }
+}
+
+/// Constructs a `-32601` Method not found error.
+pub fn McpError.method_not_found(message: str) -> McpError {
+    McpError { code: ERR_METHOD_NOT_FOUND, message: message.clone() }
+}
+
+/// Constructs a `-32602` Invalid params error.
+pub fn McpError.invalid_params(message: str) -> McpError {
+    McpError { code: ERR_INVALID_PARAMS, message: message.clone() }
+}
+
+/// Constructs a `-32603` Internal error.
+pub fn McpError.internal_error(message: str) -> McpError {
+    McpError { code: ERR_INTERNAL_ERROR, message: message.clone() }
+}
+
+/// JSON-RPC 2.0 request identifier (`integer`, `string`, or `null`).
+@derive(Eq, Show)
+pub enum RequestId {
+    Int(i64)
+    Str(str)
+    Null
+}
+
+/// Metadata and JSON Schema definition for one MCP tool exposed by `tools/list`.
+@derive(Eq, Show)
+pub struct ToolDef {
+    pub name: str
+    pub title: str
+    pub description: str
+    pub input_schema_json: str
+    pub read_only: bool
+}
+
+/// Metadata for one MCP resource exposed by `resources/list`.
+@derive(Eq, Show)
+pub struct ResourceDef {
+    pub uri: str
+    pub name: str
+    pub description: str
+    pub mime_type: str
+}
+
+/// Argument specification for one parameter of an MCP prompt.
+@derive(Eq, Show)
+pub struct PromptArg {
+    pub name: str
+    pub description: str
+    pub required: bool
+}
+
+/// Metadata and argument list for one MCP prompt exposed by `prompts/list`.
+@derive(Eq, Show)
+pub struct PromptDef {
+    pub name: str
+    pub description: str
+    pub args: Vec<PromptArg>
+}
+
+/// One content block returned inside an MCP `tools/call` reply.
+@derive(Eq, Show)
+pub enum ContentItem {
+    Text(str)
+    ImageBase64 { data: str, mime_type: str }
+}
+
+/// Structured result produced by an MCP tool handler for `tools/call`.
+@derive(Eq, Show)
+pub struct ToolReply {
+    pub content: Vec<ContentItem>
+    pub structured_json: Option<str>
+    pub is_error: bool
+}
+
+/// Creates a successful plain-text `ToolReply`.
+pub fn ToolReply.text(s: str) -> ToolReply {
+    ToolReply {
+        content: [ContentItem.Text(s.clone())],
+        structured_json: .None,
+        is_error: false,
+    }
+}
+
+/// Creates a successful `ToolReply` carrying both human-readable text `s` and `structuredContent`.
+pub fn ToolReply.json(s: str, structured: str) -> ToolReply {
+    ToolReply {
+        content: [ContentItem.Text(s.clone())],
+        structured_json: .Some(structured.clone()),
+        is_error: false,
+    }
+}
+
+/// Creates a successful `ToolReply` containing a base64-encoded PNG image and optional caption.
+pub fn ToolReply.image(png_bytes: [u8], caption: str) -> ToolReply {
+    let items: Vec<ContentItem> = [
+        ContentItem.ImageBase64 {
+            data: base64_encode(png_bytes),
+            mime_type: "image/png",
+        },
+    ]
+    if !caption.is_empty() {
+        items.push(ContentItem.Text(caption.clone()))
+    }
+    ToolReply {
+        content: items,
+        structured_json: .None,
+        is_error: false,
+    }
+}
+
+/// Creates a tool-level error `ToolReply` with `is_error = true`.
+pub fn ToolReply.error(msg: str) -> ToolReply {
+    ToolReply {
+        content: [ContentItem.Text(msg.clone())],
+        structured_json: .None,
+        is_error: true,
+    }
+}
+
+/// Server identity, instructions, and protocol version returned by `initialize`.
+@derive(Eq, Show)
+pub struct ServerInfo {
+    pub name: str
+    pub version: str
+    pub instructions: str
+    pub protocol_version: str
+}
+
+/// Typed inbound JSON-RPC 2.0 / MCP request or notification decoded from one frame.
+@derive(Eq, Show)
+pub enum InboundReq {
+    Initialize { id: RequestId, client_version: str }
+    Ping { id: RequestId }
+    ToolsList { id: RequestId }
+    ToolsCall { id: RequestId, name: str, args_json: str }
+    ResourcesList { id: RequestId }
+    ResourcesRead { id: RequestId, uri: str }
+    PromptsList { id: RequestId }
+    PromptsGet { id: RequestId, name: str, args_json: str }
+    Cancelled { request_id: str }
+    InitializedNotif
+    Unknown { id: Option<RequestId>, method: str }
+}
+
+/// Strictly parses one JSON-RPC 2.0 / MCP request line using `std.json.Cursor`.
+///
+/// Validates complete RFC 8259 syntax before semantic checks so malformed JSON always fails
+/// with `ERR_PARSE_ERROR` (`-32700`), envelope violations fail with `ERR_INVALID_REQUEST`
+/// (`-32600`), and method parameter errors fail with `ERR_INVALID_PARAMS` (`-32602`).
+pub fn parse_jsonrpc_line(line: str) -> InboundReq fails { McpError } {
+    match parse_jsonrpc_line_with_id(line) {
+        .Ok(req) => req,
+        .Err((_, err)) => fail err,
+    }
+}
+
+/// Internal parser returning `(reply_id, McpError)` on error so dispatchers echo any validly
+/// parsed request `id` on `-32600` / `-32602` replies and `null` on `-32700` parse errors.
+priv fn parse_jsonrpc_line_with_id(line: str) -> Result<InboundReq, (RequestId, McpError)> {
+    let check = std.json.Cursor.new(line)
+    let syntax_ok = try {
+        check.skip_value()?
+        check.at_end()
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !syntax_ok {
+        return .Err((.Null, McpError.parse_error("malformed JSON-RPC payload")))
+    }
+
+    let root = std.json.Cursor.new(line)
+    let top_kind = try {
+        root.kind()?
+    } catch {
+        std.json.Bad { .. } => return .Err((.Null, McpError.parse_error("malformed JSON-RPC payload"))),
+    }
+    if !(top_kind is .Object) {
+        return .Err((.Null, McpError.invalid_request("JSON-RPC message must be a JSON object")))
+    }
+
+    let has_jsonrpc = false
+    let jsonrpc_ok = false
+    let has_method = false
+    let method = ""
+    let has_id = false
+    let id_valid = true
+    let id_val: RequestId = .Null
+    let has_params = false
+    let envelope_invalid = false
+
+    let obj = root
+    loop {
+        let field_opt = try {
+            obj.next_field()?
+        } catch {
+            std.json.Bad { .. } => return .Err((.Null, McpError.parse_error("malformed JSON-RPC object"))),
+        }
+        let .Some(field) = field_opt else { break }
+
+        if field.key_eq("jsonrpc") {
+            if has_jsonrpc {
+                envelope_invalid = true
+            } else {
+                has_jsonrpc = true
+                let ver_opt: Option<str> = try {
+                    .Some(field.value.as_str()?)
+                } catch {
+                    std.json.Bad { .. } => .None,
+                }
+                if ver_opt is .Some(v) && v == "2.0" {
+                    jsonrpc_ok = true
+                } else {
+                    envelope_invalid = true
+                }
+            }
+        } else if field.key_eq("method") {
+            if has_method {
+                envelope_invalid = true
+            } else {
+                has_method = true
+                let m_opt: Option<str> = try {
+                    .Some(field.value.as_str()?)
+                } catch {
+                    std.json.Bad { .. } => .None,
+                }
+                match m_opt {
+                    .Some(m) => { method = m }
+                    .None => { envelope_invalid = true }
+                }
+            }
+        } else if field.key_eq("id") {
+            if has_id {
+                envelope_invalid = true
+                id_valid = false
+            } else {
+                has_id = true
+                match parse_request_id(field.value) {
+                    .Some(parsed_id) => { id_val = parsed_id }
+                    .None => {
+                        envelope_invalid = true
+                        id_valid = false
+                    }
+                }
+            }
+        } else if field.key_eq("params") {
+            if has_params {
+                envelope_invalid = true
+            } else {
+                has_params = true
+                let pk = try {
+                    field.value.kind()?
+                } catch {
+                    std.json.Bad { .. } => return .Err((.Null, McpError.parse_error("malformed params"))),
+                }
+                if !(pk is .Object || pk is .Array) {
+                    envelope_invalid = true
+                }
+            }
+        }
+    }
+
+    let reply_id: RequestId = if has_id && id_valid { id_val.clone() } else { .Null }
+    if !has_jsonrpc || !jsonrpc_ok || !has_method || envelope_invalid || !id_valid {
+        return .Err((reply_id, McpError.invalid_request("invalid JSON-RPC 2.0 request")))
+    }
+
+    let params_cur: Option<std.json.Cursor> = if has_params {
+        try {
+            std.json.Cursor.new(line).get_field("params")?
+        } catch {
+            std.json.Bad { .. } => return .Err((.Null, McpError.parse_error("malformed params"))),
+        }
+    } else {
+        .None
+    }
+
+    if method == "notifications/initialized" {
+        if has_id {
+            return .Err((reply_id, McpError.invalid_request("notifications/initialized must not include an id")))
+        }
+        return .Ok(.InitializedNotif)
+    }
+
+    if method == "notifications/cancelled" {
+        if has_id {
+            return .Err((reply_id, McpError.invalid_request("notifications/cancelled must not include an id")))
+        }
+        match parse_cancelled_params(params_cur) {
+            .Ok(request_id) => return .Ok(.Cancelled { request_id }),
+            .Err(err) => return .Err((.Null, err)),
+        }
+    }
+
+    if method == "initialize" {
+        if !has_id {
+            return .Err((.Null, McpError.invalid_request("initialize requires a request id")))
+        }
+        match parse_initialize_params(params_cur) {
+            .Ok(client_version) => return .Ok(.Initialize { id: id_val, client_version }),
+            .Err(err) => return .Err((reply_id, err)),
+        }
+    }
+
+    if method == "ping" {
+        if !has_id {
+            return .Err((.Null, McpError.invalid_request("ping requires a request id")))
+        }
+        return .Ok(.Ping { id: id_val })
+    }
+
+    if method == "tools/list" {
+        if !has_id {
+            return .Err((.Null, McpError.invalid_request("tools/list requires a request id")))
+        }
+        if !params_is_absent_or_object(params_cur) {
+            return .Err((reply_id, McpError.invalid_params("tools/list params must be a JSON object")))
+        }
+        return .Ok(.ToolsList { id: id_val })
+    }
+
+    if method == "tools/call" {
+        if !has_id {
+            return .Err((.Null, McpError.invalid_request("tools/call requires a request id")))
+        }
+        match parse_named_args_params(params_cur, "tools/call") {
+            .Ok((name, args_json)) => return .Ok(.ToolsCall { id: id_val, name, args_json }),
+            .Err(err) => return .Err((reply_id, err)),
+        }
+    }
+
+    if method == "resources/list" {
+        if !has_id {
+            return .Err((.Null, McpError.invalid_request("resources/list requires a request id")))
+        }
+        if !params_is_absent_or_object(params_cur) {
+            return .Err((reply_id, McpError.invalid_params("resources/list params must be a JSON object")))
+        }
+        return .Ok(.ResourcesList { id: id_val })
+    }
+
+    if method == "resources/read" {
+        if !has_id {
+            return .Err((.Null, McpError.invalid_request("resources/read requires a request id")))
+        }
+        match parse_resource_read_params(params_cur) {
+            .Ok(uri) => return .Ok(.ResourcesRead { id: id_val, uri }),
+            .Err(err) => return .Err((reply_id, err)),
+        }
+    }
+
+    if method == "prompts/list" {
+        if !has_id {
+            return .Err((.Null, McpError.invalid_request("prompts/list requires a request id")))
+        }
+        if !params_is_absent_or_object(params_cur) {
+            return .Err((reply_id, McpError.invalid_params("prompts/list params must be a JSON object")))
+        }
+        return .Ok(.PromptsList { id: id_val })
+    }
+
+    if method == "prompts/get" {
+        if !has_id {
+            return .Err((.Null, McpError.invalid_request("prompts/get requires a request id")))
+        }
+        match parse_named_args_params(params_cur, "prompts/get") {
+            .Ok((name, args_json)) => return .Ok(.PromptsGet { id: id_val, name, args_json }),
+            .Err(err) => return .Err((reply_id, err)),
+        }
+    }
+
+    let opt_id: Option<RequestId> = if has_id { .Some(id_val) } else { .None }
+    .Ok(.Unknown { id: opt_id, method })
+}
+
+priv fn parse_request_id(cur: std.json.Cursor) -> Option<RequestId> {
+    let k = try {
+        cur.kind()?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    match k {
+        .Null => .Some(.Null),
+        .Str => try { .Some(.Str(cur.as_str()?)) } catch { std.json.Bad { .. } => .None },
+        .Number => try { .Some(.Int(cur.as_i64()?)) } catch { std.json.Bad { .. } => .None },
+        _ => .None,
+    }
+}
+
+priv fn params_is_absent_or_object(params_cur: Option<std.json.Cursor>) -> bool {
+    let .Some(cur) = params_cur else { return true }
+    try {
+        cur.kind()? is .Object
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+priv fn parse_initialize_params(params_cur: Option<std.json.Cursor>) -> Result<str, McpError> {
+    let .Some(cur) = params_cur else { return .Ok("") }
+    let is_obj = try { cur.kind()? is .Object } catch { std.json.Bad { .. } => false }
+    if !is_obj {
+        return .Err(McpError.invalid_params("initialize params must be a JSON object"))
+    }
+    let field_opt = try {
+        cur.get_field("protocolVersion")?
+    } catch {
+        std.json.Bad { .. } => return .Err(McpError.invalid_params("invalid initialize params")),
+    }
+    let .Some(ver_cur) = field_opt else { return .Ok("") }
+    let ver = try {
+        ver_cur.as_str()?
+    } catch {
+        std.json.Bad { .. } => return .Err(McpError.invalid_params("protocolVersion must be a string")),
+    }
+    .Ok(ver)
+}
+
+priv fn parse_cancelled_params(params_cur: Option<std.json.Cursor>) -> Result<str, McpError> {
+    let .Some(cur) = params_cur else { return .Ok("") }
+    let is_obj = try { cur.kind()? is .Object } catch { std.json.Bad { .. } => false }
+    if !is_obj {
+        return .Err(McpError.invalid_params("notifications/cancelled params must be a JSON object"))
+    }
+    let field_opt = try {
+        cur.get_field("requestId")?
+    } catch {
+        std.json.Bad { .. } => return .Err(McpError.invalid_params("invalid cancelled params")),
+    }
+    let .Some(rid_cur) = field_opt else { return .Ok("") }
+    let k = try {
+        rid_cur.kind()?
+    } catch {
+        std.json.Bad { .. } => return .Err(McpError.invalid_params("invalid requestId")),
+    }
+    match k {
+        .Str => {
+            let s = try {
+                rid_cur.as_str()?
+            } catch {
+                std.json.Bad { .. } => return .Err(McpError.invalid_params("invalid requestId string")),
+            }
+            .Ok(s)
+        }
+        .Number => {
+            let n = try {
+                rid_cur.as_i64()?
+            } catch {
+                std.json.Bad { .. } => return .Err(McpError.invalid_params("requestId number must be an integer")),
+            }
+            .Ok("$n")
+        }
+        _ => .Err(McpError.invalid_params("requestId must be a string or integer")),
+    }
+}
+
+priv fn parse_named_args_params(
+    params_cur: Option<std.json.Cursor>,
+    method_label: str,
+) -> Result<(str, str), McpError> {
+    let .Some(cur) = params_cur else {
+        return .Err(McpError.invalid_params("$method_label requires a params object"))
+    }
+    let is_obj = try { cur.kind()? is .Object } catch { std.json.Bad { .. } => false }
+    if !is_obj {
+        return .Err(McpError.invalid_params("$method_label params must be a JSON object"))
+    }
+    let name_opt = try {
+        cur.get_field("name")?
+    } catch {
+        std.json.Bad { .. } => return .Err(McpError.invalid_params("invalid $method_label params")),
+    }
+    let .Some(name_cur) = name_opt else {
+        return .Err(McpError.invalid_params("$method_label requires a string name"))
+    }
+    let name = try {
+        name_cur.as_str()?
+    } catch {
+        std.json.Bad { .. } => return .Err(McpError.invalid_params("$method_label name must be a string")),
+    }
+    let args_opt = try {
+        cur.get_field("arguments")?
+    } catch {
+        std.json.Bad { .. } => return .Err(McpError.invalid_params("invalid $method_label arguments")),
+    }
+    let args_json = match args_opt {
+        .None => "{}",
+        .Some(arg_cur) => {
+            let ak = try {
+                arg_cur.kind()?
+            } catch {
+                std.json.Bad { .. } => return .Err(McpError.invalid_params("invalid arguments value")),
+            }
+            match ak {
+                .Null => "{}",
+                .Object => {
+                    let raw = try {
+                        arg_cur.raw()?
+                    } catch {
+                        std.json.Bad { .. } => return .Err(McpError.invalid_params("invalid arguments object")),
+                    }
+                    try {
+                        std.text.from_utf8_slice(raw)?
+                    } catch {
+                        std.Malformed { .. } => return .Err(McpError.invalid_params("invalid UTF-8 in arguments")),
+                    }
+                }
+                _ => return .Err(McpError.invalid_params("$method_label arguments must be a JSON object")),
+            }
+        }
+    }
+    .Ok((name, args_json))
+}
+
+priv fn parse_resource_read_params(params_cur: Option<std.json.Cursor>) -> Result<str, McpError> {
+    let .Some(cur) = params_cur else {
+        return .Err(McpError.invalid_params("resources/read requires a params object"))
+    }
+    let is_obj = try { cur.kind()? is .Object } catch { std.json.Bad { .. } => false }
+    if !is_obj {
+        return .Err(McpError.invalid_params("resources/read params must be a JSON object"))
+    }
+    let uri_opt = try {
+        cur.get_field("uri")?
+    } catch {
+        std.json.Bad { .. } => return .Err(McpError.invalid_params("invalid resources/read params")),
+    }
+    let .Some(uri_cur) = uri_opt else {
+        return .Err(McpError.invalid_params("resources/read requires a string uri"))
+    }
+    let uri = try {
+        uri_cur.as_str()?
+    } catch {
+        std.json.Bad { .. } => return .Err(McpError.invalid_params("resources/read uri must be a string")),
+    }
+    .Ok(uri)
+}
+
+priv fn push_request_id(mut jb: JsonBuf, id: RequestId) {
+    match id {
+        .Int(n) => jb.push_i64(n),
+        .Str(s) => jb.push_str_lit(s),
+        .Null => jb.push_null(),
+    }
+}
+
+priv fn begin_result_envelope(mut jb: JsonBuf, id: RequestId) {
+    jb.push_raw("{\"jsonrpc\":\"2.0\",\"id\":")
+    push_request_id(mut jb, id)
+    jb.push_raw(",\"result\":")
+}
+
+/// Formats a JSON-RPC 2.0 `initialize` response containing capabilities, server info,
+/// protocol version, and optional instructions.
+pub fn format_initialize_reply(id: RequestId, info: ServerInfo) -> str {
+    let jb = JsonBuf.with_capacity(256)
+    begin_result_envelope(mut jb, id)
+    jb.push_byte('{')
+    jb.push_key("protocolVersion")
+    let ver = if info.protocol_version.is_empty() {
+        DEFAULT_PROTOCOL_VERSION
+    } else {
+        info.protocol_version
+    }
+    jb.push_str_lit(ver)
+    jb.push_raw(",\"capabilities\":{\"tools\":{},\"resources\":{},\"prompts\":{}},\"serverInfo\":{")
+    jb.push_key("name")
+    jb.push_str_lit(info.name)
+    jb.push_byte(',')
+    jb.push_key("version")
+    jb.push_str_lit(info.version)
+    jb.push_byte('}')
+    if !info.instructions.is_empty() {
+        jb.push_byte(',')
+        jb.push_key("instructions")
+        jb.push_str_lit(info.instructions)
+    }
+    jb.push_raw("}}")
+    jb.finish()
+}
+
+/// Formats a JSON-RPC 2.0 `ping` response (`{"jsonrpc":"2.0","id":...,"result":{}}`).
+pub fn format_ping_reply(id: RequestId) -> str {
+    let jb = JsonBuf.with_capacity(64)
+    begin_result_envelope(mut jb, id)
+    jb.push_raw("{}}")
+    jb.finish()
+}
+
+/// Formats a JSON-RPC 2.0 `tools/list` response from `tools`.
+pub fn format_tools_list_reply(id: RequestId, tools: [ToolDef]) -> str {
+    let jb = JsonBuf.with_capacity(256)
+    begin_result_envelope(mut jb, id)
+    jb.push_raw("{\"tools\":[")
+    for i in 0..tools.len() {
+        if i > 0 {
+            jb.push_byte(',')
+        }
+        let t = tools[i]
+        jb.push_byte('{')
+        jb.push_key("name")
+        jb.push_str_lit(t.name)
+        if !t.title.is_empty() {
+            jb.push_byte(',')
+            jb.push_key("title")
+            jb.push_str_lit(t.title)
+        }
+        if !t.description.is_empty() {
+            jb.push_byte(',')
+            jb.push_key("description")
+            jb.push_str_lit(t.description)
+        }
+        jb.push_byte(',')
+        jb.push_key("inputSchema")
+        if !push_compact_json_if_valid(mut jb, t.input_schema_json) {
+            jb.push_raw("{\"type\":\"object\"}")
+        }
+        jb.push_raw(",\"annotations\":{\"readOnlyHint\":")
+        jb.push_bool(t.read_only)
+        jb.push_raw("}}")
+    }
+    jb.push_raw("]}}")
+    jb.finish()
+}
+
+/// Formats a JSON-RPC 2.0 `tools/call` response including content blocks, optional
+/// `structuredContent`, and optional `isError`.
+pub fn format_tool_call_reply(id: RequestId, reply: ToolReply) -> str {
+    let jb = JsonBuf.with_capacity(256)
+    begin_result_envelope(mut jb, id)
+    jb.push_raw("{\"content\":[")
+    for i in 0..reply.content.len() {
+        if i > 0 {
+            jb.push_byte(',')
+        }
+        match reply.content[i] {
+            .Text(text) => {
+                jb.push_raw("{\"type\":\"text\",\"text\":")
+                jb.push_str_lit(text)
+                jb.push_byte('}')
+            }
+            .ImageBase64 { data, mime_type } => {
+                jb.push_raw("{\"type\":\"image\",\"data\":")
+                jb.push_str_lit(data)
+                jb.push_raw(",\"mimeType\":")
+                jb.push_str_lit(mime_type)
+                jb.push_byte('}')
+            }
+        }
+    }
+    jb.push_byte(']')
+    if reply.structured_json is .Some(raw) {
+        jb.push_raw(",\"structuredContent\":")
+        if !push_compact_json_if_valid(mut jb, raw) {
+            jb.push_str_lit(raw)
+        }
+    }
+    if reply.is_error {
+        jb.push_raw(",\"isError\":true")
+    }
+    jb.push_raw("}}")
+    jb.finish()
+}
+
+/// Formats a JSON-RPC 2.0 `resources/list` response from `resources`.
+pub fn format_resources_list_reply(id: RequestId, resources: [ResourceDef]) -> str {
+    let jb = JsonBuf.with_capacity(256)
+    begin_result_envelope(mut jb, id)
+    jb.push_raw("{\"resources\":[")
+    for i in 0..resources.len() {
+        if i > 0 {
+            jb.push_byte(',')
+        }
+        let r = resources[i]
+        jb.push_byte('{')
+        jb.push_key("uri")
+        jb.push_str_lit(r.uri)
+        jb.push_byte(',')
+        jb.push_key("name")
+        jb.push_str_lit(r.name)
+        if !r.description.is_empty() {
+            jb.push_byte(',')
+            jb.push_key("description")
+            jb.push_str_lit(r.description)
+        }
+        if !r.mime_type.is_empty() {
+            jb.push_byte(',')
+            jb.push_key("mimeType")
+            jb.push_str_lit(r.mime_type)
+        }
+        jb.push_byte('}')
+    }
+    jb.push_raw("]}}")
+    jb.finish()
+}
+
+/// Formats a JSON-RPC 2.0 `resources/read` response for a text resource.
+pub fn format_resource_read_reply(id: RequestId, uri: str, mime_type: str, text: str) -> str {
+    let jb = JsonBuf.with_capacity(128 + text.len())
+    begin_result_envelope(mut jb, id)
+    jb.push_raw("{\"contents\":[{")
+    jb.push_key("uri")
+    jb.push_str_lit(uri)
+    if !mime_type.is_empty() {
+        jb.push_byte(',')
+        jb.push_key("mimeType")
+        jb.push_str_lit(mime_type)
+    }
+    jb.push_byte(',')
+    jb.push_key("text")
+    jb.push_str_lit(text)
+    jb.push_raw("}]}}")
+    jb.finish()
+}
+
+/// Formats a JSON-RPC 2.0 `prompts/list` response from `prompts`.
+pub fn format_prompts_list_reply(id: RequestId, prompts: [PromptDef]) -> str {
+    let jb = JsonBuf.with_capacity(256)
+    begin_result_envelope(mut jb, id)
+    jb.push_raw("{\"prompts\":[")
+    for i in 0..prompts.len() {
+        if i > 0 {
+            jb.push_byte(',')
+        }
+        let p = prompts[i]
+        jb.push_byte('{')
+        jb.push_key("name")
+        jb.push_str_lit(p.name)
+        if !p.description.is_empty() {
+            jb.push_byte(',')
+            jb.push_key("description")
+            jb.push_str_lit(p.description)
+        }
+        jb.push_raw(",\"arguments\":[")
+        for j in 0..p.args.len() {
+            if j > 0 {
+                jb.push_byte(',')
+            }
+            let arg = p.args[j]
+            jb.push_byte('{')
+            jb.push_key("name")
+            jb.push_str_lit(arg.name)
+            if !arg.description.is_empty() {
+                jb.push_byte(',')
+                jb.push_key("description")
+                jb.push_str_lit(arg.description)
+            }
+            jb.push_byte(',')
+            jb.push_key("required")
+            jb.push_bool(arg.required)
+            jb.push_byte('}')
+        }
+        jb.push_raw("]}")
+    }
+    jb.push_raw("]}}")
+    jb.finish()
+}
+
+/// Formats a JSON-RPC 2.0 `prompts/get` response wrapping `text` as a user text message.
+pub fn format_prompt_get_reply(id: RequestId, description: str, text: str) -> str {
+    let jb = JsonBuf.with_capacity(128 + text.len())
+    begin_result_envelope(mut jb, id)
+    jb.push_byte('{')
+    if !description.is_empty() {
+        jb.push_key("description")
+        jb.push_str_lit(description)
+        jb.push_byte(',')
+    }
+    jb.push_raw("\"messages\":[{\"role\":\"user\",\"content\":{\"type\":\"text\",\"text\":")
+    jb.push_str_lit(text)
+    jb.push_raw("}}]}}")
+    jb.finish()
+}
+
+/// Formats a JSON-RPC 2.0 error response with `id`, `err.code`, and `err.message`.
+pub fn format_error_reply(id: RequestId, err: McpError) -> str {
+    let jb = JsonBuf.with_capacity(96 + err.message.len())
+    jb.push_raw("{\"jsonrpc\":\"2.0\",\"id\":")
+    push_request_id(mut jb, id)
+    jb.push_raw(",\"error\":{\"code\":")
+    jb.push_i64(err.code)
+    jb.push_raw(",\"message\":")
+    jb.push_str_lit(err.message)
+    jb.push_raw("}}")
+    jb.finish()
+}
+
+/// Formats a JSON-RPC 2.0 notification (`{"jsonrpc":"2.0","method":...[,"params":...]}`).
+pub fn format_notification(method: str, params_json: str) -> str {
+    let jb = JsonBuf.with_capacity(64 + method.len() + params_json.len())
+    jb.push_raw("{\"jsonrpc\":\"2.0\",\"method\":")
+    jb.push_str_lit(method)
+    if !params_json.is_empty() {
+        jb.push_raw(",\"params\":")
+        if !push_compact_json_if_valid(mut jb, params_json) {
+            jb.push_raw("{\"value\":")
+            jb.push_str_lit(params_json)
+            jb.push_byte('}')
+        }
+    }
+    jb.push_byte('}')
+    jb.finish()
+}

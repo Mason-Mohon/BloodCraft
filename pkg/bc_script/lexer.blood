@@ -1,0 +1,763 @@
+namespace bc_script
+
+/// Token kind produced by `lex_source` for the TypeScript-subset CAD scripting language.
+@derive(Copy, Eq, Show)
+priv enum TokKind {
+    Eof
+    Num
+    Str
+    TmplNoSub
+    TmplHead
+    TmplMid
+    TmplTail
+    Ident
+    KwLet
+    KwConst
+    KwVar
+    KwFunction
+    KwReturn
+    KwIf
+    KwElse
+    KwWhile
+    KwFor
+    KwOf
+    KwIn
+    KwBreak
+    KwContinue
+    KwTrue
+    KwFalse
+    KwNull
+    KwUndefined
+    KwTypeof
+    KwType
+    KwInterface
+    KwExport
+    LParen
+    RParen
+    LBracket
+    RBracket
+    LBrace
+    RBrace
+    Comma
+    Dot
+    Colon
+    Semi
+    Question
+    Arrow
+    Plus
+    Minus
+    Star
+    Slash
+    Percent
+    StarStar
+    PlusPlus
+    MinusMinus
+    Bang
+    Tilde
+    Eq
+    EqEq
+    EqEqEq
+    BangEq
+    BangEqEq
+    Lt
+    LtEq
+    Gt
+    GtEq
+    LtLt
+    GtGt
+    Amp
+    Pipe
+    Caret
+    AmpAmp
+    PipePipe
+    QuestionQuestion
+    PlusEq
+    MinusEq
+    StarEq
+    SlashEq
+    PercentEq
+    StarStarEq
+}
+
+/// One lexed token with its 1-based start line and column.
+priv struct Token {
+    priv kind: TokKind
+    priv text: str
+    priv num_val: f64
+    priv line: u64
+    priv col: u64
+}
+
+priv struct LexerState {
+    priv src: str
+    priv pos: u64
+    priv line: u64
+    priv col: u64
+    priv tmpl_depths: Vec<u64>
+}
+
+priv fn make_tok(kind: TokKind, move text: str, num_val: f64, line: u64, col: u64) -> Token {
+    Token { kind, text: move text, num_val, line, col }
+}
+
+priv fn make_simple_tok(kind: TokKind, line: u64, col: u64) -> Token {
+    Token { kind, text: "", num_val: 0.0, line, col }
+}
+
+priv fn lex_peek(st: LexerState, offset: u64) -> Option<u8> {
+    if st.pos + offset < st.src.len() {
+        .Some(st.src.byte(st.pos + offset))
+    } else {
+        .None
+    }
+}
+
+priv fn lex_advance(mut st: LexerState) -> u8 {
+    let b: u8 = st.src.byte(st.pos)
+    st.pos += 1
+    if b == '\n' {
+        st.line += 1
+        st.col = 1
+    } else {
+        st.col += 1
+    }
+    b
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_hex_digit(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn hex_val(b: u8) -> u64 {
+    if b >= '0' && b <= '9' { return (b - '0').to_u64() }
+    if b >= 'a' && b <= 'f' { return (b - 'a').to_u64() + 10 }
+    (b - 'A').to_u64() + 10
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '$'
+}
+
+priv fn is_ident_part(b: u8) -> bool {
+    is_ident_start(b) || is_ascii_digit(b)
+}
+
+priv fn keyword_kind(word: view str) -> TokKind {
+    match word {
+        "let" => .KwLet
+        "const" => .KwConst
+        "var" => .KwVar
+        "function" => .KwFunction
+        "return" => .KwReturn
+        "if" => .KwIf
+        "else" => .KwElse
+        "while" => .KwWhile
+        "for" => .KwFor
+        "of" => .KwOf
+        "in" => .KwIn
+        "break" => .KwBreak
+        "continue" => .KwContinue
+        "true" => .KwTrue
+        "false" => .KwFalse
+        "null" => .KwNull
+        "undefined" => .KwUndefined
+        "typeof" => .KwTypeof
+        "type" => .KwType
+        "interface" => .KwInterface
+        "export" => .KwExport
+        _ => .Ident
+    }
+}
+
+priv fn skip_ws_and_comments(mut st: LexerState) fails { ScriptError } {
+    loop {
+        let .Some(b) = lex_peek(st, 0) else { break }
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            let _ = lex_advance(mut st)
+            continue
+        }
+        if b == '/' {
+            if lex_peek(st, 1) is .Some(next_b) {
+                if next_b == '/' {
+                    let _ = lex_advance(mut st)
+                    let _ = lex_advance(mut st)
+                    while lex_peek(st, 0) is .Some(cb) {
+                        if cb == '\n' { break }
+                        let _ = lex_advance(mut st)
+                    }
+                    continue
+                }
+                if next_b == '*' {
+                    let start_line: u64 = st.line
+                    let start_col: u64 = st.col
+                    let _ = lex_advance(mut st)
+                    let _ = lex_advance(mut st)
+                    let closed: bool = false
+                    while lex_peek(st, 0) is .Some(cb) {
+                        if cb == '*' && (lex_peek(st, 1) is .Some(nb)) && nb == '/' {
+                            let _ = lex_advance(mut st)
+                            let _ = lex_advance(mut st)
+                            closed = true
+                            break
+                        }
+                        let _ = lex_advance(mut st)
+                    }
+                    if !closed {
+                        fail ScriptError.new(start_line, start_col, "unterminated block comment")
+                    }
+                    continue
+                }
+            }
+        }
+        break
+    }
+}
+
+priv fn push_utf8_codepoint(mut out: std.bytes.Bytes, cp: u64, line: u64, col: u64) fails { ScriptError } {
+    if cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) {
+        fail ScriptError.new(line, col, "invalid unicode escape code point")
+    }
+    if cp <= 0x7F {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FF {
+        out.push_byte((0xC0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp <= 0xFFFF {
+        out.push_byte((0xE0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        out.push_byte((0xF0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    }
+}
+
+priv fn read_escape(mut st: LexerState, mut out: std.bytes.Bytes, start_line: u64, start_col: u64) fails { ScriptError } {
+    let .Some(esc) = lex_peek(st, 0) else {
+        fail ScriptError.new(start_line, start_col, "unterminated escape sequence")
+    }
+    let _ = lex_advance(mut st)
+    if esc == 'n' { out.push_byte('\n') }
+    else if esc == 'r' { out.push_byte('\r') }
+    else if esc == 't' { out.push_byte('\t') }
+    else if esc == '0' { out.push_byte('\0') }
+    else if esc == '\\' { out.push_byte('\\') }
+    else if esc == '\'' { out.push_byte('\'') }
+    else if esc == '"' { out.push_byte('"') }
+    else if esc == '`' { out.push_byte('`') }
+    else if esc == '$' { out.push_byte('$') }
+    else if esc == '\n' {
+        // Line continuation skips the newline.
+    } else if esc == '\r' {
+        if (lex_peek(st, 0) is .Some(nb)) && nb == '\n' {
+            let _ = lex_advance(mut st)
+        }
+    } else if esc == 'x' {
+        let .Some(h1) = lex_peek(st, 0) else {
+            fail ScriptError.new(st.line, st.col, "incomplete hex escape")
+        }
+        let .Some(h2) = lex_peek(st, 1) else {
+            fail ScriptError.new(st.line, st.col, "incomplete hex escape")
+        }
+        if !is_hex_digit(h1) || !is_hex_digit(h2) {
+            fail ScriptError.new(st.line, st.col, "invalid hex escape")
+        }
+        let _ = lex_advance(mut st)
+        let _ = lex_advance(mut st)
+        let cp: u64 = (hex_val(h1) << 4) | hex_val(h2)
+        push_utf8_codepoint(mut out, cp, st.line, st.col)?
+    } else if esc == 'u' {
+        if (lex_peek(st, 0) is .Some(nb)) && nb == '{' {
+            let _ = lex_advance(mut st)
+            let cp: u64 = 0
+            let digits: u64 = 0
+            while lex_peek(st, 0) is .Some(hb) {
+                if hb == '}' { break }
+                if !is_hex_digit(hb) {
+                    fail ScriptError.new(st.line, st.col, "invalid unicode escape")
+                }
+                let _ = lex_advance(mut st)
+                cp = (cp << 4) | hex_val(hb)
+                digits += 1
+                if digits > 6 {
+                    fail ScriptError.new(st.line, st.col, "unicode escape too long")
+                }
+            }
+            if digits == 0 || !((lex_peek(st, 0) is .Some(cb)) && cb == '}') {
+                fail ScriptError.new(st.line, st.col, "unterminated unicode escape")
+            }
+            let _ = lex_advance(mut st)
+            push_utf8_codepoint(mut out, cp, st.line, st.col)?
+        } else {
+            let cp: u64 = 0
+            for _ in 0..4 {
+                let .Some(hb) = lex_peek(st, 0) else {
+                    fail ScriptError.new(st.line, st.col, "incomplete unicode escape")
+                }
+                if !is_hex_digit(hb) {
+                    fail ScriptError.new(st.line, st.col, "invalid unicode escape")
+                }
+                let _ = lex_advance(mut st)
+                cp = (cp << 4) | hex_val(hb)
+            }
+            push_utf8_codepoint(mut out, cp, st.line, st.col)?
+        }
+    } else {
+        out.push_byte(esc)
+    }
+}
+
+priv fn lex_string(mut st: LexerState, quote: u8) -> Token fails { ScriptError } {
+    let start_line: u64 = st.line
+    let start_col: u64 = st.col
+    let _ = lex_advance(mut st)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let .Some(b) = lex_peek(st, 0) else {
+            fail ScriptError.new(start_line, start_col, "unterminated string literal")
+        }
+        if b == quote {
+            let _ = lex_advance(mut st)
+            break
+        }
+        if b == '\n' || b == '\r' {
+            fail ScriptError.new(start_line, start_col, "unterminated string literal")
+        }
+        if b == '\\' {
+            let _ = lex_advance(mut st)
+            read_escape(mut st, mut out, start_line, start_col)?
+        } else {
+            let _ = lex_advance(mut st)
+            out.push_byte(b)
+        }
+    }
+    let s: str = try {
+        out.to_str()?
+    } catch {
+        _ => fail ScriptError.new(start_line, start_col, "invalid UTF-8 in string literal")
+    }
+    make_tok(.Str, move s, 0.0, start_line, start_col)
+}
+
+priv fn lex_template_chunk(mut st: LexerState, is_continuation: bool) -> Token fails { ScriptError } {
+    let start_line: u64 = st.line
+    let start_col: u64 = st.col
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let .Some(b) = lex_peek(st, 0) else {
+            fail ScriptError.new(start_line, start_col, "unterminated template literal")
+        }
+        if b == '`' {
+            let _ = lex_advance(mut st)
+            let s: str = try {
+                out.to_str()?
+            } catch {
+                _ => fail ScriptError.new(start_line, start_col, "invalid UTF-8 in template literal")
+            }
+            let kind: TokKind = if is_continuation { .TmplTail } else { .TmplNoSub }
+            return make_tok(kind, move s, 0.0, start_line, start_col)
+        }
+        if b == '$' && (lex_peek(st, 1) is .Some(nb)) && nb == '{' {
+            let _ = lex_advance(mut st)
+            let _ = lex_advance(mut st)
+            st.tmpl_depths.push(0)
+            let s: str = try {
+                out.to_str()?
+            } catch {
+                _ => fail ScriptError.new(start_line, start_col, "invalid UTF-8 in template literal")
+            }
+            let kind: TokKind = if is_continuation { .TmplMid } else { .TmplHead }
+            return make_tok(kind, move s, 0.0, start_line, start_col)
+        }
+        if b == '\\' {
+            let _ = lex_advance(mut st)
+            read_escape(mut st, mut out, start_line, start_col)?
+        } else if b == '\r' {
+            let _ = lex_advance(mut st)
+            if (lex_peek(st, 0) is .Some(nb)) && nb == '\n' {
+                let _ = lex_advance(mut st)
+            }
+            out.push_byte('\n')
+        } else {
+            let _ = lex_advance(mut st)
+            out.push_byte(b)
+        }
+    }
+}
+
+priv fn lex_radix_int(mut st: LexerState, radix: u8, start_line: u64, start_col: u64) -> Token fails { ScriptError } {
+    let _ = lex_advance(mut st)
+    let _ = lex_advance(mut st)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    while lex_peek(st, 0) is .Some(b) {
+        if b == '_' {
+            let _ = lex_advance(mut st)
+            continue
+        }
+        let valid: bool = if radix == 16 {
+            is_hex_digit(b)
+        } else if radix == 8 {
+            b >= '0' && b <= '7'
+        } else {
+            b == '0' || b == '1'
+        }
+        if !valid { break }
+        let _ = lex_advance(mut st)
+        buf.push_byte(b)
+    }
+    if buf.is_empty() {
+        fail ScriptError.new(start_line, start_col, "invalid numeric literal")
+    }
+    let digits: str = try {
+        buf.to_str()?
+    } catch {
+        _ => fail ScriptError.new(start_line, start_col, "invalid numeric literal")
+    }
+    let val: u64 = try {
+        std.num.parse_u64_radix(digits, radix)?
+    } catch {
+        _ => fail ScriptError.new(start_line, start_col, "numeric literal out of range")
+    }
+    make_tok(.Num, move digits, val.to_f64(), start_line, start_col)
+}
+
+priv fn lex_number(mut st: LexerState) -> Token fails { ScriptError } {
+    let start_line: u64 = st.line
+    let start_col: u64 = st.col
+    if (lex_peek(st, 0) is .Some(b0)) && b0 == '0' {
+        if lex_peek(st, 1) is .Some(b1) {
+            if b1 == 'x' || b1 == 'X' {
+                return lex_radix_int(mut st, 16, start_line, start_col)?
+            }
+            if b1 == 'b' || b1 == 'B' {
+                return lex_radix_int(mut st, 2, start_line, start_col)?
+            }
+            if b1 == 'o' || b1 == 'O' {
+                return lex_radix_int(mut st, 8, start_line, start_col)?
+            }
+        }
+    }
+
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let has_digits: bool = false
+    while lex_peek(st, 0) is .Some(b) {
+        if is_ascii_digit(b) {
+            let _ = lex_advance(mut st)
+            buf.push_byte(b)
+            has_digits = true
+        } else if b == '_' {
+            let _ = lex_advance(mut st)
+        } else {
+            break
+        }
+    }
+
+    if (lex_peek(st, 0) is .Some(dot)) && dot == '.' {
+        let next_is_digit: bool = if lex_peek(st, 1) is .Some(nb) { is_ascii_digit(nb) } else { false }
+        if has_digits || next_is_digit {
+            let _ = lex_advance(mut st)
+            if !has_digits {
+                buf.push_byte('0')
+            }
+            buf.push_byte('.')
+            let frac_digits: bool = false
+            while lex_peek(st, 0) is .Some(b) {
+                if is_ascii_digit(b) {
+                    let _ = lex_advance(mut st)
+                    buf.push_byte(b)
+                    has_digits = true
+                    frac_digits = true
+                } else if b == '_' {
+                    let _ = lex_advance(mut st)
+                } else {
+                    break
+                }
+            }
+            if !frac_digits {
+                buf.push_byte('0')
+            }
+        }
+    }
+
+    if !has_digits {
+        fail ScriptError.new(start_line, start_col, "invalid numeric literal")
+    }
+
+    if (lex_peek(st, 0) is .Some(eb)) && (eb == 'e' || eb == 'E') {
+        let _ = lex_advance(mut st)
+        buf.push_byte('e')
+        if (lex_peek(st, 0) is .Some(sb)) && (sb == '+' || sb == '-') {
+            let _ = lex_advance(mut st)
+            buf.push_byte(sb)
+        }
+        let exp_digits: bool = false
+        while lex_peek(st, 0) is .Some(b) {
+            if is_ascii_digit(b) {
+                let _ = lex_advance(mut st)
+                buf.push_byte(b)
+                exp_digits = true
+            } else if b == '_' {
+                let _ = lex_advance(mut st)
+            } else {
+                break
+            }
+        }
+        if !exp_digits {
+            fail ScriptError.new(start_line, start_col, "invalid exponent in numeric literal")
+        }
+    }
+
+    if (lex_peek(st, 0) is .Some(tb)) && is_ident_start(tb) {
+        fail ScriptError.new(start_line, start_col, "unexpected identifier suffix on number")
+    }
+
+    let num_str: str = try {
+        buf.to_str()?
+    } catch {
+        _ => fail ScriptError.new(start_line, start_col, "invalid numeric literal")
+    }
+    let val: f64 = try {
+        std.num.parse_f64(num_str)?
+    } catch {
+        _ => fail ScriptError.new(start_line, start_col, "invalid numeric literal")
+    }
+    make_tok(.Num, move num_str, val, start_line, start_col)
+}
+
+priv fn lex_ident(mut st: LexerState) -> Token {
+    let start_pos: u64 = st.pos
+    let start_line: u64 = st.line
+    let start_col: u64 = st.col
+    while lex_peek(st, 0) is .Some(b) {
+        if !is_ident_part(b) { break }
+        let _ = lex_advance(mut st)
+    }
+    let slice: view str = st.src[start_pos..st.pos]
+    let kind: TokKind = keyword_kind(slice)
+    if kind is .Ident {
+        make_tok(.Ident, slice.to_owned(), 0.0, start_line, start_col)
+    } else {
+        make_tok(kind, slice.to_owned(), 0.0, start_line, start_col)
+    }
+}
+
+priv fn lex_operator(mut st: LexerState, b: u8) -> Token fails { ScriptError } {
+    let start_line: u64 = st.line
+    let start_col: u64 = st.col
+    let b1: u8 = lex_peek(st, 1) ?? 0
+    let b2: u8 = lex_peek(st, 2) ?? 0
+
+    // 3-character operators.
+    if b == '=' && b1 == '=' && b2 == '=' {
+        let _ = lex_advance(mut st)
+        let _ = lex_advance(mut st)
+        let _ = lex_advance(mut st)
+        return make_simple_tok(.EqEqEq, start_line, start_col)
+    }
+    if b == '!' && b1 == '=' && b2 == '=' {
+        let _ = lex_advance(mut st)
+        let _ = lex_advance(mut st)
+        let _ = lex_advance(mut st)
+        return make_simple_tok(.BangEqEq, start_line, start_col)
+    }
+    if b == '*' && b1 == '*' && b2 == '=' {
+        let _ = lex_advance(mut st)
+        let _ = lex_advance(mut st)
+        let _ = lex_advance(mut st)
+        return make_simple_tok(.StarStarEq, start_line, start_col)
+    }
+
+    // 2-character operators.
+    if b == '=' && b1 == '>' {
+        let _ = lex_advance(mut st)
+        let _ = lex_advance(mut st)
+        return make_simple_tok(.Arrow, start_line, start_col)
+    }
+    if b == '=' && b1 == '=' {
+        let _ = lex_advance(mut st)
+        let _ = lex_advance(mut st)
+        return make_simple_tok(.EqEq, start_line, start_col)
+    }
+    if b == '!' && b1 == '=' {
+        let _ = lex_advance(mut st)
+        let _ = lex_advance(mut st)
+        return make_simple_tok(.BangEq, start_line, start_col)
+    }
+    if b == '<' && b1 == '=' {
+        let _ = lex_advance(mut st)
+        let _ = lex_advance(mut st)
+        return make_simple_tok(.LtEq, start_line, start_col)
+    }
+    if b == '>' && b1 == '=' {
+        let _ = lex_advance(mut st)
+        let _ = lex_advance(mut st)
+        return make_simple_tok(.GtEq, start_line, start_col)
+    }
+    if b == '<' && b1 == '<' {
+        let _ = lex_advance(mut st)
+        let _ = lex_advance(mut st)
+        return make_simple_tok(.LtLt, start_line, start_col)
+    }
+    if b == '>' && b1 == '>' {
+        let _ = lex_advance(mut st)
+        let _ = lex_advance(mut st)
+        return make_simple_tok(.GtGt, start_line, start_col)
+    }
+    if b == '&' && b1 == '&' {
+        let _ = lex_advance(mut st)
+        let _ = lex_advance(mut st)
+        return make_simple_tok(.AmpAmp, start_line, start_col)
+    }
+    if b == '|' && b1 == '|' {
+        let _ = lex_advance(mut st)
+        let _ = lex_advance(mut st)
+        return make_simple_tok(.PipePipe, start_line, start_col)
+    }
+    if b == '?' && b1 == '?' {
+        let _ = lex_advance(mut st)
+        let _ = lex_advance(mut st)
+        return make_simple_tok(.QuestionQuestion, start_line, start_col)
+    }
+    if b == '*' && b1 == '*' {
+        let _ = lex_advance(mut st)
+        let _ = lex_advance(mut st)
+        return make_simple_tok(.StarStar, start_line, start_col)
+    }
+    if b == '+' && b1 == '+' {
+        let _ = lex_advance(mut st)
+        let _ = lex_advance(mut st)
+        return make_simple_tok(.PlusPlus, start_line, start_col)
+    }
+    if b == '-' && b1 == '-' {
+        let _ = lex_advance(mut st)
+        let _ = lex_advance(mut st)
+        return make_simple_tok(.MinusMinus, start_line, start_col)
+    }
+    if b == '+' && b1 == '=' {
+        let _ = lex_advance(mut st)
+        let _ = lex_advance(mut st)
+        return make_simple_tok(.PlusEq, start_line, start_col)
+    }
+    if b == '-' && b1 == '=' {
+        let _ = lex_advance(mut st)
+        let _ = lex_advance(mut st)
+        return make_simple_tok(.MinusEq, start_line, start_col)
+    }
+    if b == '*' && b1 == '=' {
+        let _ = lex_advance(mut st)
+        let _ = lex_advance(mut st)
+        return make_simple_tok(.StarEq, start_line, start_col)
+    }
+    if b == '/' && b1 == '=' {
+        let _ = lex_advance(mut st)
+        let _ = lex_advance(mut st)
+        return make_simple_tok(.SlashEq, start_line, start_col)
+    }
+    if b == '%' && b1 == '=' {
+        let _ = lex_advance(mut st)
+        let _ = lex_advance(mut st)
+        return make_simple_tok(.PercentEq, start_line, start_col)
+    }
+
+    // 1-character punctuation and operators.
+    let _ = lex_advance(mut st)
+    if b == '(' { return make_simple_tok(.LParen, start_line, start_col) }
+    if b == ')' { return make_simple_tok(.RParen, start_line, start_col) }
+    if b == '[' { return make_simple_tok(.LBracket, start_line, start_col) }
+    if b == ']' { return make_simple_tok(.RBracket, start_line, start_col) }
+    if b == ',' { return make_simple_tok(.Comma, start_line, start_col) }
+    if b == '.' { return make_simple_tok(.Dot, start_line, start_col) }
+    if b == ':' { return make_simple_tok(.Colon, start_line, start_col) }
+    if b == ';' { return make_simple_tok(.Semi, start_line, start_col) }
+    if b == '?' { return make_simple_tok(.Question, start_line, start_col) }
+    if b == '+' { return make_simple_tok(.Plus, start_line, start_col) }
+    if b == '-' { return make_simple_tok(.Minus, start_line, start_col) }
+    if b == '*' { return make_simple_tok(.Star, start_line, start_col) }
+    if b == '/' { return make_simple_tok(.Slash, start_line, start_col) }
+    if b == '%' { return make_simple_tok(.Percent, start_line, start_col) }
+    if b == '!' { return make_simple_tok(.Bang, start_line, start_col) }
+    if b == '~' { return make_simple_tok(.Tilde, start_line, start_col) }
+    if b == '=' { return make_simple_tok(.Eq, start_line, start_col) }
+    if b == '<' { return make_simple_tok(.Lt, start_line, start_col) }
+    if b == '>' { return make_simple_tok(.Gt, start_line, start_col) }
+    if b == '&' { return make_simple_tok(.Amp, start_line, start_col) }
+    if b == '|' { return make_simple_tok(.Pipe, start_line, start_col) }
+    if b == '^' { return make_simple_tok(.Caret, start_line, start_col) }
+
+    fail ScriptError.new(start_line, start_col, "unexpected character in script")
+}
+
+/// Tokenizes `src` into a flat vector ending with a single `TokKind.Eof` token.
+priv fn lex_source(src: str) -> Vec<Token> fails { ScriptError } {
+    let st: LexerState = LexerState {
+        src: src.clone()
+        pos: 0
+        line: 1
+        col: 1
+        tmpl_depths: []
+    }
+    let tokens: Vec<Token> = []
+    loop {
+        skip_ws_and_comments(mut st)?
+        let .Some(b) = lex_peek(st, 0) else {
+            if !st.tmpl_depths.is_empty() {
+                fail ScriptError.new(st.line, st.col, "unterminated template expression")
+            }
+            tokens.push(make_simple_tok(.Eof, st.line, st.col))
+            break
+        }
+
+        if b == '"' || b == '\'' {
+            tokens.push(lex_string(mut st, b)?)
+            continue
+        }
+        if b == '`' {
+            let _ = lex_advance(mut st)
+            tokens.push(lex_template_chunk(mut st, false)?)
+            continue
+        }
+        if b == '{' {
+            let start_line: u64 = st.line
+            let start_col: u64 = st.col
+            let _ = lex_advance(mut st)
+            if !st.tmpl_depths.is_empty() {
+                let top_idx: u64 = st.tmpl_depths.len() - 1
+                st.tmpl_depths[top_idx] += 1
+            }
+            tokens.push(make_simple_tok(.LBrace, start_line, start_col))
+            continue
+        }
+        if b == '}' {
+            let start_line: u64 = st.line
+            let start_col: u64 = st.col
+            let _ = lex_advance(mut st)
+            if !st.tmpl_depths.is_empty() {
+                let top_idx: u64 = st.tmpl_depths.len() - 1
+                if st.tmpl_depths[top_idx] == 0 {
+                    st.tmpl_depths.truncate(top_idx)
+                    tokens.push(lex_template_chunk(mut st, true)?)
+                    continue
+                }
+                st.tmpl_depths[top_idx] -= 1
+            }
+            tokens.push(make_simple_tok(.RBrace, start_line, start_col))
+            continue
+        }
+        if is_ascii_digit(b) || (b == '.' && (lex_peek(st, 1) is .Some(nb)) && is_ascii_digit(nb)) {
+            tokens.push(lex_number(mut st)?)
+            continue
+        }
+        if is_ident_start(b) {
+            tokens.push(lex_ident(mut st))
+            continue
+        }
+        tokens.push(lex_operator(mut st, b)?)
+    }
+    tokens
+}

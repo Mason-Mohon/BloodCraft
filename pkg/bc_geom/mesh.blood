@@ -1,0 +1,1318 @@
+/// Indexed triangle mesh (`TriMesh`), exact divergence-theorem mass properties & inertia tensor,
+/// watertight/welding/crease-edge utilities, generalized winding number, and SAH BVH (`Bvh3`).
+namespace bc_geom
+
+/// Indexed 3D triangle mesh with per-triangle B-rep face IDs.
+pub struct TriMesh {
+    pub positions: Vec<bc_math.Vec3>
+    pub normals: Vec<bc_math.Vec3>
+    pub uvs: Vec<bc_math.Vec2>
+    pub indices: Vec<u32>
+    pub face_ids: Vec<u32>
+}
+
+/// Exact mass properties of a closed (or open) triangle mesh assuming unit density.
+pub struct MassProps {
+    pub volume: f64
+    pub surface_area: f64
+    pub centroid: bc_math.Vec3
+    pub inertia: bc_math.Mat3
+    pub principal_moments: bc_math.Vec3
+    pub principal_axes: bc_math.Mat3
+    pub aabb: bc_math.Aabb3
+    pub is_watertight: bool
+}
+
+/// Spatial hash cell key for vertex welding and canonical edge indexing.
+@derive(Copy, Eq, Hash)
+priv struct GridCellKey {
+    priv x: i64
+    priv y: i64
+    priv z: i64
+}
+
+/// Creates an empty `TriMesh`.
+pub fn TriMesh.new() -> TriMesh {
+    TriMesh {
+        positions: []
+        normals: []
+        uvs: []
+        indices: []
+        face_ids: []
+    }
+}
+
+pub fn TriMesh.tri_count(m: TriMesh) -> u64 {
+    m.indices.len() / 3
+}
+
+pub fn TriMesh.vertex_count(m: TriMesh) -> u64 {
+    m.positions.len()
+}
+
+/// Appends a single triangle `(a, b, c)` with flat face normal and `face_id`.
+pub fn TriMesh.push_tri(
+    mut m: TriMesh,
+    a: bc_math.Vec3,
+    b: bc_math.Vec3,
+    c: bc_math.Vec3,
+    face_id: u32,
+) {
+    let base = m.positions.len().to_u32()
+    let n = b.sub(a).cross(c.sub(a)).normalize()
+    m.positions.push(a)
+    m.positions.push(b)
+    m.positions.push(c)
+    m.normals.push(n)
+    m.normals.push(n)
+    m.normals.push(n)
+    m.uvs.push(bc_math.Vec2.zero())
+    m.uvs.push(bc_math.Vec2.zero())
+    m.uvs.push(bc_math.Vec2.zero())
+    m.indices.push(base)
+    m.indices.push(base + 1)
+    m.indices.push(base + 2)
+    m.face_ids.push(face_id)
+}
+
+/// Appends a quad `(a, b, c, d)` split into two triangles `(a, b, c)` and `(a, c, d)`.
+pub fn TriMesh.push_quad(
+    mut m: TriMesh,
+    a: bc_math.Vec3,
+    b: bc_math.Vec3,
+    c: bc_math.Vec3,
+    d: bc_math.Vec3,
+    face_id: u32,
+) {
+    let base = m.positions.len().to_u32()
+    let n = b.sub(a).cross(c.sub(a)).add(c.sub(a).cross(d.sub(a))).normalize()
+    m.positions.push(a)
+    m.positions.push(b)
+    m.positions.push(c)
+    m.positions.push(d)
+    m.normals.push(n)
+    m.normals.push(n)
+    m.normals.push(n)
+    m.normals.push(n)
+    m.uvs.push(bc_math.Vec2.new(0.0, 0.0))
+    m.uvs.push(bc_math.Vec2.new(1.0, 0.0))
+    m.uvs.push(bc_math.Vec2.new(1.0, 1.0))
+    m.uvs.push(bc_math.Vec2.new(0.0, 1.0))
+    m.indices.push(base)
+    m.indices.push(base + 1)
+    m.indices.push(base + 2)
+    m.indices.push(base)
+    m.indices.push(base + 2)
+    m.indices.push(base + 3)
+    m.face_ids.push(face_id)
+    m.face_ids.push(face_id)
+}
+
+/// Appends all geometry from `other` into `m`, offsetting vertex indices and `face_ids`.
+pub fn TriMesh.append_mesh(mut m: TriMesh, other: TriMesh, face_id_offset: u32) {
+    let base = m.positions.len().to_u32()
+    let nv = other.positions.len()
+    for i in 0..nv {
+        m.positions.push(other.positions[i])
+        let n = if i < other.normals.len() { other.normals[i] } else { bc_math.Vec3.unit_z() }
+        m.normals.push(n)
+        let uv = if i < other.uvs.len() { other.uvs[i] } else { bc_math.Vec2.zero() }
+        m.uvs.push(uv)
+    }
+    for i in 0..other.indices.len() {
+        m.indices.push(other.indices[i] + base)
+    }
+    let nt = other.tri_count()
+    for t in 0..nt {
+        let fid = if t < other.face_ids.len() { other.face_ids[t] } else { 0u32 }
+        m.face_ids.push(fid + face_id_offset)
+    }
+}
+
+/// Recomputes area-weighted smooth per-vertex normals in place.
+pub fn TriMesh.compute_smooth_normals(mut m: TriMesh) {
+    let nv = m.positions.len()
+    let acc = Vec.filled<bc_math.Vec3>(nv, bc_math.Vec3.zero())
+    let nt = m.tri_count()
+    for t in 0..nt {
+        let i0 = m.indices[t * 3].to_u64()
+        let i1 = m.indices[t * 3 + 1].to_u64()
+        let i2 = m.indices[t * 3 + 2].to_u64()
+        if i0 >= nv || i1 >= nv || i2 >= nv { continue }
+        let cr = m.positions[i1].sub(m.positions[i0]).cross(m.positions[i2].sub(m.positions[i0]))
+        acc[i0] = acc[i0].add(cr)
+        acc[i1] = acc[i1].add(cr)
+        acc[i2] = acc[i2].add(cr)
+    }
+    m.normals.clear()
+    for i in 0..nv {
+        m.normals.push(acc[i].try_normalize() ?? bc_math.Vec3.unit_z())
+    }
+}
+
+/// Splits shared vertices and assigns exact per-triangle flat normals in place.
+pub fn TriMesh.compute_flat_normals(mut m: TriMesh) {
+    let nt = m.tri_count()
+    let nv = m.positions.len()
+    let new_pos = Vec.with_capacity<bc_math.Vec3>(nt * 3)
+    let new_nrm = Vec.with_capacity<bc_math.Vec3>(nt * 3)
+    let new_uvs = Vec.with_capacity<bc_math.Vec2>(nt * 3)
+    let new_idx = Vec.with_capacity<u32>(nt * 3)
+    let new_fids = Vec.with_capacity<u32>(nt)
+
+    for t in 0..nt {
+        let i0 = m.indices[t * 3].to_u64()
+        let i1 = m.indices[t * 3 + 1].to_u64()
+        let i2 = m.indices[t * 3 + 2].to_u64()
+        if i0 >= nv || i1 >= nv || i2 >= nv { continue }
+        let p0 = m.positions[i0]
+        let p1 = m.positions[i1]
+        let p2 = m.positions[i2]
+        let n = p1.sub(p0).cross(p2.sub(p0)).try_normalize() ?? bc_math.Vec3.unit_z()
+        let base = new_pos.len().to_u32()
+        new_pos.push(p0)
+        new_pos.push(p1)
+        new_pos.push(p2)
+        new_nrm.push(n)
+        new_nrm.push(n)
+        new_nrm.push(n)
+        new_uvs.push(if i0 < m.uvs.len() { m.uvs[i0] } else { bc_math.Vec2.zero() })
+        new_uvs.push(if i1 < m.uvs.len() { m.uvs[i1] } else { bc_math.Vec2.zero() })
+        new_uvs.push(if i2 < m.uvs.len() { m.uvs[i2] } else { bc_math.Vec2.zero() })
+        new_idx.push(base)
+        new_idx.push(base + 1)
+        new_idx.push(base + 2)
+        new_fids.push(if t < m.face_ids.len() { m.face_ids[t] } else { 0u32 })
+    }
+
+    m.positions = new_pos
+    m.normals = new_nrm
+    m.uvs = new_uvs
+    m.indices = new_idx
+    m.face_ids = new_fids
+}
+
+/// Transforms mesh positions and normals in place by `mat` (flips triangle winding on reflections).
+pub fn TriMesh.transform(mut m: TriMesh, mat: bc_math.Mat4) {
+    for p in mut m.positions {
+        p = mat.transform_point(p)
+    }
+    for n in mut m.normals {
+        n = mat.transform_normal(n)
+    }
+    if mat.upper_mat3().det() < 0.0 {
+        let nt = m.tri_count()
+        for t in 0..nt {
+            let tmp = m.indices[t * 3 + 1]
+            m.indices[t * 3 + 1] = m.indices[t * 3 + 2]
+            m.indices[t * 3 + 2] = tmp
+        }
+    }
+}
+
+/// Computes the 3D axis-aligned bounding box of `m`.
+pub fn TriMesh.aabb(m: TriMesh) -> bc_math.Aabb3 {
+    let box3 = bc_math.Aabb3.empty()
+    for i in 0..m.positions.len() {
+        box3 = box3.include_point(m.positions[i])
+    }
+    box3
+}
+
+/// Maps each vertex position to a canonical welded vertex ID within `tol` using 27-neighbor spatial hashing.
+priv fn canonical_vertex_map(positions: [bc_math.Vec3], tol: f64) -> (Vec<u32>, Vec<bc_math.Vec3>) {
+    let cell = std.f64.max(tol, 1.0e-9)
+    let inv_cell = 1.0 / cell
+    let tol_sq = tol * tol
+    let buckets: Map<GridCellKey, Vec<u32>> = Map.new()
+    let remap = Vec.with_capacity<u32>(positions.len())
+    let unique_pos: Vec<bc_math.Vec3> = []
+
+    for i in 0..positions.len() {
+        let p = positions[i]
+        let gx = std.f64.floor(p.x * inv_cell).to_i64()
+        let gy = std.f64.floor(p.y * inv_cell).to_i64()
+        let gz = std.f64.floor(p.z * inv_cell).to_i64()
+        let found: Option<u32> = .None
+
+        let dx: i64 = -1
+        while dx <= 1 && found is .None {
+            let dy: i64 = -1
+            while dy <= 1 && found is .None {
+                let dz: i64 = -1
+                while dz <= 1 && found is .None {
+                    let key = GridCellKey { x: gx + dx, y: gy + dy, z: gz + dz }
+                    if buckets.get_view(key) is .Some(list) {
+                        for k in 0..list.len() {
+                            let cand = list[k]
+                            if p.dist_sq(unique_pos[cand.to_u64()]) <= tol_sq {
+                                found = .Some(cand)
+                                break
+                            }
+                        }
+                    }
+                    dz += 1
+                }
+                dy += 1
+            }
+            dx += 1
+        }
+
+        match found {
+            .Some(id) => remap.push(id)
+            .None => {
+                let new_id = unique_pos.len().to_u32()
+                unique_pos.push(p)
+                remap.push(new_id)
+                let key = GridCellKey { x: gx, y: gy, z: gz }
+                let existing = buckets.get_cloned(key) ?? []
+                existing.push(new_id)
+                let _ = buckets.insert(key, move existing)
+            }
+        }
+    }
+    (remap, unique_pos)
+}
+
+/// Welds vertices within `tol` and drops degenerate triangles.
+pub fn TriMesh.weld_vertices(m: TriMesh, tol: f64) -> TriMesh {
+    let (remap, unique_pos) = canonical_vertex_map(m.positions.view_of(), tol)
+    let new_nv = unique_pos.len()
+    let acc_nrm = Vec.filled<bc_math.Vec3>(new_nv, bc_math.Vec3.zero())
+    let new_uvs = Vec.filled<bc_math.Vec2>(new_nv, bc_math.Vec2.zero())
+    let uv_set = Vec.filled<bool>(new_nv, false)
+
+    for i in 0..m.positions.len() {
+        let dst = remap[i].to_u64()
+        if i < m.normals.len() {
+            acc_nrm[dst] = acc_nrm[dst].add(m.normals[i])
+        }
+        if !uv_set[dst] && i < m.uvs.len() {
+            new_uvs[dst] = m.uvs[i]
+            uv_set[dst] = true
+        }
+    }
+
+    let new_nrm = Vec.with_capacity<bc_math.Vec3>(new_nv)
+    for i in 0..new_nv {
+        new_nrm.push(acc_nrm[i].try_normalize() ?? bc_math.Vec3.unit_z())
+    }
+
+    let new_idx: Vec<u32> = []
+    let new_fids: Vec<u32> = []
+    let nt = m.tri_count()
+    let nv = m.positions.len()
+    for t in 0..nt {
+        let i0 = m.indices[t * 3].to_u64()
+        let i1 = m.indices[t * 3 + 1].to_u64()
+        let i2 = m.indices[t * 3 + 2].to_u64()
+        if i0 >= nv || i1 >= nv || i2 >= nv { continue }
+        let r0 = remap[i0]
+        let r1 = remap[i1]
+        let r2 = remap[i2]
+        if r0 == r1 || r1 == r2 || r2 == r0 { continue }
+        new_idx.push(r0)
+        new_idx.push(r1)
+        new_idx.push(r2)
+        new_fids.push(if t < m.face_ids.len() { m.face_ids[t] } else { 0u32 })
+    }
+
+    let out = TriMesh {
+        positions: unique_pos
+        normals: new_nrm
+        uvs: new_uvs
+        indices: new_idx
+        face_ids: new_fids
+    }
+    if m.normals.is_empty() {
+        out.compute_smooth_normals()
+    }
+    out
+}
+
+/// Packs a directed edge `(a, b)` into a `u64` key.
+priv fn pack_dir_edge(a: u32, b: u32) -> u64 {
+    (a.to_u64() << 32) | b.to_u64()
+}
+
+/// Packs an undirected edge `(min(a,b), max(a,b))` into a `u64` key.
+priv fn pack_undir_edge(a: u32, b: u32) -> u64 {
+    if a <= b { pack_dir_edge(a, b) } else { pack_dir_edge(b, a) }
+}
+
+/// Returns `true` iff `m` forms a closed 2-manifold (after canonicalizing coincident vertices):
+/// every directed half-edge appears once and has an opposite half-edge appearing once.
+pub fn TriMesh.is_watertight(m: TriMesh) -> bool {
+    let nt = m.tri_count()
+    if nt < 4 { return false }
+    let nv = m.positions.len()
+    let (remap, _) = canonical_vertex_map(m.positions.view_of(), 1.0e-7)
+    let half_edges: Map<u64, u32> = Map.new()
+    let keys: Vec<u64> = []
+    let valid_tris: u64 = 0
+
+    for t in 0..nt {
+        let i0 = m.indices[t * 3].to_u64()
+        let i1 = m.indices[t * 3 + 1].to_u64()
+        let i2 = m.indices[t * 3 + 2].to_u64()
+        if i0 >= nv || i1 >= nv || i2 >= nv { return false }
+        let a = remap[i0]
+        let b = remap[i1]
+        let c = remap[i2]
+        if a == b || b == c || c == a { continue }
+        valid_tris += 1
+        let e0 = pack_dir_edge(a, b)
+        let e1 = pack_dir_edge(b, c)
+        let e2 = pack_dir_edge(c, a)
+        let edges: [u64; 3] = [e0, e1, e2]
+        for k in 0..3u64 {
+            let ek = edges[k]
+            let cnt = half_edges.get_cloned(ek) ?? 0u32
+            if cnt == 0u32 { keys.push(ek) }
+            let _ = half_edges.insert(ek, cnt + 1u32)
+        }
+    }
+
+    if valid_tris < 4 { return false }
+    for i in 0..keys.len() {
+        let ek = keys[i]
+        let cnt = half_edges.get_cloned(ek) ?? 0u32
+        if cnt != 1u32 { return false }
+        let a = (ek >> 32).to_u32()
+        let b = (ek & 0xffff_ffffu64).to_u32()
+        let opp = pack_dir_edge(b, a)
+        let opp_cnt = half_edges.get_cloned(opp) ?? 0u32
+        if opp_cnt != 1u32 { return false }
+    }
+    true
+}
+
+/// Extracts crease and boundary edges where adjacent triangle dihedral angle exceeds `angle_deg`.
+pub fn TriMesh.extract_crease_edges(m: TriMesh, angle_deg: f64) -> Vec<(bc_math.Vec3, bc_math.Vec3)> {
+    let out: Vec<(bc_math.Vec3, bc_math.Vec3)> = []
+    let nt = m.tri_count()
+    let nv = m.positions.len()
+    if nt == 0 || nv == 0 { return out }
+
+    let (remap, unique_pos) = canonical_vertex_map(m.positions.view_of(), 1.0e-7)
+    let tri_normals = Vec.with_capacity<bc_math.Vec3>(nt)
+    let edge_tris: Map<u64, Vec<u64>> = Map.new()
+    let edge_keys: Vec<u64> = []
+
+    for t in 0..nt {
+        let i0 = m.indices[t * 3].to_u64()
+        let i1 = m.indices[t * 3 + 1].to_u64()
+        let i2 = m.indices[t * 3 + 2].to_u64()
+        if i0 >= nv || i1 >= nv || i2 >= nv {
+            tri_normals.push(bc_math.Vec3.zero())
+            continue
+        }
+        let a = remap[i0]
+        let b = remap[i1]
+        let c = remap[i2]
+        let n = unique_pos[b.to_u64()].sub(unique_pos[a.to_u64()])
+            .cross(unique_pos[c.to_u64()].sub(unique_pos[a.to_u64()]))
+            .try_normalize() ?? bc_math.Vec3.zero()
+        tri_normals.push(n)
+        if a == b || b == c || c == a { continue }
+
+        let es: [u64; 3] = [pack_undir_edge(a, b), pack_undir_edge(b, c), pack_undir_edge(c, a)]
+        for k in 0..3u64 {
+            let ek = es[k]
+            match edge_tris.get_cloned(ek) {
+                .Some(list) => {
+                    list.push(t)
+                    let _ = edge_tris.insert(ek, move list)
+                }
+                .None => {
+                    edge_keys.push(ek)
+                    let _ = edge_tris.insert(ek, [t])
+                }
+            }
+        }
+    }
+
+    let cos_thresh = std.f64.cos(bc_math.deg_to_rad(angle_deg))
+    for i in 0..edge_keys.len() {
+        let ek = edge_keys[i]
+        let inc = edge_tris.get_cloned(ek) ?? []
+        let is_crease = if inc.len() != 2 {
+            true
+        } else {
+            let n0 = tri_normals[inc[0]]
+            let n1 = tri_normals[inc[1]]
+            n0.dot(n1) < cos_thresh
+        }
+        if is_crease {
+            let a = ek >> 32
+            let b = ek & 0xffff_ffffu64
+            out.push((unique_pos[a], unique_pos[b]))
+        }
+    }
+    out
+}
+
+/// Sorts 3 eigenvalues ascending and keeps eigenvector columns right-handed (`det > 0`).
+priv fn sort_principal_axes(vals: bc_math.Vec3, vecs: bc_math.Mat3) -> (bc_math.Vec3, bc_math.Mat3) {
+    let ev: [f64; 3] = [vals.x, vals.y, vals.z]
+    let c0 = bc_math.Vec3.new(vecs.m00, vecs.m10, vecs.m20)
+    let c1 = bc_math.Vec3.new(vecs.m01, vecs.m11, vecs.m21)
+    let c2 = bc_math.Vec3.new(vecs.m02, vecs.m12, vecs.m22)
+    let cols: [bc_math.Vec3; 3] = [c0, c1, c2]
+
+    for i in 0..2u64 {
+        for j in (i + 1)..3u64 {
+            if ev[j] < ev[i] {
+                let tv = ev[i]
+                ev[i] = ev[j]
+                ev[j] = tv
+                let tc = cols[i]
+                cols[i] = cols[j]
+                cols[j] = tc
+            }
+        }
+    }
+    let m = bc_math.Mat3.from_cols(cols[0], cols[1], cols[2])
+    let fixed = if m.det() < 0.0 {
+        bc_math.Mat3.from_cols(cols[0], cols[1], cols[2].neg())
+    } else {
+        m
+    }
+    (bc_math.Vec3.new(ev[0], ev[1], ev[2]), fixed)
+}
+
+/// Computes exact signed volume, surface area, centroid, 3x3 inertia tensor (about centroid,
+/// unit density) and principal moments/axes via the divergence theorem and `bc_math.eigen_sym_3x3`.
+pub fn TriMesh.mass_properties(m: TriMesh) -> MassProps {
+    let box3 = m.aabb()
+    let watertight = m.is_watertight()
+    let nt = m.tri_count()
+    let nv = m.positions.len()
+    if nt == 0 || nv == 0 {
+        return MassProps {
+            volume: 0.0
+            surface_area: 0.0
+            centroid: bc_math.Vec3.zero()
+            inertia: bc_math.Mat3.zero()
+            principal_moments: bc_math.Vec3.zero()
+            principal_axes: bc_math.Mat3.identity()
+            aabb: box3
+            is_watertight: false
+        }
+    }
+
+    // Pass 1: surface area, signed volume, and centroid using origin shift to `box3.center()` for precision
+    let ref_pt = box3.center()
+    let area: f64 = 0.0
+    let vol6: f64 = 0.0
+    let c_acc = bc_math.Vec3.zero()
+    for t in 0..nt {
+        let i0 = m.indices[t * 3].to_u64()
+        let i1 = m.indices[t * 3 + 1].to_u64()
+        let i2 = m.indices[t * 3 + 2].to_u64()
+        if i0 >= nv || i1 >= nv || i2 >= nv { continue }
+        let v0 = m.positions[i0].sub(ref_pt)
+        let v1 = m.positions[i1].sub(ref_pt)
+        let v2 = m.positions[i2].sub(ref_pt)
+        area += 0.5 * v1.sub(v0).cross(v2.sub(v0)).len()
+        let d6 = v0.dot(v1.cross(v2))
+        vol6 += d6
+        c_acc = c_acc.add(v0.add(v1).add(v2).scale(d6))
+    }
+
+    let volume = vol6 / 6.0
+    let centroid = if std.f64.abs(vol6) > bc_math.EPS {
+        ref_pt.add(c_acc.scale(1.0 / (4.0 * vol6)))
+    } else {
+        ref_pt
+    }
+
+    // Pass 2: exact tetrahedron second moments relative to centroid (Tonon 2005)
+    let int_xx: f64 = 0.0
+    let int_yy: f64 = 0.0
+    let int_zz: f64 = 0.0
+    let int_xy: f64 = 0.0
+    let int_xz: f64 = 0.0
+    let int_yz: f64 = 0.0
+
+    for t in 0..nt {
+        let i0 = m.indices[t * 3].to_u64()
+        let i1 = m.indices[t * 3 + 1].to_u64()
+        let i2 = m.indices[t * 3 + 2].to_u64()
+        if i0 >= nv || i1 >= nv || i2 >= nv { continue }
+        let a = m.positions[i0].sub(centroid)
+        let b = m.positions[i1].sub(centroid)
+        let c = m.positions[i2].sub(centroid)
+        let det = a.dot(b.cross(c))
+        let k60 = det / 60.0
+        let k120 = det / 120.0
+        int_xx += k60 * (a.x * a.x + b.x * b.x + c.x * c.x + a.x * b.x + b.x * c.x + c.x * a.x)
+        int_yy += k60 * (a.y * a.y + b.y * b.y + c.y * c.y + a.y * b.y + b.y * c.y + c.y * a.y)
+        int_zz += k60 * (a.z * a.z + b.z * b.z + c.z * c.z + a.z * b.z + b.z * c.z + c.z * a.z)
+        int_xy += k120 * (
+            2.0 * (a.x * a.y + b.x * b.y + c.x * c.y)
+                + a.x * b.y + b.x * a.y + b.x * c.y + c.x * b.y + c.x * a.y + a.x * c.y
+        )
+        int_xz += k120 * (
+            2.0 * (a.x * a.z + b.x * b.z + c.x * c.z)
+                + a.x * b.z + b.x * a.z + b.x * c.z + c.x * b.z + c.x * a.z + a.x * c.z
+        )
+        int_yz += k120 * (
+            2.0 * (a.y * a.z + b.y * b.z + c.y * c.z)
+                + a.y * b.z + b.y * a.z + b.y * c.z + c.y * b.z + c.y * a.z + a.y * c.z
+        )
+    }
+
+    let inertia = bc_math.Mat3 {
+        m00: int_yy + int_zz, m01: -int_xy,          m02: -int_xz
+        m10: -int_xy,         m11: int_xx + int_zz,  m12: -int_yz
+        m20: -int_xz,         m21: -int_yz,          m22: int_xx + int_yy
+    }
+    let (ev_raw, ax_raw) = bc_math.eigen_sym_3x3(inertia)
+    let (principal_moments, principal_axes) = sort_principal_axes(ev_raw, ax_raw)
+
+    MassProps {
+        volume
+        surface_area: area
+        centroid
+        inertia
+        principal_moments
+        principal_axes
+        aabb: box3
+        is_watertight: watertight
+    }
+}
+
+/// Builds a watertight axis-aligned box mesh spanning `[min, max]` with 6 distinct face IDs (0..6).
+pub fn TriMesh.box_mesh(min: bc_math.Vec3, max: bc_math.Vec3) -> TriMesh {
+    let m = TriMesh.new()
+    let p000 = bc_math.Vec3.new(min.x, min.y, min.z)
+    let p100 = bc_math.Vec3.new(max.x, min.y, min.z)
+    let p110 = bc_math.Vec3.new(max.x, max.y, min.z)
+    let p010 = bc_math.Vec3.new(min.x, max.y, min.z)
+    let p001 = bc_math.Vec3.new(min.x, min.y, max.z)
+    let p101 = bc_math.Vec3.new(max.x, min.y, max.z)
+    let p111 = bc_math.Vec3.new(max.x, max.y, max.z)
+    let p011 = bc_math.Vec3.new(min.x, max.y, max.z)
+    // -Z, +Z, -Y, +Y, -X, +X (outward CCW)
+    m.push_quad(p000, p010, p110, p100, 0)
+    m.push_quad(p001, p101, p111, p011, 1)
+    m.push_quad(p000, p100, p101, p001, 2)
+    m.push_quad(p010, p011, p111, p110, 3)
+    m.push_quad(p000, p001, p011, p010, 4)
+    m.push_quad(p100, p110, p111, p101, 5)
+    m
+}
+
+/// Builds a watertight UV sphere mesh centered at `center` with radius `radius`.
+pub fn TriMesh.uv_sphere(center: bc_math.Vec3, radius: f64, stacks: u64, slices: u64) -> TriMesh {
+    let st = if stacks < 3 { 3 } else { stacks }
+    let sl = if slices < 3 { 3 } else { slices }
+    let m = TriMesh.new()
+    let north = bc_math.Vec3.new(center.x, center.y, center.z + radius)
+    let south = bc_math.Vec3.new(center.x, center.y, center.z - radius)
+    m.positions.push(north)
+    m.normals.push(bc_math.Vec3.unit_z())
+    m.uvs.push(bc_math.Vec2.new(0.5, 1.0))
+
+    for i in 1..st {
+        let phi = std.f64.PI * (i.to_f64() / st.to_f64())
+        let (sp, cp) = std.f64.sin_cos(phi)
+        for j in 0..sl {
+            let theta = std.f64.TAU * (j.to_f64() / sl.to_f64())
+            let (st_a, ct_a) = std.f64.sin_cos(theta)
+            let dir = bc_math.Vec3.new(sp * ct_a, sp * st_a, cp)
+            m.positions.push(center.add(dir.scale(radius)))
+            m.normals.push(dir)
+            m.uvs.push(bc_math.Vec2.new(j.to_f64() / sl.to_f64(), 1.0 - i.to_f64() / st.to_f64()))
+        }
+    }
+
+    let south_idx = m.positions.len().to_u32()
+    m.positions.push(south)
+    m.normals.push(bc_math.Vec3.new(0.0, 0.0, -1.0))
+    m.uvs.push(bc_math.Vec2.new(0.5, 0.0))
+
+    // Top cap
+    for j in 0..sl {
+        let next = if j + 1 < sl { j + 1 } else { 0 }
+        m.indices.push(0u32)
+        m.indices.push((1 + j).to_u32())
+        m.indices.push((1 + next).to_u32())
+        m.face_ids.push(0u32)
+    }
+    // Middle bands
+    for i in 0..(st - 2) {
+        let row0 = 1 + i * sl
+        let row1 = 1 + (i + 1) * sl
+        for j in 0..sl {
+            let next = if j + 1 < sl { j + 1 } else { 0 }
+            let a = (row0 + j).to_u32()
+            let b = (row1 + j).to_u32()
+            let c = (row1 + next).to_u32()
+            let d = (row0 + next).to_u32()
+            m.indices.push(a)
+            m.indices.push(b)
+            m.indices.push(c)
+            m.face_ids.push(0u32)
+            m.indices.push(a)
+            m.indices.push(c)
+            m.indices.push(d)
+            m.face_ids.push(0u32)
+        }
+    }
+    // Bottom cap
+    let last_row = 1 + (st - 2) * sl
+    for j in 0..sl {
+        let next = if j + 1 < sl { j + 1 } else { 0 }
+        m.indices.push(south_idx)
+        m.indices.push((last_row + next).to_u32())
+        m.indices.push((last_row + j).to_u32())
+        m.face_ids.push(0u32)
+    }
+    m
+}
+
+// ---------------------------------------------------------------------------
+// Generalized Winding Number & Triangle-Triangle Intersection
+// ---------------------------------------------------------------------------
+
+/// Computes the exact generalized winding number of `mesh` at query point `p`
+/// via van Oosterom & Strackee's solid-angle formula (`~1.0` inside, `~0.0` outside).
+pub fn generalized_winding_number(mesh: TriMesh, p: bc_math.Vec3) -> f64 {
+    let nt = mesh.tri_count()
+    let nv = mesh.positions.len()
+    let omega_sum: f64 = 0.0
+    for t in 0..nt {
+        let i0 = mesh.indices[t * 3].to_u64()
+        let i1 = mesh.indices[t * 3 + 1].to_u64()
+        let i2 = mesh.indices[t * 3 + 2].to_u64()
+        if i0 >= nv || i1 >= nv || i2 >= nv { continue }
+        let va = mesh.positions[i0].sub(p)
+        let vb = mesh.positions[i1].sub(p)
+        let vc = mesh.positions[i2].sub(p)
+        let la = va.len()
+        let lb = vb.len()
+        let lc = vc.len()
+        if la <= 1.0e-12 || lb <= 1.0e-12 || lc <= 1.0e-12 {
+            continue
+        }
+        let num = va.dot(vb.cross(vc))
+        let den = la * lb * lc + va.dot(vb) * lc + vb.dot(vc) * la + vc.dot(va) * lb
+        omega_sum += 2.0 * std.f64.atan2(num, den)
+    }
+    omega_sum / (4.0 * std.f64.PI)
+}
+
+/// Projects a 3D point onto 2D by dropping coordinate axis `drop_axis` (`0=x, 1=y, 2=z`).
+priv fn project_drop_axis(p: bc_math.Vec3, drop_axis: u8) -> bc_math.Vec2 {
+    if drop_axis == 0u8 { bc_math.Vec2.new(p.y, p.z) }
+    else if drop_axis == 1u8 { bc_math.Vec2.new(p.x, p.z) }
+    else { bc_math.Vec2.new(p.x, p.y) }
+}
+
+/// Tests whether 3D segment `(p, q)` intersects triangle `(t0, t1, t2)`.
+priv fn segment_triangle_intersect_3d(
+    p: bc_math.Vec3,
+    q: bc_math.Vec3,
+    t0: bc_math.Vec3,
+    t1: bc_math.Vec3,
+    t2: bc_math.Vec3,
+) -> bool {
+    let dir = q.sub(p)
+    let len = dir.len()
+    if len <= bc_math.EPS {
+        let (d, _) = bc_math.point_triangle_dist_3d(p, t0, t1, t2)
+        return d <= 1.0e-9
+    }
+    let ray = bc_math.Ray3 { origin: p, dir: dir.scale(1.0 / len) }
+    if bc_math.ray_triangle_intersect(ray, t0, t1, t2) is .Some((t, _, _)) {
+        if t <= len + 1.0e-9 {
+            return true
+        }
+    }
+    false
+}
+
+/// Exact 3D triangle-triangle intersection test (coplanar + general edge-triangle).
+priv fn tri_tri_intersect_3d(
+    a0: bc_math.Vec3,
+    a1: bc_math.Vec3,
+    a2: bc_math.Vec3,
+    b0: bc_math.Vec3,
+    b1: bc_math.Vec3,
+    b2: bc_math.Vec3,
+) -> bool {
+    let ba = bc_math.Aabb3.from_point(a0).include_point(a1).include_point(a2)
+    let bb = bc_math.Aabb3.from_point(b0).include_point(b1).include_point(b2)
+    if !ba.intersects(bb) { return false }
+
+    let na = a1.sub(a0).cross(a2.sub(a0))
+    let nb = b1.sub(b0).cross(b2.sub(b0))
+    let na_len = na.len()
+    let nb_len = nb.len()
+    if na_len <= bc_math.EPS || nb_len <= bc_math.EPS { return false }
+    let una = na.scale(1.0 / na_len)
+    let unb = nb.scale(1.0 / nb_len)
+
+    let da0 = a0.sub(b0).dot(unb)
+    let da1 = a1.sub(b0).dot(unb)
+    let da2 = a2.sub(b0).dot(unb)
+    let tol = 1.0e-9
+    if (da0 > tol && da1 > tol && da2 > tol) || (da0 < -tol && da1 < -tol && da2 < -tol) {
+        return false
+    }
+
+    let db0 = b0.sub(a0).dot(una)
+    let db1 = b1.sub(a0).dot(una)
+    let db2 = b2.sub(a0).dot(una)
+    if (db0 > tol && db1 > tol && db2 > tol) || (db0 < -tol && db1 < -tol && db2 < -tol) {
+        return false
+    }
+
+    // Coplanar case: project to 2D on dominant normal axis
+    if std.f64.abs(da0) <= tol && std.f64.abs(da1) <= tol && std.f64.abs(da2) <= tol {
+        let axis = una.max_axis()
+        let pa0 = project_drop_axis(a0, axis)
+        let pa1 = project_drop_axis(a1, axis)
+        let pa2 = project_drop_axis(a2, axis)
+        let pb0 = project_drop_axis(b0, axis)
+        let pb1 = project_drop_axis(b1, axis)
+        let pb2 = project_drop_axis(b2, axis)
+        if bc_math.point_in_triangle_2d(pa0, pb0, pb1, pb2)
+            || bc_math.point_in_triangle_2d(pa1, pb0, pb1, pb2)
+            || bc_math.point_in_triangle_2d(pa2, pb0, pb1, pb2)
+            || bc_math.point_in_triangle_2d(pb0, pa0, pa1, pa2)
+            || bc_math.point_in_triangle_2d(pb1, pa0, pa1, pa2)
+            || bc_math.point_in_triangle_2d(pb2, pa0, pa1, pa2)
+        {
+            return true
+        }
+        let ea: [(bc_math.Vec2, bc_math.Vec2); 3] = [(pa0, pa1), (pa1, pa2), (pa2, pa0)]
+        let eb: [(bc_math.Vec2, bc_math.Vec2); 3] = [(pb0, pb1), (pb1, pb2), (pb2, pb0)]
+        for i in 0..3u64 {
+            let (s0, s1) = ea[i]
+            for j in 0..3u64 {
+                let (t0, t1) = eb[j]
+                if bc_math.segments_intersect_2d(s0, s1, t0, t1) is .Some(_) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    // Non-coplanar case: intersection exists iff an edge of A hits B or an edge of B hits A
+    if segment_triangle_intersect_3d(a0, a1, b0, b1, b2)
+        || segment_triangle_intersect_3d(a1, a2, b0, b1, b2)
+        || segment_triangle_intersect_3d(a2, a0, b0, b1, b2)
+        || segment_triangle_intersect_3d(b0, b1, a0, a1, a2)
+        || segment_triangle_intersect_3d(b1, b2, a0, a1, a2)
+        || segment_triangle_intersect_3d(b2, b0, a0, a1, a2)
+    {
+        return true
+    }
+
+    // Handle rare case where one edge lies strictly inside the other triangle's plane
+    let (d_a0, _) = bc_math.point_triangle_dist_3d(a0, b0, b1, b2)
+    let (d_a1, _) = bc_math.point_triangle_dist_3d(a1, b0, b1, b2)
+    let (d_a2, _) = bc_math.point_triangle_dist_3d(a2, b0, b1, b2)
+    let (d_b0, _) = bc_math.point_triangle_dist_3d(b0, a0, a1, a2)
+    let (d_b1, _) = bc_math.point_triangle_dist_3d(b1, a0, a1, a2)
+    let (d_b2, _) = bc_math.point_triangle_dist_3d(b2, a0, a1, a2)
+    d_a0 <= tol || d_a1 <= tol || d_a2 <= tol || d_b0 <= tol || d_b1 <= tol || d_b2 <= tol
+}
+
+// ---------------------------------------------------------------------------
+// SAH Bounding Volume Hierarchy (Bvh3)
+// ---------------------------------------------------------------------------
+
+/// Flat BVH node: when `is_leaf` is true, primitives are `tri_indices[left_or_first .. +count]`;
+/// when false, children are `nodes[left_or_first]` and `nodes[left_or_first + 1]`.
+@derive(Copy, Eq)
+pub struct BvhNode {
+    pub aabb: bc_math.Aabb3
+    pub left_or_first: u32
+    pub count: u32
+    pub is_leaf: bool
+}
+
+/// Flat-array SAH Bounding Volume Hierarchy over a `TriMesh`.
+pub struct Bvh3 {
+    pub nodes: Vec<BvhNode>
+    pub tri_indices: Vec<u32>
+}
+
+/// Squared distance from point `p` to an `Aabb3` (0.0 when inside).
+priv fn aabb_point_dist_sq(b: bc_math.Aabb3, p: bc_math.Vec3) -> f64 {
+    let dx = if p.x < b.min.x { b.min.x - p.x } else if p.x > b.max.x { p.x - b.max.x } else { 0.0 }
+    let dy = if p.y < b.min.y { b.min.y - p.y } else if p.y > b.max.y { p.y - b.max.y } else { 0.0 }
+    let dz = if p.z < b.min.z { b.min.z - p.z } else if p.z > b.max.z { p.z - b.max.z } else { 0.0 }
+    dx * dx + dy * dy + dz * dz
+}
+
+priv fn vec3_axis(v: bc_math.Vec3, axis: u64) -> f64 {
+    if axis == 0 { v.x } else if axis == 1 { v.y } else { v.z }
+}
+
+/// Builds a binned-SAH BVH over all triangles in `mesh`.
+pub fn Bvh3.build(mesh: TriMesh) -> Bvh3 {
+    let nt = mesh.tri_count()
+    let nv = mesh.positions.len()
+    if nt == 0 || nv == 0 {
+        return Bvh3 { nodes: [], tri_indices: [] }
+    }
+
+    let tri_aabbs = Vec.with_capacity<bc_math.Aabb3>(nt)
+    let tri_centroids = Vec.with_capacity<bc_math.Vec3>(nt)
+    let tri_indices = Vec.with_capacity<u32>(nt)
+
+    let root_box = bc_math.Aabb3.empty()
+    for t in 0..nt {
+        let i0 = mesh.indices[t * 3].to_u64()
+        let i1 = mesh.indices[t * 3 + 1].to_u64()
+        let i2 = mesh.indices[t * 3 + 2].to_u64()
+        let tb = if i0 < nv && i1 < nv && i2 < nv {
+            bc_math.Aabb3.from_point(mesh.positions[i0])
+                .include_point(mesh.positions[i1])
+                .include_point(mesh.positions[i2])
+        } else {
+            bc_math.Aabb3.from_point(bc_math.Vec3.zero())
+        }
+        tri_aabbs.push(tb)
+        tri_centroids.push(tb.center())
+        tri_indices.push(t.to_u32())
+        root_box = root_box.union(tb)
+    }
+
+    let nodes: Vec<BvhNode> = []
+    nodes.push(BvhNode {
+        aabb: root_box
+        left_or_first: 0u32
+        count: nt.to_u32()
+        is_leaf: true
+    })
+
+    let stack: Vec<u64> = [0u64]
+    while !stack.is_empty() {
+        let last = stack.len() - 1
+        let node_idx = stack[last]
+        stack.truncate(last)
+
+        let first = nodes[node_idx].left_or_first.to_u64()
+        let count = nodes[node_idx].count.to_u64()
+        if count <= 4 { continue }
+
+        let c_box = bc_math.Aabb3.empty()
+        for i in first..(first + count) {
+            c_box = c_box.include_point(tri_centroids[tri_indices[i].to_u64()])
+        }
+        let c_size = c_box.size()
+
+        // 8-bin SAH evaluation across X, Y, Z axes
+        let best_cost = count.to_f64() * nodes[node_idx].aabb.surface_area()
+        let best_axis: u64 = 0
+        let best_split: f64 = 0.0
+        let found_split = false
+
+        for axis in 0..3u64 {
+            let extent = vec3_axis(c_size, axis)
+            if extent <= 1.0e-12 { continue }
+            let lo = vec3_axis(c_box.min, axis)
+            let bin_boxes = Vec.filled<bc_math.Aabb3>(8, bc_math.Aabb3.empty())
+            let bin_counts = Vec.filled<u64>(8, 0)
+            let inv_ext = 8.0 / extent
+
+            for i in first..(first + count) {
+                let ti = tri_indices[i].to_u64()
+                let pos = vec3_axis(tri_centroids[ti], axis)
+                let b_raw = std.f64.floor((pos - lo) * inv_ext).to_i64()
+                let b_idx = if b_raw < 0 { 0u64 } else if b_raw > 7 { 7u64 } else { b_raw.to_u64() }
+                bin_counts[b_idx] = bin_counts[b_idx] + 1
+                bin_boxes[b_idx] = bin_boxes[b_idx].union(tri_aabbs[ti])
+            }
+
+            let left_area = Vec.filled<f64>(7, 0.0)
+            let left_cnt = Vec.filled<u64>(7, 0)
+            let acc_box = bc_math.Aabb3.empty()
+            let acc_c: u64 = 0
+            for b in 0..7u64 {
+                acc_c += bin_counts[b]
+                acc_box = acc_box.union(bin_boxes[b])
+                left_cnt[b] = acc_c
+                left_area[b] = acc_box.surface_area()
+            }
+
+            let r_box = bc_math.Aabb3.empty()
+            let r_cnt: u64 = 0
+            let step: u64 = 0
+            while step < 7 {
+                let b = 7 - step
+                r_cnt += bin_counts[b]
+                r_box = r_box.union(bin_boxes[b])
+                let split_idx = b - 1
+                let lc = left_cnt[split_idx]
+                if lc > 0 && r_cnt > 0 {
+                    let cost = lc.to_f64() * left_area[split_idx] + r_cnt.to_f64() * r_box.surface_area()
+                    if cost < best_cost {
+                        best_cost = cost
+                        best_axis = axis
+                        best_split = lo + extent * ((split_idx + 1).to_f64() / 8.0)
+                        found_split = true
+                    }
+                }
+                step += 1
+            }
+        }
+
+        if !found_split { continue }
+
+        // Partition `tri_indices[first .. first + count]` around `best_split`
+        let i = first
+        let j = first + count
+        while i < j {
+            let ti = tri_indices[i].to_u64()
+            if vec3_axis(tri_centroids[ti], best_axis) < best_split {
+                i += 1
+            } else {
+                j -= 1
+                let tmp = tri_indices[i]
+                tri_indices[i] = tri_indices[j]
+                tri_indices[j] = tmp
+            }
+        }
+
+        let left_count = i - first
+        if left_count == 0 || left_count == count {
+            // Median fallback if numerical ties put all on one side
+            left_count = count / 2
+        }
+        let right_count = count - left_count
+
+        let left_box = bc_math.Aabb3.empty()
+        for k in first..(first + left_count) {
+            left_box = left_box.union(tri_aabbs[tri_indices[k].to_u64()])
+        }
+        let right_box = bc_math.Aabb3.empty()
+        for k in (first + left_count)..(first + count) {
+            right_box = right_box.union(tri_aabbs[tri_indices[k].to_u64()])
+        }
+
+        let left_node_idx = nodes.len()
+        nodes.push(BvhNode {
+            aabb: left_box
+            left_or_first: first.to_u32()
+            count: left_count.to_u32()
+            is_leaf: true
+        })
+        nodes.push(BvhNode {
+            aabb: right_box
+            left_or_first: (first + left_count).to_u32()
+            count: right_count.to_u32()
+            is_leaf: true
+        })
+
+        nodes[node_idx].left_or_first = left_node_idx.to_u32()
+        nodes[node_idx].count = 0u32
+        nodes[node_idx].is_leaf = false
+
+        stack.push(left_node_idx + 1)
+        stack.push(left_node_idx)
+    }
+
+    Bvh3 { nodes, tri_indices }
+}
+
+/// Raycasts `ray` against `mesh` accelerated by `bvh`.
+/// Returns closest hit `(t, tri_idx, hit_pos, hit_normal)` with `t >= 0`.
+pub fn Bvh3.raycast(
+    bvh: Bvh3,
+    mesh: TriMesh,
+    ray: bc_math.Ray3,
+) -> Option<(f64, u32, bc_math.Vec3, bc_math.Vec3)> {
+    if bvh.nodes.is_empty() { return .None }
+    let root_hit = bvh.nodes[0].aabb.intersect_ray(ray)
+    if root_hit is .None { return .None }
+
+    let best_t = std.f64.INFINITY
+    let best_tri: u32 = 0
+    let best_n = bc_math.Vec3.zero()
+    let has_hit = false
+    let nv = mesh.positions.len()
+
+    let stack: Vec<u64> = [0u64]
+    while !stack.is_empty() {
+        let last = stack.len() - 1
+        let idx = stack[last]
+        stack.truncate(last)
+
+        let node = bvh.nodes[idx]
+        match node.aabb.intersect_ray(ray) {
+            .None => continue
+            .Some((tmin, _)) => {
+                if tmin > best_t { continue }
+            }
+        }
+
+        if node.is_leaf {
+            let first = node.left_or_first.to_u64()
+            let end = first + node.count.to_u64()
+            for k in first..end {
+                let tri_id = bvh.tri_indices[k]
+                let t_u = tri_id.to_u64()
+                let i0 = mesh.indices[t_u * 3].to_u64()
+                let i1 = mesh.indices[t_u * 3 + 1].to_u64()
+                let i2 = mesh.indices[t_u * 3 + 2].to_u64()
+                if i0 >= nv || i1 >= nv || i2 >= nv { continue }
+                let a = mesh.positions[i0]
+                let b = mesh.positions[i1]
+                let c = mesh.positions[i2]
+                if bc_math.ray_triangle_intersect(ray, a, b, c) is .Some((t, _, _)) {
+                    if t < best_t {
+                        best_t = t
+                        best_tri = tri_id
+                        best_n = b.sub(a).cross(c.sub(a)).normalize()
+                        has_hit = true
+                    }
+                }
+            }
+        } else {
+            let left = node.left_or_first.to_u64()
+            let right = left + 1
+            let hl = bvh.nodes[left].aabb.intersect_ray(ray)
+            let hr = bvh.nodes[right].aabb.intersect_ray(ray)
+            match (hl, hr) {
+                (.Some((tl, _)), .Some((tr, _))) => {
+                    if tl <= tr {
+                        if tr <= best_t { stack.push(right) }
+                        if tl <= best_t { stack.push(left) }
+                    } else {
+                        if tl <= best_t { stack.push(left) }
+                        if tr <= best_t { stack.push(right) }
+                    }
+                }
+                (.Some((tl, _)), .None) => {
+                    if tl <= best_t { stack.push(left) }
+                }
+                (.None, .Some((tr, _))) => {
+                    if tr <= best_t { stack.push(right) }
+                }
+                (.None, .None) => {}
+            }
+        }
+    }
+
+    if has_hit {
+        .Some((best_t, best_tri, ray.at(best_t), best_n))
+    } else {
+        .None
+    }
+}
+
+/// Finds the closest point on `mesh` to `p` accelerated by `bvh`.
+/// Returns `(distance, tri_idx, closest_pos)`.
+pub fn Bvh3.closest_point(
+    bvh: Bvh3,
+    mesh: TriMesh,
+    p: bc_math.Vec3,
+) -> Option<(f64, u32, bc_math.Vec3)> {
+    if bvh.nodes.is_empty() { return .None }
+    let best_d2 = std.f64.INFINITY
+    let best_tri: u32 = 0
+    let best_pt = bc_math.Vec3.zero()
+    let found = false
+    let nv = mesh.positions.len()
+
+    let stack: Vec<u64> = [0u64]
+    while !stack.is_empty() {
+        let last = stack.len() - 1
+        let idx = stack[last]
+        stack.truncate(last)
+
+        let node = bvh.nodes[idx]
+        if aabb_point_dist_sq(node.aabb, p) >= best_d2 { continue }
+
+        if node.is_leaf {
+            let first = node.left_or_first.to_u64()
+            let end = first + node.count.to_u64()
+            for k in first..end {
+                let tri_id = bvh.tri_indices[k]
+                let t_u = tri_id.to_u64()
+                let i0 = mesh.indices[t_u * 3].to_u64()
+                let i1 = mesh.indices[t_u * 3 + 1].to_u64()
+                let i2 = mesh.indices[t_u * 3 + 2].to_u64()
+                if i0 >= nv || i1 >= nv || i2 >= nv { continue }
+                let (d, cp) = bc_math.point_triangle_dist_3d(
+                    p,
+                    mesh.positions[i0],
+                    mesh.positions[i1],
+                    mesh.positions[i2],
+                )
+                let d2 = d * d
+                if d2 < best_d2 {
+                    best_d2 = d2
+                    best_tri = tri_id
+                    best_pt = cp
+                    found = true
+                }
+            }
+        } else {
+            let left = node.left_or_first.to_u64()
+            let right = left + 1
+            let dl = aabb_point_dist_sq(bvh.nodes[left].aabb, p)
+            let dr = aabb_point_dist_sq(bvh.nodes[right].aabb, p)
+            if dl <= dr {
+                if dr < best_d2 { stack.push(right) }
+                if dl < best_d2 { stack.push(left) }
+            } else {
+                if dl < best_d2 { stack.push(left) }
+                if dr < best_d2 { stack.push(right) }
+            }
+        }
+    }
+
+    if found {
+        .Some((std.f64.sqrt(best_d2), best_tri, best_pt))
+    } else {
+        .None
+    }
+}
+
+/// Tests whether two triangle meshes intersect using dual-BVH traversal and exact triangle-triangle tests.
+pub fn Bvh3.intersects_mesh(
+    bvh_a: Bvh3,
+    mesh_a: TriMesh,
+    bvh_b: Bvh3,
+    mesh_b: TriMesh,
+) -> bool {
+    if bvh_a.nodes.is_empty() || bvh_b.nodes.is_empty() { return false }
+    if !bvh_a.nodes[0].aabb.intersects(bvh_b.nodes[0].aabb) { return false }
+
+    let nva = mesh_a.positions.len()
+    let nvb = mesh_b.positions.len()
+    let stack: Vec<(u64, u64)> = [(0u64, 0u64)]
+
+    while !stack.is_empty() {
+        let last = stack.len() - 1
+        let (ia, ib) = stack[last]
+        stack.truncate(last)
+
+        let na = bvh_a.nodes[ia]
+        let nb = bvh_b.nodes[ib]
+        if !na.aabb.intersects(nb.aabb) { continue }
+
+        if na.is_leaf && nb.is_leaf {
+            let fa = na.left_or_first.to_u64()
+            let ea = fa + na.count.to_u64()
+            let fb = nb.left_or_first.to_u64()
+            let eb = fb + nb.count.to_u64()
+            for ka in fa..ea {
+                let ta = bvh_a.tri_indices[ka].to_u64()
+                let a0i = mesh_a.indices[ta * 3].to_u64()
+                let a1i = mesh_a.indices[ta * 3 + 1].to_u64()
+                let a2i = mesh_a.indices[ta * 3 + 2].to_u64()
+                if a0i >= nva || a1i >= nva || a2i >= nva { continue }
+                let a0 = mesh_a.positions[a0i]
+                let a1 = mesh_a.positions[a1i]
+                let a2 = mesh_a.positions[a2i]
+                for kb in fb..eb {
+                    let tb = bvh_b.tri_indices[kb].to_u64()
+                    let b0i = mesh_b.indices[tb * 3].to_u64()
+                    let b1i = mesh_b.indices[tb * 3 + 1].to_u64()
+                    let b2i = mesh_b.indices[tb * 3 + 2].to_u64()
+                    if b0i >= nvb || b1i >= nvb || b2i >= nvb { continue }
+                    if tri_tri_intersect_3d(
+                        a0, a1, a2,
+                        mesh_b.positions[b0i], mesh_b.positions[b1i], mesh_b.positions[b2i],
+                    ) {
+                        return true
+                    }
+                }
+            }
+        } else if na.is_leaf {
+            let lb = nb.left_or_first.to_u64()
+            stack.push((ia, lb))
+            stack.push((ia, lb + 1))
+        } else if nb.is_leaf {
+            let la = na.left_or_first.to_u64()
+            stack.push((la, ib))
+            stack.push((la + 1, ib))
+        } else if na.aabb.surface_area() >= nb.aabb.surface_area() {
+            let la = na.left_or_first.to_u64()
+            stack.push((la, ib))
+            stack.push((la + 1, ib))
+        } else {
+            let lb = nb.left_or_first.to_u64()
+            stack.push((ia, lb))
+            stack.push((ia, lb + 1))
+        }
+    }
+    false
+}
+
+/// Counts ray-mesh intersections via BVH and flags whether any hit grazed an edge/vertex.
+priv fn bvh_ray_parity(bvh: Bvh3, mesh: TriMesh, ray: bc_math.Ray3) -> (u64, bool) {
+    let hits: u64 = 0
+    let grazing = false
+    let nv = mesh.positions.len()
+    let stack: Vec<u64> = [0u64]
+    while !stack.is_empty() {
+        let last = stack.len() - 1
+        let idx = stack[last]
+        stack.truncate(last)
+
+        let node = bvh.nodes[idx]
+        if node.aabb.intersect_ray(ray) is .None { continue }
+        if node.is_leaf {
+            let first = node.left_or_first.to_u64()
+            let end = first + node.count.to_u64()
+            for k in first..end {
+                let t_u = bvh.tri_indices[k].to_u64()
+                let i0 = mesh.indices[t_u * 3].to_u64()
+                let i1 = mesh.indices[t_u * 3 + 1].to_u64()
+                let i2 = mesh.indices[t_u * 3 + 2].to_u64()
+                if i0 >= nv || i1 >= nv || i2 >= nv { continue }
+                if bc_math.ray_triangle_intersect(
+                    ray,
+                    mesh.positions[i0],
+                    mesh.positions[i1],
+                    mesh.positions[i2],
+                ) is .Some((t, u, v)) {
+                    hits += 1
+                    if t < 1.0e-6 || u < 1.0e-5 || v < 1.0e-5 || u + v > 1.0 - 1.0e-5 {
+                        grazing = true
+                    }
+                }
+            }
+        } else {
+            let left = node.left_or_first.to_u64()
+            stack.push(left)
+            stack.push(left + 1)
+        }
+    }
+    (hits, grazing)
+}
+
+/// Point-in-solid containment test combining BVH ray-casting odd-even parity
+/// with exact generalized winding-number verification on grazing/ambiguous cases.
+pub fn Bvh3.point_inside_mesh(bvh: Bvh3, mesh: TriMesh, p: bc_math.Vec3) -> bool {
+    if bvh.nodes.is_empty() { return false }
+    if !bvh.nodes[0].aabb.contains_point(p) { return false }
+
+    // Irrational ray directions to avoid axis-aligned edges and vertices
+    let d1 = bc_math.Vec3.new(1.0, 0.3713906763541037, 0.2141592653589793).normalize()
+    let (c1, g1) = bvh_ray_parity(bvh, mesh, bc_math.Ray3 { origin: p, dir: d1 })
+    if !g1 {
+        let parity1 = (c1 % 2) == 1
+        // Cross-check with second ray to catch any hidden seam coincidence
+        let d2 = bc_math.Vec3.new(-0.4142135623730950, 1.0, 0.2718281828459045).normalize()
+        let (c2, g2) = bvh_ray_parity(bvh, mesh, bc_math.Ray3 { origin: p, dir: d2 })
+        if !g2 && ((c2 % 2) == 1) == parity1 {
+            return parity1
+        }
+    }
+
+    // Winding number check resolves edge/vertex grazes and non-axis degeneracies cleanly
+    let wn = generalized_winding_number(mesh, p)
+    std.f64.abs(wn) > 0.5
+}

@@ -1,0 +1,612 @@
+/// Parametric expression evaluator with dimensional unit algebra and CAD math library.
+namespace bc_expr
+
+/// Evaluates a parsed `Expr` against a parameter environment `env`.
+pub fn eval_expr(expr: Expr, env: Map<str, Quantity>) -> Quantity fails { ExprError } {
+    if expr.nodes.is_empty() || expr.root >= expr.nodes.len() {
+        fail ExprError { message: "empty or invalid expression AST", offset: 0 }
+    }
+    let q: Quantity = eval_node(expr, expr.root, env, 0)?
+    if !q.value.is_finite() {
+        fail ExprError { message: "result is not a finite number", offset: 0 }
+    }
+    q
+}
+
+/// Parses and evaluates `src` against `env`.
+pub fn eval_str(src: str, env: Map<str, Quantity>) -> Quantity fails { ExprError } {
+    let expr: Expr = parse(src)?
+    eval_expr(expr, env)?
+}
+
+/// Evaluates `src` expecting a length (or bare scalar interpreted in canonical mm).
+pub fn eval_length_mm(src: str, env: Map<str, Quantity>) -> f64 fails { ExprError } {
+    let q: Quantity = eval_str(src, env)?
+    match q.dim {
+        .Length | .Scalar => q.value
+        _ => fail ExprError { message: "expected length, got ${q.dim.label()}", offset: 0 }
+    }
+}
+
+/// Evaluates `src` expecting an angle (or bare scalar interpreted in canonical radians).
+pub fn eval_angle_rad(src: str, env: Map<str, Quantity>) -> f64 fails { ExprError } {
+    let q: Quantity = eval_str(src, env)?
+    match q.dim {
+        .Angle | .Scalar => q.value
+        _ => fail ExprError { message: "expected angle, got ${q.dim.label()}", offset: 0 }
+    }
+}
+
+/// Evaluates `src` expecting a dimensionless scalar.
+pub fn eval_scalar(src: str, env: Map<str, Quantity>) -> f64 fails { ExprError } {
+    let q: Quantity = eval_str(src, env)?
+    if q.dim != .Scalar {
+        fail ExprError { message: "expected scalar, got ${q.dim.label()}", offset: 0 }
+    }
+    q.value
+}
+
+priv const MAX_EVAL_DEPTH: u64 = 512
+
+priv fn eval_node(expr: Expr, idx: u64, env: Map<str, Quantity>, depth: u64) -> Quantity fails { ExprError } {
+    if depth > MAX_EVAL_DEPTH {
+        fail ExprError { message: "expression evaluation nested too deeply", offset: 0 }
+    }
+    if idx >= expr.nodes.len() {
+        fail ExprError { message: "invalid AST node index", offset: 0 }
+    }
+    match expr.nodes[idx] {
+        .Lit { value, offset } => {
+            if !value.value.is_finite() {
+                fail ExprError { message: "literal is not a finite number", offset: offset }
+            }
+            value
+        }
+        .Var { name, offset } => lookup_var(name, env, offset)?
+        .Unary { op, operand, offset } => {
+            let v: Quantity = eval_node(expr, operand, env, depth + 1)?
+            match op {
+                .Plus => v
+                .Neg => Quantity { value: 0.0 - v.value, dim: v.dim }
+                .Not => {
+                    if v.dim != .Scalar {
+                        fail ExprError {
+                            message: "logical `!` requires scalar, got ${v.dim.label()}",
+                            offset: offset
+                        }
+                    }
+                    Quantity.scalar(if v.value == 0.0 { 1.0 } else { 0.0 })
+                }
+            }
+        }
+        .Binary { op, left, right, offset } => eval_binary(expr, op, left, right, env, depth + 1, offset)?
+        .Ternary { cond, then_branch, else_branch, offset } => {
+            let c: Quantity = eval_node(expr, cond, env, depth + 1)?
+            if c.dim != .Scalar {
+                fail ExprError {
+                    message: "ternary condition must be scalar, got ${c.dim.label()}",
+                    offset: offset
+                }
+            }
+            if c.value != 0.0 {
+                eval_node(expr, then_branch, env, depth + 1)?
+            } else {
+                eval_node(expr, else_branch, env, depth + 1)?
+            }
+        }
+        .Call { name, args, offset } => eval_call(expr, name, args, env, depth + 1, offset)?
+    }
+}
+
+priv fn lookup_var(name: str, env: Map<str, Quantity>, offset: u64) -> Quantity fails { ExprError } {
+    match name {
+        "PI" | "pi" => return Quantity.scalar(std.f64.PI)
+        "TAU" | "tau" => return Quantity.scalar(std.f64.TAU)
+        "E" | "e" => return Quantity.scalar(std.f64.E)
+        "true" => return Quantity.scalar(1.0)
+        "false" => return Quantity.scalar(0.0)
+        _ => {}
+    }
+    if env.get_view(name) is .Some(q) {
+        if !q.value.is_finite() {
+            fail ExprError { message: "parameter `$name` is not finite", offset: offset }
+        }
+        return Quantity { value: q.value, dim: q.dim }
+    }
+    fail ExprError { message: "unknown parameter `$name`", offset: offset }
+}
+
+priv fn eval_binary(
+    expr: Expr,
+    op: BinaryOp,
+    left_id: u64,
+    right_id: u64,
+    env: Map<str, Quantity>,
+    depth: u64,
+    offset: u64
+) -> Quantity fails { ExprError } {
+    // Short-circuit logical operators before evaluating rhs.
+    if op == .And {
+        let a: Quantity = eval_node(expr, left_id, env, depth)?
+        if a.dim != .Scalar {
+            fail ExprError { message: "logical `&&` requires scalar, got ${a.dim.label()}", offset: offset }
+        }
+        if a.value == 0.0 {
+            return Quantity.scalar(0.0)
+        }
+        let b: Quantity = eval_node(expr, right_id, env, depth)?
+        if b.dim != .Scalar {
+            fail ExprError { message: "logical `&&` requires scalar, got ${b.dim.label()}", offset: offset }
+        }
+        return Quantity.scalar(if b.value != 0.0 { 1.0 } else { 0.0 })
+    }
+    if op == .Or {
+        let a: Quantity = eval_node(expr, left_id, env, depth)?
+        if a.dim != .Scalar {
+            fail ExprError { message: "logical `||` requires scalar, got ${a.dim.label()}", offset: offset }
+        }
+        if a.value != 0.0 {
+            return Quantity.scalar(1.0)
+        }
+        let b: Quantity = eval_node(expr, right_id, env, depth)?
+        if b.dim != .Scalar {
+            fail ExprError { message: "logical `||` requires scalar, got ${b.dim.label()}", offset: offset }
+        }
+        return Quantity.scalar(if b.value != 0.0 { 1.0 } else { 0.0 })
+    }
+    let a: Quantity = eval_node(expr, left_id, env, depth)?
+    let b: Quantity = eval_node(expr, right_id, env, depth)?
+    match op {
+        .Add => quantity_add_at(a, b, offset)?
+        .Sub => quantity_sub_at(a, b, offset)?
+        .Mul => quantity_mul_at(a, b, offset)?
+        .Div => quantity_div_at(a, b, offset)?
+        .Mod => quantity_rem_at(a, b, offset)?
+        .Pow => quantity_pow_at(a, b, offset)?
+        .Eq | .Ne | .Lt | .Le | .Gt | .Ge => eval_compare(op, a, b, offset)?
+        .And | .Or => Quantity.scalar(0.0)
+    }
+}
+
+priv fn approx_eq(a: f64, b: f64) -> bool {
+    let scale: f64 = a.abs().max(b.abs())
+    (a - b).abs() <= 1.0e-12 * scale + 1.0e-15
+}
+
+priv fn eval_compare(op: BinaryOp, a: Quantity, b: Quantity, offset: u64) -> Quantity fails { ExprError } {
+    if a.dim != b.dim {
+        fail ExprError {
+            message: "cannot compare ${a.dim.label()} and ${b.dim.label()}",
+            offset: offset
+        }
+    }
+    let eq: bool = approx_eq(a.value, b.value)
+    let matched: bool = match op {
+        .Eq => eq
+        .Ne => !eq
+        .Lt => a.value < b.value && !eq
+        .Le => a.value < b.value || eq
+        .Gt => a.value > b.value && !eq
+        .Ge => a.value > b.value || eq
+        _ => false
+    }
+    Quantity.scalar(if matched { 1.0 } else { 0.0 })
+}
+
+// Exact quarter-turn count for multiples of pi/2 within 4 ulps, so `cos(90 deg) == 0` and `sin(180 deg) == 0`.
+priv fn quarter_turns(rad: f64) -> Option<i64> {
+    let q: f64 = rad / std.f64.HALF_PI
+    let n: f64 = q.round()
+    if n != 0.0 && n.abs() < 1.0e12 && (q - n).abs() <= 4.0 * std.f64.EPSILON * n.abs() {
+        .Some(n.to_i64())
+    } else {
+        .None
+    }
+}
+
+// Snaps values within 4 ulps of +1 or -1 (handles `76.2 mm / 3 in` before `asin`/`acos`).
+priv fn snap_to_one(x: f64) -> f64 {
+    if (x.abs() - 1.0).abs() <= 4.0 * std.f64.EPSILON {
+        if x < 0.0 { -1.0 } else { 1.0 }
+    } else {
+        x
+    }
+}
+
+// Snaps values within 4 ulps of an integer before floor/ceil/trunc (handles `3 in / 1 in`).
+priv fn snap_to_int(x: f64) -> f64 {
+    let nearest: f64 = x.round()
+    let tol: f64 = (4.0 * std.f64.EPSILON * nearest.abs()).min(0.125)
+    if (x - nearest).abs() <= tol { nearest } else { x }
+}
+
+priv fn expect_arity(name: str, args: [u64], expected: u64, offset: u64) fails { ExprError } {
+    if args.len() != expected {
+        fail ExprError {
+            message: "`$name` expects $expected argument(s), got ${args.len()}",
+            offset: offset
+        }
+    }
+}
+
+priv fn require_scalar(name: str, q: Quantity, offset: u64) -> f64 fails { ExprError } {
+    if q.dim != .Scalar {
+        fail ExprError {
+            message: "`$name` requires a scalar argument, got ${q.dim.label()}",
+            offset: offset
+        }
+    }
+    q.value
+}
+
+priv fn require_angle_rad(name: str, q: Quantity, offset: u64) -> f64 fails { ExprError } {
+    match q.dim {
+        .Angle | .Scalar => q.value
+        _ => fail ExprError {
+            message: "`$name` requires an angle or scalar (radians), got ${q.dim.label()}",
+            offset: offset
+        }
+    }
+}
+
+priv fn ensure_finite(v: f64, dim: UnitDim, offset: u64) -> Quantity fails { ExprError } {
+    if !v.is_finite() {
+        fail ExprError { message: "result is not a finite number", offset: offset }
+    }
+    Quantity { value: v, dim: dim }
+}
+
+priv fn eval_call(
+    expr: Expr,
+    name: str,
+    args: Vec<u64>,
+    env: Map<str, Quantity>,
+    depth: u64,
+    offset: u64
+) -> Quantity fails { ExprError } {
+    // Lazy short-circuit `if(cond, then_val, else_val)`
+    if name == "if" {
+        expect_arity(name, args, 3, offset)?
+        let c: Quantity = eval_node(expr, args[0], env, depth)?
+        let cv: f64 = require_scalar(name, c, offset)?
+        if cv != 0.0 {
+            return eval_node(expr, args[1], env, depth)?
+        } else {
+            return eval_node(expr, args[2], env, depth)?
+        }
+    }
+
+    // Eagerly evaluate all arguments for mathematical functions
+    let vals: Vec<Quantity> = Vec.with_capacity(args.len())
+    for i in 0..args.len() {
+        vals.push(eval_node(expr, args[i], env, depth)?)
+    }
+
+    match name {
+        "sin" => {
+            expect_arity(name, args, 1, offset)?
+            let rad: f64 = require_angle_rad(name, vals[0], offset)?
+            let v: f64 = match quarter_turns(rad) {
+                .Some(n) => {
+                    let rem: i64 = ((n % 4) + 4) % 4
+                    match rem {
+                        1 => 1.0
+                        3 => -1.0
+                        _ => 0.0
+                    }
+                }
+                .None => rad.sin()
+            }
+            ensure_finite(v, .Scalar, offset)?
+        }
+        "cos" => {
+            expect_arity(name, args, 1, offset)?
+            let rad: f64 = require_angle_rad(name, vals[0], offset)?
+            let v: f64 = match quarter_turns(rad) {
+                .Some(n) => {
+                    let rem: i64 = ((n % 4) + 4) % 4
+                    match rem {
+                        0 => 1.0
+                        2 => -1.0
+                        _ => 0.0
+                    }
+                }
+                .None => rad.cos()
+            }
+            ensure_finite(v, .Scalar, offset)?
+        }
+        "tan" => {
+            expect_arity(name, args, 1, offset)?
+            let rad: f64 = require_angle_rad(name, vals[0], offset)?
+            let v: f64 = match quarter_turns(rad) {
+                .Some(n) if n % 2 == 0 => 0.0
+                _ => rad.tan()
+            }
+            ensure_finite(v, .Scalar, offset)?
+        }
+        "asin" => {
+            expect_arity(name, args, 1, offset)?
+            let x: f64 = snap_to_one(require_scalar(name, vals[0], offset)?)
+            if x < -1.0 || x > 1.0 {
+                fail ExprError { message: "`asin` domain error: argument must be in [-1, 1]", offset: offset }
+            }
+            ensure_finite(x.asin(), .Angle, offset)?
+        }
+        "acos" => {
+            expect_arity(name, args, 1, offset)?
+            let x: f64 = snap_to_one(require_scalar(name, vals[0], offset)?)
+            if x < -1.0 || x > 1.0 {
+                fail ExprError { message: "`acos` domain error: argument must be in [-1, 1]", offset: offset }
+            }
+            ensure_finite(x.acos(), .Angle, offset)?
+        }
+        "atan" => {
+            expect_arity(name, args, 1, offset)?
+            let x: f64 = require_scalar(name, vals[0], offset)?
+            ensure_finite(x.atan(), .Angle, offset)?
+        }
+        "atan2" => {
+            expect_arity(name, args, 2, offset)?
+            let y: Quantity = vals[0]
+            let x: Quantity = vals[1]
+            if y.dim != x.dim {
+                fail ExprError {
+                    message: "`atan2` requires matching dimensions, got ${y.dim.label()} and ${x.dim.label()}",
+                    offset: offset
+                }
+            }
+            ensure_finite(y.value.atan2(x.value), .Angle, offset)?
+        }
+        "sinh" => {
+            expect_arity(name, args, 1, offset)?
+            let x: f64 = require_scalar(name, vals[0], offset)?
+            ensure_finite(x.sinh(), .Scalar, offset)?
+        }
+        "cosh" => {
+            expect_arity(name, args, 1, offset)?
+            let x: f64 = require_scalar(name, vals[0], offset)?
+            ensure_finite(x.cosh(), .Scalar, offset)?
+        }
+        "tanh" => {
+            expect_arity(name, args, 1, offset)?
+            let x: f64 = require_scalar(name, vals[0], offset)?
+            ensure_finite(x.tanh(), .Scalar, offset)?
+        }
+        "asinh" => {
+            expect_arity(name, args, 1, offset)?
+            let x: f64 = require_scalar(name, vals[0], offset)?
+            let ax: f64 = x.abs()
+            let mag: f64 = (ax + (ax * ax + 1.0).sqrt()).ln()
+            let v: f64 = if x < 0.0 { 0.0 - mag } else { mag }
+            ensure_finite(v, .Scalar, offset)?
+        }
+        "acosh" => {
+            expect_arity(name, args, 1, offset)?
+            let x: f64 = snap_to_one(require_scalar(name, vals[0], offset)?)
+            if x < 1.0 {
+                fail ExprError { message: "`acosh` domain error: argument must be >= 1", offset: offset }
+            }
+            let v: f64 = (x + (x * x - 1.0).sqrt()).ln()
+            ensure_finite(v, .Scalar, offset)?
+        }
+        "atanh" => {
+            expect_arity(name, args, 1, offset)?
+            let x: f64 = require_scalar(name, vals[0], offset)?
+            if x <= -1.0 || x >= 1.0 {
+                fail ExprError { message: "`atanh` domain error: argument must be in (-1, 1)", offset: offset }
+            }
+            let v: f64 = 0.5 * ((1.0 + x) / (1.0 - x)).ln()
+            ensure_finite(v, .Scalar, offset)?
+        }
+        "sqrt" => {
+            expect_arity(name, args, 1, offset)?
+            let a: Quantity = vals[0]
+            let .Some(d) = dim_sqrt(a.dim) else {
+                fail ExprError { message: "`sqrt` cannot be applied to ${a.dim.label()}", offset: offset }
+            }
+            if a.value < 0.0 {
+                fail ExprError { message: "`sqrt` of a negative number", offset: offset }
+            }
+            ensure_finite(a.value.sqrt(), d, offset)?
+        }
+        "cbrt" => {
+            expect_arity(name, args, 1, offset)?
+            let a: Quantity = vals[0]
+            let .Some(d) = dim_cbrt(a.dim) else {
+                fail ExprError { message: "`cbrt` cannot be applied to ${a.dim.label()}", offset: offset }
+            }
+            ensure_finite(a.value.cbrt(), d, offset)?
+        }
+        "abs" => {
+            expect_arity(name, args, 1, offset)?
+            Quantity { value: vals[0].value.abs(), dim: vals[0].dim }
+        }
+        "sign" => {
+            expect_arity(name, args, 1, offset)?
+            let v: f64 = vals[0].value
+            let s: f64 = if v > 0.0 { 1.0 } else if v < 0.0 { -1.0 } else { 0.0 }
+            Quantity.scalar(s)
+        }
+        "min" => {
+            if vals.is_empty() {
+                fail ExprError { message: "`min` requires at least one argument", offset: offset }
+            }
+            let acc: Quantity = vals[0]
+            for i in 1..vals.len() {
+                let b: Quantity = vals[i]
+                if b.dim != acc.dim {
+                    fail ExprError {
+                        message: "`min` requires matching dimensions, got ${acc.dim.label()} and ${b.dim.label()}",
+                        offset: offset
+                    }
+                }
+                if b.value < acc.value {
+                    acc = b
+                }
+            }
+            acc
+        }
+        "max" => {
+            if vals.is_empty() {
+                fail ExprError { message: "`max` requires at least one argument", offset: offset }
+            }
+            let acc: Quantity = vals[0]
+            for i in 1..vals.len() {
+                let b: Quantity = vals[i]
+                if b.dim != acc.dim {
+                    fail ExprError {
+                        message: "`max` requires matching dimensions, got ${acc.dim.label()} and ${b.dim.label()}",
+                        offset: offset
+                    }
+                }
+                if b.value > acc.value {
+                    acc = b
+                }
+            }
+            acc
+        }
+        "clamp" => {
+            expect_arity(name, args, 3, offset)?
+            let x: Quantity = vals[0]
+            let lo: Quantity = vals[1]
+            let hi: Quantity = vals[2]
+            if x.dim != lo.dim || x.dim != hi.dim {
+                fail ExprError { message: "`clamp` requires all arguments to share the same dimension", offset: offset }
+            }
+            if lo.value > hi.value {
+                fail ExprError { message: "`clamp` requires min <= max", offset: offset }
+            }
+            let clamped: f64 = x.value.clamp(lo.value, hi.value)
+            Quantity { value: clamped, dim: x.dim }
+        }
+        "floor" => {
+            expect_arity(name, args, 1, offset)?
+            let a: Quantity = vals[0]
+            Quantity { value: snap_to_int(a.value).floor(), dim: a.dim }
+        }
+        "ceil" => {
+            expect_arity(name, args, 1, offset)?
+            let a: Quantity = vals[0]
+            Quantity { value: snap_to_int(a.value).ceil(), dim: a.dim }
+        }
+        "round" => {
+            expect_arity(name, args, 1, offset)?
+            let a: Quantity = vals[0]
+            Quantity { value: a.value.round(), dim: a.dim }
+        }
+        "trunc" => {
+            expect_arity(name, args, 1, offset)?
+            let a: Quantity = vals[0]
+            Quantity { value: snap_to_int(a.value).trunc(), dim: a.dim }
+        }
+        "pow" => {
+            expect_arity(name, args, 2, offset)?
+            quantity_pow_at(vals[0], vals[1], offset)?
+        }
+        "exp" => {
+            expect_arity(name, args, 1, offset)?
+            let x: f64 = require_scalar(name, vals[0], offset)?
+            ensure_finite(x.exp(), .Scalar, offset)?
+        }
+        "ln" => {
+            expect_arity(name, args, 1, offset)?
+            let x: f64 = require_scalar(name, vals[0], offset)?
+            if x <= 0.0 {
+                fail ExprError { message: "`ln` requires a positive number", offset: offset }
+            }
+            ensure_finite(x.ln(), .Scalar, offset)?
+        }
+        "log" => {
+            if vals.len() == 1 {
+                let x: f64 = require_scalar(name, vals[0], offset)?
+                if x <= 0.0 {
+                    fail ExprError { message: "`log` requires a positive number", offset: offset }
+                }
+                ensure_finite(x.log10(), .Scalar, offset)?
+            } else if vals.len() == 2 {
+                let x: f64 = require_scalar(name, vals[0], offset)?
+                let base: f64 = require_scalar(name, vals[1], offset)?
+                if x <= 0.0 || base <= 0.0 || base == 1.0 {
+                    fail ExprError { message: "`log` requires positive argument and positive base != 1", offset: offset }
+                }
+                ensure_finite(x.ln() / base.ln(), .Scalar, offset)?
+            } else {
+                fail ExprError { message: "`log` expects 1 or 2 arguments, got ${vals.len()}", offset: offset }
+            }
+        }
+        "log2" => {
+            expect_arity(name, args, 1, offset)?
+            let x: f64 = require_scalar(name, vals[0], offset)?
+            if x <= 0.0 {
+                fail ExprError { message: "`log2` requires a positive number", offset: offset }
+            }
+            ensure_finite(x.log2(), .Scalar, offset)?
+        }
+        "log10" => {
+            expect_arity(name, args, 1, offset)?
+            let x: f64 = require_scalar(name, vals[0], offset)?
+            if x <= 0.0 {
+                fail ExprError { message: "`log10` requires a positive number", offset: offset }
+            }
+            ensure_finite(x.log10(), .Scalar, offset)?
+        }
+        "hypot" => {
+            expect_arity(name, args, 2, offset)?
+            let a: Quantity = vals[0]
+            let b: Quantity = vals[1]
+            if a.dim != b.dim {
+                fail ExprError {
+                    message: "`hypot` requires matching dimensions, got ${a.dim.label()} and ${b.dim.label()}",
+                    offset: offset
+                }
+            }
+            ensure_finite(a.value.hypot(b.value), a.dim, offset)?
+        }
+        "deg" => {
+            expect_arity(name, args, 1, offset)?
+            let rad: f64 = require_angle_rad(name, vals[0], offset)?
+            ensure_finite(rad * RAD_TO_DEG, .Scalar, offset)?
+        }
+        "rad" => {
+            expect_arity(name, args, 1, offset)?
+            let a: Quantity = vals[0]
+            match a.dim {
+                .Scalar => ensure_finite(a.value * DEG_TO_RAD, .Angle, offset)?
+                .Angle => ensure_finite(a.value, .Angle, offset)?
+                _ => fail ExprError {
+                    message: "`rad` requires a scalar (degrees) or angle, got ${a.dim.label()}",
+                    offset: offset
+                }
+            }
+        }
+        "mod" => {
+            expect_arity(name, args, 2, offset)?
+            quantity_rem_at(vals[0], vals[1], offset)?
+        }
+        "lt" => {
+            expect_arity(name, args, 2, offset)?
+            eval_compare(.Lt, vals[0], vals[1], offset)?
+        }
+        "le" => {
+            expect_arity(name, args, 2, offset)?
+            eval_compare(.Le, vals[0], vals[1], offset)?
+        }
+        "gt" => {
+            expect_arity(name, args, 2, offset)?
+            eval_compare(.Gt, vals[0], vals[1], offset)?
+        }
+        "ge" => {
+            expect_arity(name, args, 2, offset)?
+            eval_compare(.Ge, vals[0], vals[1], offset)?
+        }
+        "eq" => {
+            expect_arity(name, args, 2, offset)?
+            eval_compare(.Eq, vals[0], vals[1], offset)?
+        }
+        "ne" => {
+            expect_arity(name, args, 2, offset)?
+            eval_compare(.Ne, vals[0], vals[1], offset)?
+        }
+        _ => fail ExprError { message: "unknown function `$name`", offset: offset }
+    }
+}

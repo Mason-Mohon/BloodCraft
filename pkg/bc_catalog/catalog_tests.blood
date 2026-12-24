@@ -1,0 +1,38 @@
+namespace bc_catalog
+
+test "catalog holds all 1223 solidcraft commands" {
+    let all = all_commands()
+    assert all.len() == 1223
+    assert find_by_id("solid.box") is .Some(_)
+    assert find_by_id("solid.extrude") is .Some(_)
+    assert find_by_id("solid.fillet") is .Some(_)
+    assert find_by_id("sketch.create") is .Some(_)
+    assert find_by_id("sketch.rectangle.two_point") is .Some(_)
+    assert find_by_id("sheet.flange") is .Some(_)
+    assert find_by_id("drawing.create") is .Some(_)
+    assert find_by_id("file.export") is .Some(_)
+    assert find_by_id("inspect.interference") is .Some(_)
+    assert find_by_id("render.start") is .Some(_)
+}
+
+test "fuzzy find_commands ranks exact and prefix hits highest" {
+    let hits = find_commands("solid.extrude", 10)
+    assert !hits.is_empty()
+    assert hits[0].meta.id == "solid.extrude"
+
+    let fillet_hits = find_commands("fillet", 15)
+    assert fillet_hits.len() >= 3
+
+    let filtered = list_commands(.Some("sheet."))
+    assert filtered.len() >= 20
+}
+
+test "commands json serialization and skill reference lookup" {
+    let js = commands_json(.Some("solid.box"), true)
+    assert js.contains("\"id\":\"solid.box\"")
+    assert js.contains("\"input\":{")
+
+    let sk = find_skill("solidcraft-modeling", .None)
+    assert sk is .Some(_)
+    assert all_skills().len() >= 6
+}

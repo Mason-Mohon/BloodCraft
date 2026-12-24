@@ -1,0 +1,447 @@
+namespace bc_standards
+
+priv fn near(a: f64, b: f64) -> bool {
+    std.f64.abs(a - b) <= 0.000000001 * std.f64.max(1.0, std.f64.abs(b))
+}
+
+test "coarse pitches and series aliases resolve without ambiguous fallback" {
+    let m = lookup_thread("M6").get()?
+    assert m == lookup_thread("m6 × 1").get()?
+    assert near(m.pitch_dia_mm, 5.3504809472) && near(m.minor_mm, 4.9174682453)
+    assert m.tap_drill_mm == 5.0 && m.cbore_dia_mm == 11.0 && m.cbore_depth_mm == 6.8
+    assert clearance_hole_mm("M6", .Close) == .Some(6.4)
+    assert clearance_hole_mm("M6x1", .Normal) == .Some(6.6)
+    assert clearance_hole_mm("M6x0.75", .Loose) == .Some(7.0)
+    assert lookup_thread("1/4-20 UNF") is .None
+    assert lookup_thread("M6x1.5") is .None
+    assert lookup_thread("") is .None
+}
+
+priv fn signed_area(points: Vec<(f64, f64)>) -> f64 {
+    let sum = 0.0
+    for i in 1..points.len() {
+        let (x, y) = points[i - 1]
+        let (u, v) = points[i]
+        sum += x * v - y * u
+    }
+    0.5 * sum
+}
+
+priv fn closed(points: Vec<(f64, f64)>) -> bool {
+    if points.len() < 4 || points[0] != points[points.len() - 1] { return false }
+    for i in 1..points.len() {
+        let (x, y) = points[i]
+        if !std.f64.is_finite(x) || !std.f64.is_finite(y) || points[i - 1] == points[i] { return false }
+    }
+    true
+}
+
+test "every stock section closes with positive area and centroidal inertia" {
+    let ids = list_profiles()
+    assert ids.len() >= 420
+    let seen = Set.new<str>()
+    for id in ids {
+        assert !seen.contains(id)
+        seen.insert(id.clone())
+        let p = lookup_profile(id).get()?
+        assert p.id == id && !p.standard.is_empty()
+        assert closed(p.outer_loop) && signed_area(p.outer_loop) > 0.0
+        if p.inner_loop.len() > 0 {
+            assert closed(p.inner_loop) && signed_area(p.inner_loop) < 0.0
+        }
+        assert p.ix_mm4 > 0.0 && p.iy_mm4 > 0.0 && p.mass_kg_per_m > 0.0
+        let polygon = signed_area(p.outer_loop) + signed_area(p.inner_loop)
+        assert std.f64.abs(polygon - p.area_mm2) < 0.001 * p.area_mm2
+    }
+    assert lookup_profile("nonexistent") is .None
+}
+
+test "section moments account for hollows fillets and offset centroids" {
+    let b = make_flat_bar(40.0, 5.0).get()?
+    assert b.area_mm2 == 200.0 && near(b.ix_mm4, 40.0 * 125.0 / 12.0)
+    assert near(b.iy_mm4, 5.0 * 64000.0 / 12.0)
+    let t = make_rect_tube(50.0, 30.0, 2.0).get()?
+    assert t.area_mm2 == 304.0 && near(t.mass_kg_per_m, 2.3864)
+    assert near(t.ix_mm4, (50.0 * 27000.0 - 46.0 * 17576.0) / 12.0)
+    let p = make_round_pipe(20.0, 2.0).get()?
+    assert near(p.area_mm2, 36.0 * std.f64.PI) && near(p.ix_mm4, 1476.0 * std.f64.PI)
+    let angle = make_angle(10.0, 10.0, 2.0).get()?
+    assert near(angle.ix_mm4, 314.2222222222222) && near(angle.iy_mm4, angle.ix_mm4)
+    assert make_i_beam(50.0, 100.0, 5.0, 10.0).get()?.area_mm2 == 1400.0
+    assert make_c_channel(50.0, 100.0, 5.0, 10.0).get()?.area_mm2 == 1400.0
+    let shs = lookup_profile("shs 40 × 40 x 4").get()?
+    assert near(shs.area_mm2, 576.0 - (4.0 - std.f64.PI) * 20.0)
+    assert near(shs.ix_mm4, shs.iy_mm4)
+    let beam = lookup_profile("HEA 100").get()?
+    assert std.f64.abs(beam.ix_mm4 - 3490000.0) < 5000.0
+    assert std.f64.abs(beam.iy_mm4 - 1340000.0) < 5000.0
+    assert make_rect_tube(2.0, 3.0, 1.0) is .None
+    assert make_angle(10.0, 5.0, 6.0) is .None
+    assert make_i_beam(20.0, 20.0, 2.0, 10.0) is .None
+    assert make_round_pipe(std.f64.NAN, 1.0) is .None
+    assert make_flat_bar(-1.0, 1.0) is .None
+}
+
+test "all thread series have distinct canonical keys and usable drill sizes" {
+    let names = list_thread_designations()
+    let ids = Set.new<str>()
+    for name in names {
+        assert !ids.contains(name)
+        ids.insert(name.clone())
+        let t = lookup_thread(name).get()?
+        assert t.major_mm > t.pitch_dia_mm && t.pitch_dia_mm > t.minor_mm && t.minor_mm > 0.0
+        assert t.tap_drill_mm > 0.0 && t.tap_drill_mm < t.major_mm
+        assert t.pitch_mm > 0.0 && t.nominal_mm > 0.0
+        if t.clearance_close_mm > 0.0 {
+            assert t.major_mm < t.clearance_close_mm && t.clearance_close_mm < t.clearance_normal_mm
+            assert t.clearance_normal_mm < t.clearance_loose_mm && t.clearance_loose_mm < t.cbore_dia_mm
+            assert t.csink_dia_mm > t.clearance_normal_mm && t.cbore_depth_mm > 0.0
+        }
+    }
+    for name in ["M1.6", "M2", "M2.5", "M3", "M4", "M5", "M6", "M8", "M10", "M12", "M14", "M16", "M20", "M24", "M30", "M36"] {
+        assert ids.contains(name) && lookup_thread(name).get()?.standard == .IsoMetric
+    }
+    for name in ["M6x0.75", "M8x1", "M10x1", "M10x1.25", "M12x1.25", "M12x1.5", "M16x1.5", "M20x1.5"] {
+        assert ids.contains(name) && lookup_thread(name).get()?.standard == .IsoMetricFine
+    }
+    for name in ["#2-56", "#4-40", "#6-32", "#8-32", "#10-24", "1/4-20", "5/16-18", "3/8-16", "1/2-13", "5/8-11", "3/4-10", "1-8"] {
+        assert ids.contains(name) && lookup_thread(name).get()?.standard == .Unc
+    }
+    for name in ["#10-32", "1/4-28", "3/8-24", "1/2-20"] {
+        assert ids.contains(name) && lookup_thread(name).get()?.standard == .Unf
+    }
+    for name in ["1/8 NPT", "1/4 NPT", "3/8 NPT", "1/2 NPT", "3/4 NPT", "1 NPT"] {
+        assert ids.contains(name) && lookup_thread(name).get()?.standard == .Npt
+        assert clearance_hole_mm(name, .Normal) is .None
+    }
+}
+
+test "inch threads preserve TPI drill gauge and distinct Whitworth forms" {
+    let unc = lookup_thread("1/4-20 UNC").get()?
+    assert unc.major_mm == 6.35 && unc.pitch_mm == 1.27 && unc.tap_drill_mm == 5.1054
+    assert unc.csink_angle_deg == 82.0 && near(unc.clearance_normal_mm, 7.14375)
+    assert near(clearance_hole_mm("1-8", .Normal).get()?, 25.4 * 35.0 / 32.0)
+    let unf = lookup_thread("1/4-28").get()?
+    assert near(unf.pitch_mm, 25.4 / 28.0) && unc.clearance_normal_mm == unf.clearance_normal_mm
+    let pipe_thread = lookup_thread("1/4-18 NPT").get()?
+    assert near(pipe_thread.pitch_dia_mm, 12.487402) && near(pipe_thread.major_mm, 13.716)
+    assert near(pipe_thread.pitch_mm, 25.4 / 18.0) && near(pipe_thread.tap_drill_mm, 11.1125)
+    assert near(lookup_thread("1 NPT").get()?.pitch_mm, 25.4 / 11.5)
+    let bsp = lookup_thread("1/4 BSP").get()?
+    assert bsp.standard == .Bsp && bsp.thread_angle_deg == 55.0 && bsp == lookup_thread("G1/4").get()?
+    let bsw = lookup_thread("1/4 BSW").get()?
+    assert bsw.standard == .Bsw && bsw.thread_angle_deg == 55.0 && bsw.minor_mm < unc.minor_mm
+}
+
+test "ISO hardware dimensions mate with matching coarse threads" {
+    let fasteners = fastener_catalog()
+    assert fasteners.len() == 16
+    for f in fasteners {
+        let t = lookup_thread(f.thread).get()?
+        assert t.pitch_mm == f.pitch_mm && t.nominal_mm == f.nominal_mm
+        assert f.shcs_head_dia_mm < t.cbore_dia_mm && f.shcs_head_height_mm < t.cbore_depth_mm
+        assert f.washer_inner_mm > t.major_mm && f.washer_outer_mm > f.across_flats_mm
+        assert f.shcs_socket_mm < f.shcs_head_dia_mm && f.nut_height_mm > 0.0
+    }
+    let m = lookup_fastener("M8x1.25").get()?
+    assert m.shcs_socket_mm == 6.0 && m.shcs_head_dia_mm == 13.0 && m.shcs_head_height_mm == 8.0
+    assert m.across_flats_mm == 13.0 && m.nut_height_mm == 6.8 && m.bolt_head_height_mm == 5.3
+    assert m.washer_inner_mm == 8.4 && m.washer_outer_mm == 16.0 && m.washer_thickness_mm == 1.6
+    assert lookup_fastener("M8x1") is .None
+    assert lookup_press_in(.Stud, "M6x1").get()?.min_sheet_mm == 1.6
+    assert lookup_press_in(.Nut, "m3").get()?.hole_mm == 4.25
+    assert lookup_press_in(.FlushNut, "M5").get()?.edge_mm == 8.8
+    assert lookup_press_in(.Standoff, "M4").get()?.hole_mm == 7.2
+    assert lookup_press_in(.Standoff, "M8") is .None
+}
+
+test "deep groove bearing envelopes are exact" {
+    let expected: [(str, f64, f64, f64); 7] = [
+        ("608", 8.0, 22.0, 7.0), ("6200", 10.0, 30.0, 9.0), ("6201", 12.0, 32.0, 10.0),
+        ("6202", 15.0, 35.0, 11.0), ("6203", 17.0, 40.0, 12.0),
+        ("6204", 20.0, 47.0, 14.0), ("6205", 25.0, 52.0, 15.0),
+    ]
+    assert bearing_catalog().len() == expected.len()
+    for row in expected {
+        let (id, d, outer, w) = row
+        let b = lookup_bearing(id).get()?
+        assert b.inner_mm == d && b.outer_mm == outer && b.width_mm == w
+    }
+    assert lookup_bearing("6206") is .None
+}
+
+test "sheet metal allowance deduction and shop values round trip" {
+    let a = std.f64.HALF_PI
+    let ba = bend_allowance(2.0, 3.0, a, 0.4)
+    let bd = bend_deduction(2.0, 3.0, a, 0.4)
+    assert near(ba, 5.969026041820607) && near(bd, 4.030973958179393)
+    assert near(outside_setback(2.0, 3.0, a), 5.0)
+    assert near(flat_length_l_bracket(50.0, 40.0, 2.0, 3.0, -a, 0.4), 90.0 - bd)
+    assert near(resolve_k_factor(.BendDeduction, bd, 2.0, 3.0).get()?, 0.4)
+    assert near(resolve_k_factor(.BendAllowance, ba, 2.0, 3.0).get()?, 0.4)
+    assert near(resolve_k_factor(.Din6935, 0.0, 2.0, 2.0).get()?, 0.325)
+    assert near(din6935_k_factor(4.0, 2.0), 0.4002574989159953)
+    assert din6935_k_factor(6.0, 1.0) == 0.5
+    assert resolve_k_factor(.KFactor, 1.1, 1.0, 0.0) is .None
+    assert resolve_k_factor(.BendAllowance, 2.0, 0.0, 3.0) is .None
+    assert std.f64.is_nan(outside_setback(1.0, 1.0, std.f64.PI))
+    let rules = default_sheet_metal_rules()
+    assert rules.len() == 9
+    for r in rules {
+        assert r.thickness_mm > 0.0 && r.bend_radius_mm == r.thickness_mm
+        assert r.k_factor > 0.0 && r.k_factor <= 0.5
+        assert r.relief_width_mm == r.thickness_mm && r.relief_depth_mm == 0.5 * r.thickness_mm
+        assert bend_deduction(r.thickness_mm, r.bend_radius_mm, 0.0, r.k_factor) == 0.0
+    }
+}
+
+test "sheets rotate around consistent margins and title block anchoring" {
+    for size in [PaperSize.A0, .A1, .A2, .A3, .A4, .AnsiA, .AnsiB, .AnsiC, .AnsiD, .AnsiE] {
+        let p = drawing_sheet(size, .Portrait)
+        let l = drawing_sheet(size, .Landscape)
+        assert p.width_mm == l.height_mm && p.height_mm == l.width_mm && p.width_mm < p.height_mm
+        assert p.zone_rows == l.zone_columns && p.zone_columns == l.zone_rows
+        assert p.title_block.x_mm >= p.margin_mm && p.title_block.y_mm == p.margin_mm
+        assert near(p.title_block.x_mm + p.title_block.width_mm, p.width_mm - p.margin_mm)
+        assert p.title_block.height_mm == 61.0 && p.title_block.width_mm == 180.0
+    }
+    let a = drawing_sheet(.A4, .Portrait)
+    assert a.width_mm == 210.0 && a.height_mm == 297.0 && a.zone_columns == 4 && a.zone_rows == 6
+    let b = drawing_sheet(.AnsiE, .Landscape)
+    assert b.width_mm == 1117.6 && b.height_mm == 863.6
+    let scales = standard_drawing_scales()
+    let previous = std.f64.INFINITY
+    for scale in scales {
+        let (paper, actual) = scale
+        let ratio = paper.to_f64() / actual.to_f64()
+        assert ratio > 0.0 && ratio < previous
+        previous = ratio
+    }
+    assert scales.len() == 18
+}
+
+priv fn radius_range(points: Vec<(f64, f64)>) -> (f64, f64) {
+    let low = std.f64.INFINITY
+    let high = 0.0
+    for pt in points {
+        let (x, y) = pt
+        let r = std.f64.hypot(x, y)
+        low = std.f64.min(low, r)
+        high = std.f64.max(high, r)
+    }
+    (low, high)
+}
+
+test "full depth gear circles and solved operating pitch geometry" {
+    let pinion = SpurGearParams { module_mm: 2.0, teeth: 20 }
+    let wheel = SpurGearParams { module_mm: 2.0, teeth: 40 }
+    let g = spur_gear_dimensions(pinion).get()?
+    assert near(g.pitch_dia_mm, 40.0) && near(g.base_dia_mm, 37.58770483143634)
+    assert g.tip_dia_mm == 44.0 && g.root_dia_mm == 35.0
+    assert g.addendum_mm == 2.0 && g.dedendum_mm == 2.5 && near(g.tooth_thickness_mm, std.f64.PI)
+    let pair = spur_gear_mesh(pinion, wheel).get()?
+    assert near(pair.center_distance_mm, 60.0) && near(pair.contact_ratio, 1.6351859635714583)
+    pinion.profile_shift = 0.5
+    pinion.backlash_mm = 0.12
+    let shifted = spur_gear_dimensions(pinion).get()?
+    assert shifted.tip_dia_mm == 46.0 && shifted.root_dia_mm == 37.0
+    assert near(shifted.tooth_thickness_mm, std.f64.PI + 0.7279404685324047 - 0.12)
+    let mesh = spur_gear_mesh(pinion, wheel).get()?
+    assert mesh.working_pressure_angle_deg > 20.0 && mesh.center_distance_mm > 60.0 && mesh.center_distance_mm < 61.0
+    wheel.profile_shift = -0.5
+    assert near(spur_gear_mesh(pinion, wheel).get()?.center_distance_mm, 60.0)
+    wheel.module_mm = 1.0
+    assert spur_gear_mesh(pinion, wheel) is .None
+}
+
+test "flank vertices lie on the analytic involute with correct tooth spacing" {
+    let p = SpurGearParams { module_mm: 2.0, teeth: 20, bore_dia_mm: 10.0 }
+    let pts = generate_spur_gear_profile(p, 16)
+    assert closed(pts) && signed_area(pts) > 0.0
+    let bore = generate_spur_gear_bore(p, 64)
+    assert closed(bore) && signed_area(bore) < 0.0
+    let (r0, r1) = radius_range(bore)
+    assert near(r0, 5.0) && near(r1, 5.0)
+    let alpha = std.f64.PI / 9.0
+    let base = 20.0 * std.f64.cos(alpha)
+    let half = std.f64.PI / 40.0 + std.f64.tan(alpha) - alpha
+    let stride = (pts.len() - 1) / 20
+    for k in 0..20 {
+        for j in 16..32 {
+            let (x, y) = pts[k * stride + j]
+            let angle = std.f64.acos(base / std.f64.hypot(x, y))
+            let azimuth = std.f64.TAU * k.to_f64() / 20.0 - half + std.f64.tan(angle) - angle
+            assert near(x / std.f64.hypot(x, y), std.f64.cos(azimuth))
+            assert near(y / std.f64.hypot(x, y), std.f64.sin(azimuth))
+        }
+    }
+}
+
+test "rack roots join low count undercuts and high count involutes" {
+    let counts: [u64; 6] = [7, 9, 12, 17, 20, 120]
+    for z in counts {
+        let p = SpurGearParams { module_mm: 1.0, teeth: z }
+        let pts = generate_spur_gear_profile(p, 12)
+        assert closed(pts) && signed_area(pts) > 0.0
+        let (root, tip) = radius_range(pts)
+        assert near(root, z.to_f64() * 0.5 - 1.25) && near(tip, z.to_f64() * 0.5 + 1.0)
+        let step = (pts.len() - 1) / z
+        for i in 0..step {
+            let (x, y) = pts[i]
+            let (u, v) = pts[step + i]
+            let a = std.f64.TAU / z.to_f64()
+            assert near(u, x * std.f64.cos(a) - y * std.f64.sin(a))
+            assert near(v, x * std.f64.sin(a) + y * std.f64.cos(a))
+        }
+    }
+}
+
+test "gear input bounds reject bad bores angles and excess allocations" {
+    let p = SpurGearParams { module_mm: 1.0, teeth: 20 }
+    assert generate_spur_gear_profile(p, 0).len() == 0
+    assert generate_spur_gear_profile(p, 18446744073709551615).len() == 0
+    p.bore_dia_mm = 17.5
+    assert generate_spur_gear_profile(p, 12).len() == 0
+    p.bore_dia_mm = 0.0
+    p.pressure_angle_deg = std.f64.NAN
+    assert spur_gear_dimensions(p) is .None
+    p.pressure_angle_deg = 20.0
+    p.teeth = 18446744073709551615
+    assert generate_spur_gear_profile(p, 12).len() == 0
+    p.teeth = 0
+    assert spur_gear_dimensions(p) is .None
+}
+
+test "DIN hobbed and ANSI flat root splines have different basic rack heights" {
+    let din = SplineParams { standard: .Din5480, module_mm: 2.0, teeth: 18, profile_shift: 0.45 }
+    let ansi = SplineParams { standard: .AnsiB921, module_mm: 25.4 / 16.0, teeth: 24 }
+    let d = spline_dimensions(din).get()?
+    let a = spline_dimensions(ansi).get()?
+    assert near(d.tip_dia_mm, 39.6) && near(d.root_dia_mm, 35.2)
+    assert near(a.tip_dia_mm, 39.6875) && near(a.root_dia_mm, 36.195)
+    for p in [din, ansi] {
+        let pts = generate_involute_spline_profile(p, 10)
+        let g = spline_dimensions(p).get()?
+        assert closed(pts) && signed_area(pts) > 0.0
+        let (root, tip) = radius_range(pts)
+        assert near(2.0 * tip, g.tip_dia_mm) && near(2.0 * root, g.root_dia_mm)
+    }
+}
+
+test "matching shaft and hub keyways include seat depth and running clearance" {
+    assert parallel_key(6.0) is .None
+    assert parallel_key(30.0).get()?.width_mm == 8.0 && parallel_key(30.01).get()?.width_mm == 10.0
+    let shaft = generate_parallel_keyway_profile(25.0, .Shaft, 96)
+    let hub = generate_parallel_keyway_profile(25.0, .Hub, 96)
+    assert closed(shaft) && closed(hub) && signed_area(shaft) > 0.0 && signed_area(hub) < 0.0
+    let (sx, sy) = shaft[97]
+    let (hx, hy) = hub[97]
+    assert sx == 8.5 && sy == -4.0 && hx == 15.8 && hy == 4.0
+    assert near(hx - sx - parallel_key(25.0).get()?.height_mm, 0.3)
+}
+
+test "timing groove roots and lands respect pitch line differentials" {
+    for kind in [TimingBelt.Gt2, .Mxl, .Htd3M, .Htd5M] {
+        let p = timing_pulley_dimensions(kind, 20).get()?
+        let pts = generate_timing_pulley_profile(kind, 20, 12)
+        assert closed(pts) && signed_area(pts) > 0.0
+        assert near(p.pitch_dia_mm, 20.0 * p.pitch_mm / std.f64.PI)
+        let (root, outside) = radius_range(pts)
+        assert near(outside * 2.0, p.outside_dia_mm)
+        if kind == .Mxl {
+            let (x, y) = pts[1]
+            assert near(x * 2.0, p.root_dia_mm) && y == -0.42
+        } else {
+            assert near(root * 2.0, p.root_dia_mm)
+        }
+    }
+    assert near(timing_pulley_dimensions(.Gt2, 20).get()?.outside_dia_mm, 12.224395447351628)
+    assert generate_timing_pulley_profile(.Mxl, 0, 8).len() == 0
+    assert generate_timing_pulley_profile(.Htd5M, 200, 1025).len() == 0
+}
+
+test "V pulley section has equally spaced grooves and rejects crossed flanks" {
+    let p = VBeltPulleyParams {
+        outside_dia_mm: 100.0, bore_dia_mm: 25.0, grooves: 3, groove_width_mm: 13.0,
+        groove_depth_mm: 9.0, groove_angle_deg: 36.0, land_mm: 3.0,
+    }
+    let pts = generate_v_belt_pulley_profile(p)
+    assert closed(pts) && signed_area(pts) > 0.0 && pts.len() == 17
+    let (x, y) = pts[4]
+    let (u, v) = pts[8]
+    assert near(x - u, 16.0) && y == 41.0 && y == v
+    p.groove_angle_deg = 100.0
+    assert generate_v_belt_pulley_profile(p).len() == 0
+}
+
+// Strict segment crossings, excluding shared endpoints and collinear edges.
+priv fn side_of(a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> f64 {
+    let (x, y) = a
+    let (u, v) = b
+    let (p, q) = c
+    (u - x) * (q - y) - (v - y) * (p - x)
+}
+
+priv fn crosses_itself(pts: Vec<(f64, f64)>) -> bool {
+    for i in 1..pts.len() {
+        let a = pts[i - 1]
+        let b = pts[i]
+        for j in (i + 2)..pts.len() {
+            let c = pts[j - 1]
+            let d = pts[j]
+            if side_of(a, b, c) * side_of(a, b, d) < 0.0 && side_of(c, d, a) * side_of(c, d, b) < 0.0 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+test "fillets slots and undercuts leave simple perimeter polygons" {
+    assert crosses_itself([(0.0, 0.0), (1.0, 1.0), (0.0, 1.0), (1.0, 0.0), (0.0, 0.0)])
+    for id in list_profiles() {
+        let section = lookup_profile(id).get()?
+        assert !crosses_itself(section.outer_loop)
+        assert !crosses_itself(section.inner_loop)
+    }
+    for belt in [TimingBelt.Gt2, .Mxl, .Htd3M, .Htd5M] {
+        let pts = generate_timing_pulley_profile(belt, 10, 8)
+        assert closed(pts) && !crosses_itself(pts)
+    }
+    let gears: [SpurGearParams; 5] = [
+        SpurGearParams { module_mm: 3.0, teeth: 7 },
+        SpurGearParams { module_mm: 2.0, teeth: 26, pressure_angle_deg: 30.0 },
+        SpurGearParams { module_mm: 1.0, teeth: 9, profile_shift: -0.1 },
+        SpurGearParams { module_mm: 1.0, teeth: 10, profile_shift: 0.5 },
+        SpurGearParams { module_mm: 2.0, teeth: 35, pressure_angle_deg: 25.0, backlash_mm: 0.12 },
+    ]
+    for p in gears {
+        let outline = generate_spur_gear_profile(p, 10)
+        assert closed(outline) && !crosses_itself(outline)
+    }
+}
+
+test "extrusion slots repeat around a concentric tapping hole" {
+    for name in ["2020", "T-slot 3030", "Extrusion4040"] {
+        let p = lookup_profile(name).get()?
+        assert p.family == .Extrusion2020 && near(p.ix_mm4, p.iy_mm4)
+        assert p.outer_loop.len() == 45 && near(p.mass_kg_per_m, p.area_mm2 * 0.0027)
+        for i in 0..11 {
+            let (x, y) = p.outer_loop[i]
+            let (u, v) = p.outer_loop[i + 11]
+            assert near(u, -y) && near(v, x)
+        }
+    }
+    let s = lookup_profile("SHS25x25x2").get()?
+    assert near(s.area_mm2, 184.0 - (4.0 - std.f64.PI) * 12.0)
+    assert near(s.ix_mm4, s.iy_mm4)
+}
+
+test "explicit decimal pitches preserve coarse fine and unsupported distinctions" {
+    assert lookup_thread("M6x1.00").get()? == lookup_thread("M6").get()?
+    assert lookup_thread("M10X1.250").get()? == lookup_thread("M10x1.25").get()?
+    assert lookup_thread("M2.5x0.450").get()? == lookup_thread("M2.5").get()?
+    assert lookup_thread("M10x10") is .None
+    assert lookup_thread("M2.5x10") is .None
+    assert lookup_thread("M6x0.00") is .None
+}

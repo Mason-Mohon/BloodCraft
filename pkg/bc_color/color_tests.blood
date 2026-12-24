@@ -1,0 +1,105 @@
+namespace bc_color
+
+test "short and long hex forms preserve alpha" {
+    assert to_hex(from_hex("#AbC")?) == "#aabbcc"
+    assert to_hex(from_hex("0123")?) == "#00112233"
+    assert to_hex(from_hex("00ffFF")?) == "#00ffff"
+    assert to_hex(from_hex("#01aBcD00")?) == "#01abcd00"
+    assert to_hex(from_hex("#112233ff")?) == "#112233"
+}
+
+test "reject malformed hex without slicing through utf8" {
+    for s in ["", "#", "12", "12345", "#1234567", "123456789", "##abc", "x00", "ffg0", "é12", "🟥", " abc", "fff ", "1234567+", "#aabbcc\n"] {
+        let parsed = try from_hex(s)
+        assert parsed.is_err()
+    }
+}
+
+test "every code survives byte text packed and transfer round trips" {
+    for i in 0..256 {
+        let x = i.to_u8()
+        let bytes = Rgba8 { r: x, g: 255 - x, b: 17, a: x }
+        let c = from_rgba8(bytes)
+        assert to_rgba8(c) == bytes
+        assert from_hex(to_hex(c))? == c
+        assert unpack_u32_rgba(pack_u32_rgba(c)) == c
+        assert to_rgba8(to_srgb(to_linear(c))) == bytes
+        assert to_linear(c).a == c.a
+    }
+    assert pack_u32_rgba(from_u8(171, 205, 239, 1)) == 0xabcdef01
+}
+
+test "quantization saturates rounds and handles nonfinite values" {
+    assert to_hex(from_rgba(-1.0, 0.5, 1.5, 0.25)) == "#0080ff40"
+    let inf = std.f64.INFINITY.to_f32()
+    assert to_hex(from_rgba(inf, -inf, std.f64.NAN.to_f32(), 1.0)) == "#ff0000"
+}
+
+test "sRGB knees and reference gray decode correctly" {
+    assert srgb_to_linear(0.04045) == 0.04045 / 12.92
+    assert linear_to_srgb(0.0031308) == 12.92 * 0.0031308
+    assert std.f64.abs(srgb_to_linear(0.5) - 0.21404114048223255) < 1e-12
+    assert std.f64.abs(linear_to_srgb(0.18) - 0.4613561295) < 1e-9
+}
+
+test "HSL covers hue sectors wrapping and gray extremes" {
+    let wheel = ["#ff0000", "#ffff00", "#00ff00", "#00ffff", "#0000ff", "#ff00ff"]
+    for i in 0..6 {
+        let angle = 60.0 * i.to_f64()
+        let c = from_hsl(angle - 720.0, 1.0, 0.5)
+        assert to_hex(c) == wheel[i]
+        let (h, s, l) = to_hsl(c)
+        assert h == angle && s == 1.0 && l == 0.5
+    }
+    let grays: [f32; 3] = [0.0, 0.5, 1.0]
+    for v in grays {
+        let (h, s, l) = to_hsl(from_rgb(v, v, v))
+        assert h == 0.0 && s == 0.0 && l == v.to_f64()
+    }
+    for sample in ["#728ace", "#f93c40", "#003322", "#fdfeff", "#000001"] {
+        let (h, s, l) = to_hsl(from_hex(sample)?)
+        assert to_hex(from_hsl(h + 360.0, s, l)) == sample
+    }
+}
+
+test "interpolation and source over differ for partial coverage" {
+    let red = from_rgba(1.0, 0.0, 0.0, 0.5)
+    let blue = from_rgba(0.0, 0.0, 1.0, 0.5)
+    assert lerp(red, blue, -0.2) == red
+    assert lerp(red, blue, 1.2) == blue
+    assert to_hex(lerp(red, blue, 0.5)) == "#80008080"
+    assert to_hex(blend_over(red, blue)) == "#aa0055bf"
+    let clear = from_rgba(0.1, 0.2, 0.3, 0.0)
+    assert blend_over(clear, blue) == blue
+    assert blend_over(red, clear) == red
+    assert pack_u32_rgba(blend_over(clear, clear)) == 0
+    let white = from_rgb(1.0, 1.0, 1.0)
+    assert blend_over(white, red) == white
+    assert to_hex(blend_over(red, white)) == "#ff8080"
+}
+
+test "WCAG luminance and contrast use linear RGB" {
+    let black = from_rgb(0.0, 0.0, 0.0)
+    let white = from_rgb(1.0, 1.0, 1.0)
+    let gray = from_hex("777")?
+    assert luminance(black) == 0.0
+    assert luminance(from_rgb(0.0, 1.0, 0.0)) == 0.7152
+    assert contrast_ratio(white, black) == 21.0
+    assert contrast_ratio(gray, gray) == 1.0
+    assert contrast_ratio(gray, white) == contrast_ratio(white, gray)
+    assert std.f64.abs(contrast_ratio(gray, white) - 4.47809) < 0.00001
+}
+
+test "byte and HSL constructors support default and explicit coverage" {
+    assert from_u8(255, 0, 0) == from_rgb(1.0, 0.0, 0.0)
+    assert from_hsl(120.0, 1.0, 0.5, 0.25) == from_rgba(0.0, 1.0, 0.0, 0.25)
+    assert from_hsl(std.f64.INFINITY, 1.0, 0.5) == from_u8(255, 0, 0)
+}
+
+test "hex supports each width with and without prefix" {
+    for digits in ["09f", "09fA", "0099ff", "0099ffAA"] {
+        assert from_hex(digits)? == from_hex("#$digits")?
+    }
+    let invalid = try from_hex("#00🟥")
+    assert !invalid.err().get()?.message.is_empty()
+}

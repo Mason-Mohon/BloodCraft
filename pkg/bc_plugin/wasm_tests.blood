@@ -1,0 +1,529 @@
+/// Hand-assembled Wasm MVP modules exercising decode, arithmetic, loops, memory, fuel, and host calls.
+namespace bc_plugin
+
+priv fn put_uleb(mut b: Vec<u8>, v: u64) {
+    let x: u64 = v
+    loop {
+        let byte: u8 = (x & 0x7fu64).to_u8()
+        x >>= 7
+        if x == 0 {
+            b.push(byte)
+            return
+        }
+        b.push(byte | 0x80u8)
+    }
+}
+
+priv fn put_sleb32(mut b: Vec<u8>, value: i32) {
+    let v: i32 = value
+    loop {
+        let byte: u8 = (v.to_u32() & 0x7fu32).to_u8()
+        let sign: bool = (byte & 0x40u8) != 0
+        v >>= 7
+        if (v == 0 && !sign) || (v == -1i32 && sign) {
+            b.push(byte)
+            return
+        }
+        b.push(byte | 0x80u8)
+    }
+}
+
+priv fn emit_section(mut out: Vec<u8>, id: u8, payload: Vec<u8>) {
+    out.push(id)
+    put_uleb(mut out, payload.len())
+    out.push_bytes(payload.view_of())
+}
+
+priv fn wasm_header() -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push(0u8)
+    b.push(0x61u8)
+    b.push(0x73u8)
+    b.push(0x6du8)
+    b.push(1u8)
+    b.push(0u8)
+    b.push(0u8)
+    b.push(0u8)
+    b
+}
+
+priv fn put_name(mut b: Vec<u8>, s: str) {
+    put_uleb(mut b, s.len())
+    b.push_str(s)
+}
+
+/// Module: (func (export "add") (param i32 i32) (result i32) local.get 0 local.get 1 i32.add)
+priv fn module_add() -> Vec<u8> {
+    let out = wasm_header()
+    let types: Vec<u8> = []
+    put_uleb(mut types, 1)
+    types.push(0x60u8)
+    put_uleb(mut types, 2)
+    types.push(0x7fu8)
+    types.push(0x7fu8)
+    put_uleb(mut types, 1)
+    types.push(0x7fu8)
+    emit_section(mut out, 1, types)
+    let funcs: Vec<u8> = []
+    put_uleb(mut funcs, 1)
+    put_uleb(mut funcs, 0)
+    emit_section(mut out, 3, funcs)
+    let exports: Vec<u8> = []
+    put_uleb(mut exports, 1)
+    put_name(mut exports, "add")
+    exports.push(0u8)
+    put_uleb(mut exports, 0)
+    emit_section(mut out, 7, exports)
+    let body: Vec<u8> = []
+    put_uleb(mut body, 0)
+    body.push(0x20u8)
+    put_uleb(mut body, 0)
+    body.push(0x20u8)
+    put_uleb(mut body, 1)
+    body.push(0x6au8)
+    body.push(0x0bu8)
+    let code: Vec<u8> = []
+    put_uleb(mut code, 1)
+    put_uleb(mut code, body.len())
+    code.push_bytes(body.view_of())
+    emit_section(mut out, 10, code)
+    out
+}
+
+/// (func (export "run") (result i32) i32.const 1 i32.const 2 i32.add)
+priv fn module_const_add() -> Vec<u8> {
+    let out = wasm_header()
+    let types: Vec<u8> = []
+    put_uleb(mut types, 1)
+    types.push(0x60u8)
+    put_uleb(mut types, 0)
+    put_uleb(mut types, 1)
+    types.push(0x7fu8)
+    emit_section(mut out, 1, types)
+    let funcs: Vec<u8> = []
+    put_uleb(mut funcs, 1)
+    put_uleb(mut funcs, 0)
+    emit_section(mut out, 3, funcs)
+    let exports: Vec<u8> = []
+    put_uleb(mut exports, 1)
+    put_name(mut exports, "run")
+    exports.push(0u8)
+    put_uleb(mut exports, 0)
+    emit_section(mut out, 7, exports)
+    let body: Vec<u8> = []
+    put_uleb(mut body, 0)
+    body.push(0x41u8)
+    put_sleb32(mut body, 1)
+    body.push(0x41u8)
+    put_sleb32(mut body, 2)
+    body.push(0x6au8)
+    body.push(0x0bu8)
+    let code: Vec<u8> = []
+    put_uleb(mut code, 1)
+    put_uleb(mut code, body.len())
+    code.push_bytes(body.view_of())
+    emit_section(mut out, 10, code)
+    out
+}
+
+/// Infinite loop: (func (export "run") (loop br 0))
+priv fn module_infinite_loop() -> Vec<u8> {
+    let out = wasm_header()
+    let types: Vec<u8> = []
+    put_uleb(mut types, 1)
+    types.push(0x60u8)
+    put_uleb(mut types, 0)
+    put_uleb(mut types, 0)
+    emit_section(mut out, 1, types)
+    let funcs: Vec<u8> = []
+    put_uleb(mut funcs, 1)
+    put_uleb(mut funcs, 0)
+    emit_section(mut out, 3, funcs)
+    let exports: Vec<u8> = []
+    put_uleb(mut exports, 1)
+    put_name(mut exports, "run")
+    exports.push(0u8)
+    put_uleb(mut exports, 0)
+    emit_section(mut out, 7, exports)
+    let body: Vec<u8> = []
+    put_uleb(mut body, 0)
+    body.push(0x03u8)
+    body.push(0x40u8)
+    body.push(0x0cu8)
+    put_uleb(mut body, 0)
+    body.push(0x0bu8)
+    body.push(0x0bu8)
+    let code: Vec<u8> = []
+    put_uleb(mut code, 1)
+    put_uleb(mut code, body.len())
+    code.push_bytes(body.view_of())
+    emit_section(mut out, 10, code)
+    out
+}
+
+/// Iterative Fibonacci (param i32) (result i32).
+priv fn module_fib() -> Vec<u8> {
+    let out = wasm_header()
+    let types: Vec<u8> = []
+    put_uleb(mut types, 1)
+    types.push(0x60u8)
+    put_uleb(mut types, 1)
+    types.push(0x7fu8)
+    put_uleb(mut types, 1)
+    types.push(0x7fu8)
+    emit_section(mut out, 1, types)
+    let funcs: Vec<u8> = []
+    put_uleb(mut funcs, 1)
+    put_uleb(mut funcs, 0)
+    emit_section(mut out, 3, funcs)
+    let exports: Vec<u8> = []
+    put_uleb(mut exports, 1)
+    put_name(mut exports, "fib")
+    exports.push(0u8)
+    put_uleb(mut exports, 0)
+    emit_section(mut out, 7, exports)
+    let body: Vec<u8> = []
+    put_uleb(mut body, 1)
+    put_uleb(mut body, 4)
+    body.push(0x7fu8)
+    body.push(0x41u8)
+    put_sleb32(mut body, 0)
+    body.push(0x21u8)
+    put_uleb(mut body, 1)
+    body.push(0x41u8)
+    put_sleb32(mut body, 1)
+    body.push(0x21u8)
+    put_uleb(mut body, 2)
+    body.push(0x41u8)
+    put_sleb32(mut body, 0)
+    body.push(0x21u8)
+    put_uleb(mut body, 3)
+    body.push(0x02u8)
+    body.push(0x40u8)
+    body.push(0x03u8)
+    body.push(0x40u8)
+    body.push(0x20u8)
+    put_uleb(mut body, 3)
+    body.push(0x20u8)
+    put_uleb(mut body, 0)
+    body.push(0x4eu8)
+    body.push(0x0du8)
+    put_uleb(mut body, 1)
+    body.push(0x20u8)
+    put_uleb(mut body, 1)
+    body.push(0x20u8)
+    put_uleb(mut body, 2)
+    body.push(0x6au8)
+    body.push(0x21u8)
+    put_uleb(mut body, 4)
+    body.push(0x20u8)
+    put_uleb(mut body, 2)
+    body.push(0x21u8)
+    put_uleb(mut body, 1)
+    body.push(0x20u8)
+    put_uleb(mut body, 4)
+    body.push(0x21u8)
+    put_uleb(mut body, 2)
+    body.push(0x20u8)
+    put_uleb(mut body, 3)
+    body.push(0x41u8)
+    put_sleb32(mut body, 1)
+    body.push(0x6au8)
+    body.push(0x21u8)
+    put_uleb(mut body, 3)
+    body.push(0x0cu8)
+    put_uleb(mut body, 0)
+    body.push(0x0bu8)
+    body.push(0x0bu8)
+    body.push(0x20u8)
+    put_uleb(mut body, 1)
+    body.push(0x0bu8)
+    let code: Vec<u8> = []
+    put_uleb(mut code, 1)
+    put_uleb(mut code, body.len())
+    code.push_bytes(body.view_of())
+    emit_section(mut out, 10, code)
+    out
+}
+
+/// (memory 1) (func (export "run") (result i32) store 42 at 0 then load)
+priv fn module_memory() -> Vec<u8> {
+    let out = wasm_header()
+    let types: Vec<u8> = []
+    put_uleb(mut types, 1)
+    types.push(0x60u8)
+    put_uleb(mut types, 0)
+    put_uleb(mut types, 1)
+    types.push(0x7fu8)
+    emit_section(mut out, 1, types)
+    let funcs: Vec<u8> = []
+    put_uleb(mut funcs, 1)
+    put_uleb(mut funcs, 0)
+    emit_section(mut out, 3, funcs)
+    let mem: Vec<u8> = []
+    put_uleb(mut mem, 1)
+    mem.push(0u8)
+    put_uleb(mut mem, 1)
+    emit_section(mut out, 5, mem)
+    let exports: Vec<u8> = []
+    put_uleb(mut exports, 1)
+    put_name(mut exports, "run")
+    exports.push(0u8)
+    put_uleb(mut exports, 0)
+    emit_section(mut out, 7, exports)
+    let body: Vec<u8> = []
+    put_uleb(mut body, 0)
+    body.push(0x41u8)
+    put_sleb32(mut body, 0)
+    body.push(0x41u8)
+    put_sleb32(mut body, 42)
+    body.push(0x36u8)
+    put_uleb(mut body, 2)
+    put_uleb(mut body, 0)
+    body.push(0x41u8)
+    put_sleb32(mut body, 0)
+    body.push(0x28u8)
+    put_uleb(mut body, 2)
+    put_uleb(mut body, 0)
+    body.push(0x0bu8)
+    let code: Vec<u8> = []
+    put_uleb(mut code, 1)
+    put_uleb(mut code, body.len())
+    code.push_bytes(body.view_of())
+    emit_section(mut out, 10, code)
+    out
+}
+
+/// Load at address 65533 in a 1-page memory (4-byte load overflows).
+priv fn module_oob() -> Vec<u8> {
+    let out = wasm_header()
+    let types: Vec<u8> = []
+    put_uleb(mut types, 1)
+    types.push(0x60u8)
+    put_uleb(mut types, 0)
+    put_uleb(mut types, 1)
+    types.push(0x7fu8)
+    emit_section(mut out, 1, types)
+    let funcs: Vec<u8> = []
+    put_uleb(mut funcs, 1)
+    put_uleb(mut funcs, 0)
+    emit_section(mut out, 3, funcs)
+    let mem: Vec<u8> = []
+    put_uleb(mut mem, 1)
+    mem.push(0u8)
+    put_uleb(mut mem, 1)
+    emit_section(mut out, 5, mem)
+    let exports: Vec<u8> = []
+    put_uleb(mut exports, 1)
+    put_name(mut exports, "run")
+    exports.push(0u8)
+    put_uleb(mut exports, 0)
+    emit_section(mut out, 7, exports)
+    let body: Vec<u8> = []
+    put_uleb(mut body, 0)
+    body.push(0x41u8)
+    put_sleb32(mut body, 65533)
+    body.push(0x28u8)
+    put_uleb(mut body, 2)
+    put_uleb(mut body, 0)
+    body.push(0x0bu8)
+    let code: Vec<u8> = []
+    put_uleb(mut code, 1)
+    put_uleb(mut code, body.len())
+    code.push_bytes(body.view_of())
+    emit_section(mut out, 10, code)
+    out
+}
+
+/// Import env.host_emit_command, write JSON via data, call it from run.
+priv fn module_host_emit() -> Vec<u8> {
+    let json: str = "{\"op\":\"box\"}"
+    let out = wasm_header()
+    let types: Vec<u8> = []
+    put_uleb(mut types, 2)
+    types.push(0x60u8)
+    put_uleb(mut types, 2)
+    types.push(0x7fu8)
+    types.push(0x7fu8)
+    put_uleb(mut types, 0)
+    types.push(0x60u8)
+    put_uleb(mut types, 0)
+    put_uleb(mut types, 0)
+    emit_section(mut out, 1, types)
+    let imports: Vec<u8> = []
+    put_uleb(mut imports, 1)
+    put_name(mut imports, "env")
+    put_name(mut imports, "host_emit_command")
+    imports.push(0u8)
+    put_uleb(mut imports, 0)
+    emit_section(mut out, 2, imports)
+    let funcs: Vec<u8> = []
+    put_uleb(mut funcs, 1)
+    put_uleb(mut funcs, 1)
+    emit_section(mut out, 3, funcs)
+    let mem: Vec<u8> = []
+    put_uleb(mut mem, 1)
+    mem.push(0u8)
+    put_uleb(mut mem, 1)
+    emit_section(mut out, 5, mem)
+    let exports: Vec<u8> = []
+    put_uleb(mut exports, 1)
+    put_name(mut exports, "run")
+    exports.push(0u8)
+    put_uleb(mut exports, 1)
+    emit_section(mut out, 7, exports)
+    let body: Vec<u8> = []
+    put_uleb(mut body, 0)
+    body.push(0x41u8)
+    put_sleb32(mut body, 0)
+    body.push(0x41u8)
+    put_sleb32(mut body, json.len().to_i32())
+    body.push(0x10u8)
+    put_uleb(mut body, 0)
+    body.push(0x0bu8)
+    let code: Vec<u8> = []
+    put_uleb(mut code, 1)
+    put_uleb(mut code, body.len())
+    code.push_bytes(body.view_of())
+    emit_section(mut out, 10, code)
+    let data: Vec<u8> = []
+    put_uleb(mut data, 1)
+    put_uleb(mut data, 0)
+    data.push(0x41u8)
+    put_sleb32(mut data, 0)
+    data.push(0x0bu8)
+    put_uleb(mut data, json.len())
+    data.push_str(json)
+    emit_section(mut out, 11, data)
+    out
+}
+
+priv fn call_i32(bytes: Vec<u8>, export_name: str, args: Vec<WasmVal>) -> i32 fails { PluginError } {
+    let m = decode_module(bytes.view_of())?
+    let inst = WasmInstance.instantiate(m, ResourceLimits.standard())?
+    let vals = WasmInstance.call(mut inst, export_name, args)?
+    assert vals.len() == 1
+    let .I32(n) = vals[0] else { fail plugin_err("test", "expected i32", "") }
+    n
+}
+
+test "decode refuses bad magic" {
+    let b: Vec<u8> = []
+    b.push(1u8)
+    b.push(2u8)
+    b.push(3u8)
+    b.push(4u8)
+    b.push(1u8)
+    b.push(0u8)
+    b.push(0u8)
+    b.push(0u8)
+    try {
+        let _ = decode_module(b.view_of())?
+        assert false
+    } catch {
+        PluginError { code, message: _, fix_hint: _ } => {
+            assert code == "bad_magic"
+        }
+    }
+}
+
+test "decode and run constant addition" {
+    let n = call_i32(module_const_add(), "run", [])?
+    assert n == 3
+}
+
+test "decode and run parametric addition" {
+    let args: Vec<WasmVal> = []
+    args.push(.I32(40))
+    args.push(.I32(2))
+    let n = call_i32(module_add(), "add", args)?
+    assert n == 42
+}
+
+test "iterative fibonacci of ten is fifty five" {
+    let args: Vec<WasmVal> = []
+    args.push(.I32(10))
+    let n = call_i32(module_fib(), "fib", args)?
+    assert n == 55
+}
+
+test "linear memory store then load" {
+    let n = call_i32(module_memory(), "run", [])?
+    assert n == 42
+}
+
+test "out of bounds load traps" {
+    try {
+        let _ = call_i32(module_oob(), "run", [])?
+        assert false
+    } catch {
+        PluginError { code, message: _, fix_hint: _ } => {
+            assert code == "memory_oob"
+        }
+    }
+}
+
+test "fuel exhaustion traps infinite loop" {
+    let m = decode_module(module_infinite_loop().view_of())?
+    let limits = ResourceLimits { max_fuel: 32, max_memory_bytes: DEFAULT_MAX_MEMORY_BYTES, max_commands: 8, max_table_elems: 8, max_call_depth: 8 }
+    let inst = WasmInstance.instantiate(m, limits)?
+    try {
+        let _ = WasmInstance.call(mut inst, "run", [])?
+        assert false
+    } catch {
+        PluginError { code, message: _, fix_hint: _ } => {
+            assert code == "fuel_exhausted"
+        }
+    }
+}
+
+test "host emit command collects json" {
+    let m = decode_module(module_host_emit().view_of())?
+    let inst = WasmInstance.instantiate(m, ResourceLimits.standard())?
+    let vals = WasmInstance.call(mut inst, "run", [])?
+    assert vals.len() == 0
+    let cmds = WasmInstance.emitted_commands(inst)
+    assert cmds.len() == 1
+    assert cmds[0] == "{\"op\":\"box\"}"
+    assert WasmInstance.fuel_consumed(inst) > 0
+}
+
+test "uleb32 and sleb32 round trip small values" {
+    let buf: Vec<u8> = []
+    put_uleb(mut buf, 0)
+    put_uleb(mut buf, 127)
+    put_uleb(mut buf, 128)
+    put_sleb32(mut buf, -1)
+    put_sleb32(mut buf, 64)
+    let pos: u64 = 0
+    assert decode_uleb32(buf.view_of(), mut pos)? == 0
+    assert decode_uleb32(buf.view_of(), mut pos)? == 127
+    assert decode_uleb32(buf.view_of(), mut pos)? == 128
+    assert decode_sleb32(buf.view_of(), mut pos)? == -1i32
+    assert decode_sleb32(buf.view_of(), mut pos)? == 64
+}
+
+test "read write memory helpers" {
+    let m = decode_module(module_memory().view_of())?
+    let inst = WasmInstance.instantiate(m, ResourceLimits.standard())?
+    let _ = WasmInstance.call(mut inst, "run", [])?
+    let got = WasmInstance.read_memory(inst, 0, 4)?
+    assert got.len() == 4
+    assert got[0] == 42u8
+    let patch: Vec<u8> = []
+    patch.push(7u8)
+    WasmInstance.write_memory(mut inst, 0, patch.view_of())?
+    let got2 = WasmInstance.read_memory(inst, 0, 1)?
+    assert got2[0] == 7u8
+}
+
+test "wasm val equality uses float bits" {
+    assert WasmVal.I32(3) == WasmVal.I32(3)
+    assert WasmVal.F32(1.0f32) == WasmVal.F32(1.0f32)
+    assert WasmVal.F64(2.0) == WasmVal.F64(2.0)
+}
+
+test "decode counts function imports" {
+    let m = decode_module(module_host_emit().view_of())?
+    assert count_func_imports(m) == 1
+}

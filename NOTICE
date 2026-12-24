@@ -1,0 +1,10 @@
+BloodCraft
+Copyright (c) 2026 Mason Mohon
+Licensed under the MIT + No Capture License (MITNC-1.1) — see LICENSE.
+
+BloodCraft is an independent, clean-room pure-Blood reimplementation targeting
+functional parity with SolidCraft (https://github.com/tangency-labs/solidcraft,
+licensed under MIT OR Apache-2.0). BloodCraft does not use the SolidCraft name,
+logo, or brand artwork. All third-party product names and file format standards
+(STEP, IGES, 3MF, STL, OBJ, glTF, OpenUSD, DXF, SVG, PDF, URDF, MJCF, KiCad,
+Gerber, FreeCAD, Rhino, etc.) are mentioned solely to describe compatibility.

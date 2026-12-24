@@ -1,0 +1,308 @@
+namespace bc_color
+
+/// Scalar OpenPBR controls. Weights and roughness are fractions. IOR is
+/// absolute and emission strength is a nonnegative multiplier.
+@derive(Copy, Eq)
+pub struct PbrProps {
+    pub metallic: f64,
+    pub roughness: f64,
+    pub dielectric_ior: f64,
+    pub clearcoat: f64,
+    pub clearcoat_roughness: f64,
+    pub emission_strength: f64,
+    pub subsurface: f64,
+    pub anisotropy: f64,
+}
+
+/// A named finish usable independently of the substrate. Presets store an
+/// opaque sRGB swatch and apply transparency once through opacity.
+pub struct Appearance {
+    pub name: str,
+    pub color: Rgba,
+    pub opacity: f64,
+    pub pbr: PbrProps,
+}
+
+/// Nominal CAD properties for estimates, unsuitable for design allowables.
+/// Thermal conductivity is in W/(m K). Zero yield means absent or inapplicable.
+/// Each assignment owns its finish and can be edited independently.
+pub struct PhysicalMaterial {
+    pub id: str,
+    pub name: str,
+    pub category: str,
+    pub density_kg_m3: f64,
+    pub youngs_modulus_gpa: f64,
+    pub poissons_ratio: f64,
+    pub yield_strength_mpa: f64,
+    pub thermal_conductivity: f64,
+    pub default_appearance: Appearance,
+}
+
+// Physical properties are independent of coatings. Anodized variants use
+// 6061-T6 and paint swatches use 1018 steel for the mass estimate.
+@derive(Copy)
+priv struct Stock {
+    priv density: f64,
+    priv modulus: f64,
+    priv poisson: f64,
+    priv yield_mpa: f64,
+    priv conductivity: f64,
+}
+
+priv fn stock(density: f64, modulus: f64, poisson: f64, yield_mpa: f64, conductivity: f64) -> Stock {
+    Stock { density, modulus, poisson, yield_mpa, conductivity }
+}
+
+priv struct Finish {
+    priv name: str,
+    priv pbr_name: str = "",
+    priv rgb: u32,
+    priv roughness: f64,
+    priv metal: f64 = 0.0,
+    priv opacity: f64 = 1.0,
+    priv ior: f64 = 1.5,
+    priv coat: f64 = 0.0,
+    priv coat_roughness: f64 = 0.0,
+    priv subsurface: f64 = 0.0,
+    priv anisotropy: f64 = 0.0,
+}
+
+priv struct Card {
+    priv id: str,
+    priv name: str,
+    priv category: str,
+    priv stock: Stock,
+    priv finish: Finish,
+}
+
+priv const AL6061: Stock = stock(2700.0, 68.3, 0.33, 276.0, 167.0)
+priv const STEEL1018: Stock = stock(7850.0, 205.0, 0.29, 370.0, 51.9)
+priv const MILD_STEEL: Card = Card {
+    id: "steel-1018", name: "Steel Mild 1018", category: "Metal", stock: STEEL1018,
+    finish: Finish { name: "Steel - Satin", pbr_name: "Steel - Satin PBR", rgb: 0x9ea4ac, metal: 1.0, roughness: 0.4 },
+}
+
+// Nominal stock columns in order: kg/m³, GPa, Poisson ratio, MPa, W/(m K).
+// SolidCraft io/inputs/assets/materials/curated supplies the available card
+// values for the aluminum grades, 1.4301/1.4401, D2, Grade 5, CuZn39Pb3,
+// Cu-OF, CuSn5, EN-GJL-250, rigid plastics (except PA12) and soda-lime glass.
+// Printed plastics use a single representative direction. Missing constants
+// and other stocks are illustrative, particularly wood and carbon composite.
+// Swatches draw from doc/embedded/assets/appearances and the materials library.
+priv const CARDS: [Card; 37] = [
+    MILD_STEEL,
+    Card { id: "aluminum-6061-t6", name: "Aluminum 6061-T6", category: "Metal", stock: AL6061,
+        finish: Finish { name: "Aluminum - Satin", pbr_name: "Aluminum - Satin PBR", rgb: 0xccd0d6, metal: 1.0, roughness: 0.3 } },
+    Card { id: "aluminum-7075-t6", name: "Aluminum 7075-T6", category: "Metal", stock: stock(2800.0, 71.0, 0.33, 503.0, 130.0),
+        finish: Finish { name: "Metal - Silver Polish Aluminum", rgb: 0xdae0e8, metal: 1.0, roughness: 0.13 } },
+    Card { id: "aluminum-6063-t6", name: "Aluminum 6063-T6", category: "Metal", stock: stock(2700.0, 69.0, 0.33, 170.0, 201.0),
+        finish: Finish { name: "Metal - Bead Blast Aluminum", rgb: 0xc3c9d2, metal: 1.0, roughness: 0.58 } },
+    Card { id: "anodized-aluminum-black", name: "Anodized Aluminum Black", category: "Metal", stock: AL6061,
+        finish: Finish { name: "Aluminum - Anodized Black", rgb: 0x2c2e32, metal: 0.8, roughness: 0.35, coat: 0.3, coat_roughness: 0.25 } },
+    Card { id: "anodized-aluminum-blue", name: "Anodized Aluminum Blue", category: "Metal", stock: AL6061,
+        finish: Finish { name: "Aluminum - Anodized Blue", rgb: 0x345ca0, metal: 0.8, roughness: 0.35, coat: 0.3, coat_roughness: 0.25 } },
+    Card { id: "anodized-aluminum-red", name: "Anodized Aluminum Red", category: "Metal", stock: AL6061,
+        finish: Finish { name: "Aluminum - Anodized Red", rgb: 0xb02e2a, metal: 0.8, roughness: 0.35, coat: 0.3, coat_roughness: 0.25 } },
+    Card { id: "stainless-steel-304", name: "Stainless Steel 304", category: "Metal", stock: stock(7900.0, 200.0, 0.29, 230.0, 15.0),
+        finish: Finish { name: "Stainless Steel - Brushed", rgb: 0xbabfc6, metal: 1.0, roughness: 0.34, anisotropy: 0.65 } },
+    Card { id: "stainless-steel-316", name: "Stainless Steel 316", category: "Metal", stock: stock(8000.0, 200.0, 0.30, 240.0, 15.0),
+        finish: Finish { name: "Metal - Soft Satin Stainless", rgb: 0xbbc1c9, metal: 1.0, roughness: 0.36 } },
+    Card { id: "tool-steel", name: "Tool Steel", category: "Metal", stock: stock(7700.0, 210.0, 0.29, 0.0, 20.0),
+        finish: Finish { name: "Tool Steel - Ground", rgb: 0x888d94, metal: 1.0, roughness: 0.36, anisotropy: 0.4 } },
+    Card { id: "titanium-ti-6al-4v", name: "Titanium Ti-6Al-4V", category: "Metal", stock: stock(4420.0, 114.0, 0.34, 828.0, 6.6),
+        finish: Finish { name: "Titanium", rgb: 0x96949e, metal: 1.0, roughness: 0.42 } },
+    Card { id: "brass", name: "Brass", category: "Metal", stock: stock(8460.0, 97.0, 0.34, 0.0, 113.0),
+        finish: Finish { name: "Brass - Polished", rgb: 0xd0ac58, metal: 1.0, roughness: 0.19 } },
+    Card { id: "copper", name: "Copper", category: "Metal", stock: stock(8940.0, 127.0, 0.34, 250.0, 394.0),
+        finish: Finish { name: "Copper", pbr_name: "Copper - Clean PBR", rgb: 0xcc7a50, metal: 1.0, roughness: 0.25 } },
+    Card { id: "bronze", name: "Bronze", category: "Metal", stock: stock(8900.0, 120.0, 0.34, 240.0, 96.0),
+        finish: Finish { name: "Metal - Dark Cast Bronze", rgb: 0x855f3a, metal: 1.0, roughness: 0.66 } },
+    Card { id: "cast-iron", name: "Cast Iron", category: "Metal", stock: stock(7200.0, 110.0, 0.26, 0.0, 48.0),
+        finish: Finish { name: "Cast Iron", rgb: 0x68686e, metal: 1.0, roughness: 0.72 } },
+    Card { id: "chrome", name: "Chrome", category: "Metal", stock: stock(7190.0, 279.0, 0.21, 0.0, 93.9),
+        finish: Finish { name: "Chrome", rgb: 0xe3e6eb, metal: 1.0, roughness: 0.055 } },
+    Card { id: "gold", name: "Gold", category: "Metal", stock: stock(19320.0, 79.0, 0.44, 0.0, 318.0),
+        finish: Finish { name: "Metal - Warm Reflective Gold", rgb: 0xebbe52, metal: 1.0, roughness: 0.18 } },
+
+    Card { id: "abs", name: "ABS", category: "Plastic", stock: stock(1040.0, 1.7, 0.35, 32.0, 0.18),
+        finish: Finish { name: "ABS - Molded PBR", rgb: 0xdeded8, roughness: 0.4 } },
+    Card { id: "pla", name: "PLA", category: "Plastic", stock: stock(1240.0, 3.4269, 0.36, 0.0, 0.13),
+        finish: Finish { name: "PLA - Smooth PBR", rgb: 0x6ea0de, roughness: 0.35 } },
+    Card { id: "petg", name: "PETG", category: "Plastic", stock: stock(1270.0, 1.5, 0.38, 47.0, 0.20),
+        finish: Finish { name: "Plastic - Opaque Cyan PETG", rgb: 0x2494a7, roughness: 0.29 } },
+    Card { id: "nylon-pa12", name: "Nylon PA12", category: "Plastic", stock: stock(1010.0, 1.7, 0.39, 45.0, 0.25),
+        finish: Finish { name: "Plastic - Ivory Nylon", rgb: 0xdcd5be, roughness: 0.62 } },
+    Card { id: "nylon-pa66", name: "Nylon PA66", category: "Plastic", stock: stock(1150.0, 3.5, 0.39, 84.0, 0.36),
+        finish: Finish { name: "Nylon - Natural", rgb: 0xece6d6, roughness: 0.53 } },
+    Card { id: "polycarbonate", name: "Polycarbonate", category: "Plastic", stock: stock(1190.0, 2.2, 0.37, 69.0, 0.25),
+        finish: Finish { name: "Polycarbonate", rgb: 0xc4d8e8, roughness: 0.22, ior: 1.586 } },
+    Card { id: "acrylic-pmma", name: "Acrylic/PMMA", category: "Plastic", stock: stock(1190.0, 3.3, 0.35, 0.0, 0.19),
+        finish: Finish { name: "Acrylic - Clear", rgb: 0xe7f6fc, roughness: 0.08, opacity: 0.35, ior: 1.49 } },
+    Card { id: "delrin-pom", name: "Delrin/POM", category: "Plastic", stock: stock(1430.0, 3.4, 0.35, 79.0, 0.43),
+        finish: Finish { name: "Plastic - Black POM", rgb: 0x1d1f23, roughness: 0.32 } },
+    Card { id: "peek", name: "PEEK", category: "Plastic", stock: stock(1310.0, 4.2, 0.38, 116.0, 0.27),
+        finish: Finish { name: "Plastic - Opaque Amber PEEK", rgb: 0x9d773e, roughness: 0.51 } },
+    Card { id: "hdpe", name: "HDPE", category: "Plastic", stock: stock(960.0, 1.1, 0.45, 23.0, 0.48),
+        finish: Finish { name: "Plastic - Opaque Natural HDPE", rgb: 0xdddecf, roughness: 0.48 } },
+    Card { id: "silicone-rubber", name: "Silicone Rubber", category: "Elastomer", stock: stock(1100.0, 0.005, 0.49, 0.0, 0.2),
+        finish: Finish { name: "Rubber - Black", rgb: 0x1c1c1c, roughness: 0.78, ior: 1.41, subsurface: 0.08 } },
+    Card { id: "carbon-fiber", name: "Carbon Fiber", category: "Composite", stock: stock(1600.0, 70.0, 0.30, 0.0, 5.0),
+        finish: Finish { name: "Carbon Fiber", rgb: 0x303237, roughness: 0.38, coat: 0.85, coat_roughness: 0.12, anisotropy: 0.45 } },
+    Card { id: "glass-clear", name: "Glass Clear", category: "Glass", stock: stock(2500.0, 72.0, 0.22, 0.0, 0.937),
+        finish: Finish { name: "Glass - Clear", rgb: 0xbedce4, roughness: 0.035, opacity: 0.25, ior: 1.52 } },
+    Card { id: "oak-wood", name: "Oak Wood", category: "Wood", stock: stock(750.0, 12.0, 0.35, 0.0, 0.17),
+        finish: Finish { name: "Wood - Oak", pbr_name: "Wood - Oak Uniform PBR Preview", rgb: 0xbe925c, roughness: 0.65 } },
+    Card { id: "walnut-wood", name: "Walnut Wood", category: "Wood", stock: stock(640.0, 11.6, 0.34, 0.0, 0.15),
+        finish: Finish { name: "Wood - Dark Walnut Uniform Preview", rgb: 0x63422b, roughness: 0.6 } },
+
+    Card { id: "matte-paint-dark", name: "Matte Paint Dark", category: "Paint", stock: STEEL1018,
+        finish: Finish { name: "Matte Paint Dark", rgb: 0x272a30, roughness: 0.82 } },
+    Card { id: "matte-paint-white", name: "Matte Paint White", category: "Paint", stock: STEEL1018,
+        finish: Finish { name: "Matte Paint White", rgb: 0xf6f6f4, roughness: 0.82 } },
+    Card { id: "matte-paint-red", name: "Matte Paint Red", category: "Paint", stock: STEEL1018,
+        finish: Finish { name: "Matte Paint Red", rgb: 0xc42828, roughness: 0.82 } },
+    Card { id: "matte-paint-blue", name: "Matte Paint Blue", category: "Paint", stock: STEEL1018,
+        finish: Finish { name: "Matte Paint Blue", rgb: 0x285aba, roughness: 0.82 } },
+    Card { id: "matte-paint-orange", name: "Matte Paint Orange", category: "Paint", stock: STEEL1018,
+        finish: Finish { name: "Matte Paint Orange", rgb: 0xf07824, roughness: 0.82 } },
+]
+
+// Additional SolidCraft appearance names have no separate physical stock.
+priv const BODY: Finish = Finish { name: "Default Body", rgb: 0xb0bac6, roughness: 0.5 }
+priv const FINISHES: [Finish; 9] = [
+    Finish { name: "ABS - White", rgb: 0xecece6, roughness: 0.4 },
+    Finish { name: "ABS - Black", rgb: 0x242426, roughness: 0.4 },
+    Finish { name: "ABS - Red", rgb: 0xc42828, roughness: 0.4 },
+    Finish { name: "ABS - Blue", rgb: 0x285aba, roughness: 0.4 },
+    Finish { name: "ABS - Yellow", rgb: 0xecc428, roughness: 0.4 },
+    Finish { name: "ABS - Green", rgb: 0x349650, roughness: 0.4 },
+    Finish { name: "Glass - Smoked", rgb: 0x5a6068, roughness: 0.06, opacity: 0.45, ior: 1.52 },
+    Finish { name: "Paint - Gloss White", rgb: 0xf6f6f4, roughness: 0.2, coat: 1.0, coat_roughness: 0.09 },
+    BODY,
+]
+
+priv fn appearance(f: Finish) -> Appearance {
+    Appearance {
+        name: f.name.clone(),
+        color: unpack_u32_rgba((f.rgb << 8) | 255),
+        opacity: f.opacity,
+        pbr: PbrProps {
+            metallic: f.metal,
+            roughness: f.roughness,
+            dielectric_ior: f.ior,
+            clearcoat: f.coat,
+            clearcoat_roughness: f.coat_roughness,
+            emission_strength: 0.0,
+            subsurface: f.subsurface,
+            anisotropy: f.anisotropy,
+        },
+    }
+}
+
+priv fn material(c: Card) -> PhysicalMaterial {
+    PhysicalMaterial {
+        id: c.id.clone(),
+        name: c.name.clone(),
+        category: c.category.clone(),
+        density_kg_m3: c.stock.density,
+        youngs_modulus_gpa: c.stock.modulus,
+        poissons_ratio: c.stock.poisson,
+        yield_strength_mpa: c.stock.yield_mpa,
+        thermal_conductivity: c.stock.conductivity,
+        default_appearance: appearance(c.finish),
+    }
+}
+
+/// Owned catalog in stable picker order, including painted and anodized variants.
+pub fn material_catalog() -> Vec<PhysicalMaterial> {
+    let items = Vec.with_capacity<PhysicalMaterial>(CARDS.len())
+    for c in CARDS {
+        items.push(material(c))
+    }
+    items
+}
+
+// Accept common grade abbreviations and SolidCraft's material card IDs.
+// All catalog names are ASCII. Bound normalization work before copying.
+priv fn material_key(s: str) -> str {
+    let trimmed: view str = s.trim_view()
+    if trimmed.len() > 64 { return "" }
+    let key = std.text.ascii_lower_str(trimmed.to_owned())
+    if key.contains("_") { key = key.replace("_", "-") }
+    match key {
+        "steel" | "steel mild" | "steel mild/1018" | "mild steel" | "steel 1018" | "1018" | "steel-mild" | "mild-steel" | "steel-mild-1018" => "steel-1018",
+        "aluminum" | "6061-t6" | "al-6061-t6" | "aluminum-6061" | "material-6061-t6" => "aluminum-6061-t6",
+        "aluminum 7075" | "7075" | "7075-t6" | "aluminum-7075" | "material-7075-t6" => "aluminum-7075-t6",
+        "aluminum-anodized-black" => "anodized-aluminum-black",
+        "aluminum-anodized-blue" => "anodized-aluminum-blue",
+        "aluminum-anodized-red" => "anodized-aluminum-red",
+        "material-6063-t6" => "aluminum-6063-t6",
+        "stainless steel" | "stainless-304" | "ss304" | "material-1-4301" => "stainless-steel-304",
+        "stainless-316" | "ss316" | "material-1-4401" => "stainless-steel-316",
+        "d2" | "material-tool-steel-d2" => "tool-steel",
+        "titanium" | "ti-6al-4v" | "ti-6al4v" | "material-titanium-grade-5-ti-6al-4v" => "titanium-ti-6al-4v",
+        "material-brass-cuzn39pb3" => "brass",
+        "material-cu-of" => "copper",
+        "material-phosphor-bronze-cusn5" => "bronze",
+        "material-en-gjl-250" => "cast-iron",
+        "abs plastic" | "material-abs" => "abs",
+        "material-pla-printed-generic" => "pla",
+        "material-petg-printed-generic" => "petg",
+        "nylon" | "pa12" => "nylon-pa12",
+        "pa66" | "material-pa66" => "nylon-pa66",
+        "pc" | "material-pc" => "polycarbonate",
+        "pmma" | "acrylic" | "acrylic pmma" | "material-pmma-cast-sheet" => "acrylic-pmma",
+        "pom" | "delrin" | "delrin pom" | "material-pom-h" => "delrin-pom",
+        "material-peek" => "peek",
+        "material-hdpe" => "hdpe",
+        "glass" | "clear glass" | "material-soda-lime-glass" => "glass-clear",
+        "oak" | "wood oak" => "oak-wood",
+        "walnut" | "wood walnut" => "walnut-wood",
+        _ => key,
+    }
+}
+
+priv fn matches_card(c: Card, key: str) -> bool {
+    c.id == key || std.text.eq_ignore_ascii_case(c.name, key)
+}
+
+/// Find one owned material by ID or case-insensitive display name.
+/// Unknown names return None without constructing the rest of the catalog.
+pub fn find_material(name_or_id: str) -> Option<PhysicalMaterial> {
+    let key = material_key(name_or_id)
+    for c in CARDS {
+        if matches_card(c, key) { return .Some(material(c)) }
+    }
+    .None
+}
+
+/// Resolve a named finish or the default finish of a material.
+pub fn find_appearance_preset(name: str) -> Option<Appearance> {
+    let key = material_key(name)
+    if key.is_empty() { return .None }
+    for c in CARDS {
+        if matches_card(c, key) || std.text.eq_ignore_ascii_case(c.finish.name, key) {
+            return .Some(appearance(c.finish))
+        }
+        // Keep the saved name even when a PBR preset shares a swatch.
+        if std.text.eq_ignore_ascii_case(c.finish.pbr_name, key) {
+            let preset = appearance(c.finish)
+            preset.name = c.finish.pbr_name.clone()
+            return .Some(move preset)
+        }
+    }
+    for f in FINISHES {
+        if std.text.eq_ignore_ascii_case(f.name, key) { return .Some(appearance(f)) }
+    }
+    .None
+}
+
+/// AISI 1018 steel with the satin steel finish.
+pub fn default_steel() -> PhysicalMaterial {
+    material(MILD_STEEL)
+}
+
+/// SolidCraft's neutral light-palette body with default PBR parameters.
+pub fn default_body_appearance() -> Appearance {
+    appearance(BODY)
+}

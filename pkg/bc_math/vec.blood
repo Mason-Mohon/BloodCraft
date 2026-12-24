@@ -1,0 +1,237 @@
+namespace bc_math
+
+/// Tolerance constants for geometric computations (in mm and radians).
+pub const EPS: f64 = 1.0e-12
+pub const DIST_TOL: f64 = 1.0e-6
+pub const ANGLE_TOL: f64 = 1.0e-9
+
+/// Clamps `x` to `[lo, hi]`.
+pub fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { lo }
+    else if x > hi { hi }
+    else { x }
+}
+
+/// Returns `true` when `|a - b| <= tol`.
+pub fn approx_f64(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+/// Converts degrees to radians.
+pub fn deg_to_rad(deg: f64) -> f64 {
+    deg * (std.f64.PI / 180.0)
+}
+
+/// Converts radians to degrees.
+pub fn rad_to_deg(rad: f64) -> f64 {
+    rad * (180.0 / std.f64.PI)
+}
+
+/// 2D double-precision vector or point.
+@derive(Copy, Eq, Show)
+pub struct Vec2 {
+    pub x: f64
+    pub y: f64
+}
+
+pub fn Vec2.new(x: f64, y: f64) -> Vec2 { Vec2 { x, y } }
+pub fn Vec2.zero() -> Vec2 { Vec2 { x: 0.0, y: 0.0 } }
+pub fn Vec2.unit_x() -> Vec2 { Vec2 { x: 1.0, y: 0.0 } }
+pub fn Vec2.unit_y() -> Vec2 { Vec2 { x: 0.0, y: 1.0 } }
+
+pub fn Vec2.add(a: Vec2, b: Vec2) -> Vec2 { Vec2 { x: a.x + b.x, y: a.y + b.y } }
+pub fn Vec2.sub(a: Vec2, b: Vec2) -> Vec2 { Vec2 { x: a.x - b.x, y: a.y - b.y } }
+pub fn Vec2.neg(a: Vec2) -> Vec2 { Vec2 { x: -a.x, y: -a.y } }
+pub fn Vec2.scale(a: Vec2, s: f64) -> Vec2 { Vec2 { x: a.x * s, y: a.y * s } }
+pub fn Vec2.mul_elem(a: Vec2, b: Vec2) -> Vec2 { Vec2 { x: a.x * b.x, y: a.y * b.y } }
+pub fn Vec2.dot(a: Vec2, b: Vec2) -> f64 { a.x * b.x + a.y * b.y }
+pub fn Vec2.cross(a: Vec2, b: Vec2) -> f64 { a.x * b.y - a.y * b.x }
+pub fn Vec2.len_sq(a: Vec2) -> f64 { a.x * a.x + a.y * a.y }
+pub fn Vec2.len(a: Vec2) -> f64 { std.f64.hypot(a.x, a.y) }
+pub fn Vec2.dist_sq(a: Vec2, b: Vec2) -> f64 { a.sub(b).len_sq() }
+pub fn Vec2.dist(a: Vec2, b: Vec2) -> f64 { a.sub(b).len() }
+pub fn Vec2.perp(a: Vec2) -> Vec2 { Vec2 { x: -a.y, y: a.x } }
+
+pub fn Vec2.try_normalize(a: Vec2) -> Option<Vec2> {
+    let l = a.len()
+    if !std.f64.is_finite(l) || l <= EPS { .None }
+    else { .Some(Vec2 { x: a.x / l, y: a.y / l }) }
+}
+
+pub fn Vec2.normalize(a: Vec2) -> Vec2 {
+    a.try_normalize() ?? Vec2.zero()
+}
+
+pub fn Vec2.rotate(a: Vec2, rad: f64) -> Vec2 {
+    let (s, c) = std.f64.sin_cos(rad)
+    Vec2 { x: a.x * c - a.y * s, y: a.x * s + a.y * c }
+}
+
+pub fn Vec2.angle(a: Vec2) -> f64 {
+    std.f64.atan2(a.y, a.x)
+}
+
+pub fn Vec2.angle_between(a: Vec2, b: Vec2) -> f64 {
+    std.f64.atan2(a.cross(b), a.dot(b))
+}
+
+pub fn Vec2.lerp(a: Vec2, b: Vec2, t: f64) -> Vec2 {
+    Vec2 { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t }
+}
+
+pub fn Vec2.min_elem(a: Vec2, b: Vec2) -> Vec2 {
+    Vec2 { x: std.f64.min(a.x, b.x), y: std.f64.min(a.y, b.y) }
+}
+
+pub fn Vec2.max_elem(a: Vec2, b: Vec2) -> Vec2 {
+    Vec2 { x: std.f64.max(a.x, b.x), y: std.f64.max(a.y, b.y) }
+}
+
+pub fn Vec2.approx_eq(a: Vec2, b: Vec2, tol: f64) -> bool {
+    std.f64.abs(a.x - b.x) <= tol && std.f64.abs(a.y - b.y) <= tol
+}
+
+pub fn Vec2.is_finite(a: Vec2) -> bool {
+    std.f64.is_finite(a.x) && std.f64.is_finite(a.y)
+}
+
+/// 3D double-precision vector or point.
+@derive(Copy, Eq, Show)
+pub struct Vec3 {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+pub fn Vec3.new(x: f64, y: f64, z: f64) -> Vec3 { Vec3 { x, y, z } }
+pub fn Vec3.zero() -> Vec3 { Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
+pub fn Vec3.one() -> Vec3 { Vec3 { x: 1.0, y: 1.0, z: 1.0 } }
+pub fn Vec3.unit_x() -> Vec3 { Vec3 { x: 1.0, y: 0.0, z: 0.0 } }
+pub fn Vec3.unit_y() -> Vec3 { Vec3 { x: 0.0, y: 1.0, z: 0.0 } }
+pub fn Vec3.unit_z() -> Vec3 { Vec3 { x: 0.0, y: 0.0, z: 1.0 } }
+
+pub fn Vec3.add(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+pub fn Vec3.sub(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+pub fn Vec3.neg(a: Vec3) -> Vec3 { Vec3 { x: -a.x, y: -a.y, z: -a.z } }
+pub fn Vec3.scale(a: Vec3, s: f64) -> Vec3 { Vec3 { x: a.x * s, y: a.y * s, z: a.z * s } }
+pub fn Vec3.mul_elem(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x * b.x, y: a.y * b.y, z: a.z * b.z } }
+pub fn Vec3.dot(a: Vec3, b: Vec3) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+
+pub fn Vec3.cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: a.y * b.z - a.z * b.y
+        y: a.z * b.x - a.x * b.z
+        z: a.x * b.y - a.y * b.x
+    }
+}
+
+pub fn Vec3.len_sq(a: Vec3) -> f64 { a.x * a.x + a.y * a.y + a.z * a.z }
+pub fn Vec3.len(a: Vec3) -> f64 { std.f64.sqrt(a.len_sq()) }
+pub fn Vec3.dist_sq(a: Vec3, b: Vec3) -> f64 { a.sub(b).len_sq() }
+pub fn Vec3.dist(a: Vec3, b: Vec3) -> f64 { a.sub(b).len() }
+
+pub fn Vec3.try_normalize(a: Vec3) -> Option<Vec3> {
+    let l = a.len()
+    if !std.f64.is_finite(l) || l <= EPS { .None }
+    else { .Some(Vec3 { x: a.x / l, y: a.y / l, z: a.z / l }) }
+}
+
+pub fn Vec3.normalize(a: Vec3) -> Vec3 {
+    a.try_normalize() ?? Vec3.zero()
+}
+
+pub fn Vec3.project_onto(a: Vec3, onto: Vec3) -> Vec3 {
+    let d = onto.len_sq()
+    if d <= EPS * EPS { Vec3.zero() }
+    else { onto.scale(a.dot(onto) / d) }
+}
+
+pub fn Vec3.reject_from(a: Vec3, onto: Vec3) -> Vec3 {
+    a.sub(a.project_onto(onto))
+}
+
+pub fn Vec3.angle_between(a: Vec3, b: Vec3) -> f64 {
+    std.f64.atan2(a.cross(b).len(), a.dot(b))
+}
+
+pub fn Vec3.lerp(a: Vec3, b: Vec3, t: f64) -> Vec3 {
+    Vec3 {
+        x: a.x + (b.x - a.x) * t
+        y: a.y + (b.y - a.y) * t
+        z: a.z + (b.z - a.z) * t
+    }
+}
+
+pub fn Vec3.min_elem(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: std.f64.min(a.x, b.x)
+        y: std.f64.min(a.y, b.y)
+        z: std.f64.min(a.z, b.z)
+    }
+}
+
+pub fn Vec3.max_elem(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: std.f64.max(a.x, b.x)
+        y: std.f64.max(a.y, b.y)
+        z: std.f64.max(a.z, b.z)
+    }
+}
+
+pub fn Vec3.abs_elem(a: Vec3) -> Vec3 {
+    Vec3 { x: std.f64.abs(a.x), y: std.f64.abs(a.y), z: std.f64.abs(a.z) }
+}
+
+pub fn Vec3.max_axis(a: Vec3) -> u8 {
+    let ax = std.f64.abs(a.x)
+    let ay = std.f64.abs(a.y)
+    let az = std.f64.abs(a.z)
+    if ax >= ay && ax >= az { 0u8 }
+    else if ay >= az { 1u8 }
+    else { 2u8 }
+}
+
+/// Builds a right-handed orthonormal `(u, v)` basis perpendicular to unit normal `n`.
+pub fn Vec3.orthogonal_basis(n: Vec3) -> (Vec3, Vec3) {
+    let nn = n.try_normalize() ?? Vec3.unit_z()
+    let helper = if std.f64.abs(nn.x) < 0.9 { Vec3.unit_x() } else { Vec3.unit_y() }
+    let u = helper.cross(nn).normalize()
+    let v = nn.cross(u).normalize()
+    (u, v)
+}
+
+pub fn Vec3.approx_eq(a: Vec3, b: Vec3, tol: f64) -> bool {
+    std.f64.abs(a.x - b.x) <= tol
+        && std.f64.abs(a.y - b.y) <= tol
+        && std.f64.abs(a.z - b.z) <= tol
+}
+
+pub fn Vec3.is_finite(a: Vec3) -> bool {
+    std.f64.is_finite(a.x) && std.f64.is_finite(a.y) && std.f64.is_finite(a.z)
+}
+
+/// 4D homogeneous vector.
+@derive(Copy, Eq, Show)
+pub struct Vec4 {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub w: f64
+}
+
+pub fn Vec4.new(x: f64, y: f64, z: f64, w: f64) -> Vec4 { Vec4 { x, y, z, w } }
+pub fn Vec4.zero() -> Vec4 { Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 } }
+pub fn Vec4.from_vec3(v: Vec3, w: f64) -> Vec4 { Vec4 { x: v.x, y: v.y, z: v.z, w } }
+pub fn Vec4.xyz(v: Vec4) -> Vec3 { Vec3 { x: v.x, y: v.y, z: v.z } }
+pub fn Vec4.dot(a: Vec4, b: Vec4) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w }
+pub fn Vec4.add(a: Vec4, b: Vec4) -> Vec4 { Vec4 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z, w: a.w + b.w } }
+pub fn Vec4.sub(a: Vec4, b: Vec4) -> Vec4 { Vec4 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z, w: a.w - b.w } }
+pub fn Vec4.scale(a: Vec4, s: f64) -> Vec4 { Vec4 { x: a.x * s, y: a.y * s, z: a.z * s, w: a.w * s } }
+pub fn Vec4.len(a: Vec4) -> f64 { std.f64.sqrt(a.dot(a)) }
+
+pub fn Vec4.approx_eq(a: Vec4, b: Vec4, tol: f64) -> bool {
+    std.f64.abs(a.x - b.x) <= tol
+        && std.f64.abs(a.y - b.y) <= tol
+        && std.f64.abs(a.z - b.z) <= tol
+        && std.f64.abs(a.w - b.w) <= tol
+}

@@ -1,0 +1,590 @@
+/// Parametric DAG table with topological evaluation, cycle detection, atomic batch updates,
+/// rename propagation, and non-mutating override evaluation.
+namespace bc_expr
+
+/// A single parameter row in a `ParamTable`.
+@derive(Eq, Show)
+pub struct Param {
+    pub name: str
+    pub expr_src: str
+    pub dim: UnitDim
+    pub value: f64
+    pub comment: str
+    pub is_favorite: bool
+    pub is_feature_param: bool
+    pub valid: bool
+    pub error: str
+}
+
+/// Parametric table maintaining a dependency DAG, topological order, and cached evaluated values.
+pub struct ParamTable {
+    priv entries: std.OrderedMap<str, Param>
+    priv parsed: Map<str, Expr>
+    priv deps: Map<str, Vec<str>>
+    priv order: Vec<str>
+}
+
+/// Creates an empty `ParamTable`.
+pub fn ParamTable.new() -> ParamTable {
+    ParamTable {
+        entries: std.OrderedMap.new(),
+        parsed: Map.new(),
+        deps: Map.new(),
+        order: []
+    }
+}
+
+/// Returns the number of parameters in the table.
+pub fn ParamTable.len(t: ParamTable) -> u64 {
+    t.entries.len()
+}
+
+/// Returns `true` if the table has no parameters.
+pub fn ParamTable.is_empty(t: ParamTable) -> bool {
+    t.entries.is_empty()
+}
+
+/// Returns `true` if `name` is defined in the table.
+pub fn ParamTable.contains(t: ParamTable, name: str) -> bool {
+    t.entries.contains(name)
+}
+
+/// Returns a borrowed view of parameter `name`, if present.
+pub fn ParamTable.get_view(t: ParamTable, name: str) -> Option<view Param> {
+    t.entries.get_view(name)
+}
+
+/// Returns a cloned copy of parameter `name`, if present.
+pub fn ParamTable.get(t: ParamTable, name: str) -> Option<Param> {
+    t.entries.get_cloned(name)
+}
+
+/// Returns all parameters in insertion order.
+pub fn ParamTable.list(t: ParamTable) -> Vec<Param> {
+    let out: Vec<Param> = Vec.with_capacity(t.entries.len())
+    t.entries.for_each { _k, v =>
+        out.push(v.clone())
+    }
+    out
+}
+
+/// Adds a new parameter, validates syntax and dimensions, detects cycles, updates topological
+/// evaluation order, and recomputes all dependent parameters atomically.
+pub fn ParamTable.add(mut t: ParamTable, name: str, expr_src: str, dim: UnitDim, comment: str) fails { ExprError } {
+    validate_param_name(name)?
+    if t.entries.contains(name) {
+        fail ExprError { message: "parameter `$name` already exists", offset: 0 }
+    }
+    let ast: Expr = parse(expr_src)?
+    let refs: Vec<str> = referenced_vars(ast)
+
+    let staged: ParamTable = t.clone()
+    let param: Param = Param {
+        name: name.clone(),
+        expr_src: expr_src.clone(),
+        dim: dim,
+        value: 0.0,
+        comment: comment.clone(),
+        is_favorite: false,
+        is_feature_param: false,
+        valid: true,
+        error: ""
+    }
+    staged.entries.insert(name.clone(), move param)
+    staged.parsed.insert(name.clone(), move ast)
+    staged.deps.insert(name.clone(), move refs)
+
+    recompute_strict(mut staged)?
+    t = move staged
+}
+
+/// Updates an existing parameter's expression and propagates recomputation atomically.
+pub fn ParamTable.set(mut t: ParamTable, name: str, expr_src: str) fails { ExprError } {
+    if !t.entries.contains(name) {
+        fail ExprError { message: "unknown parameter `$name`", offset: 0 }
+    }
+    let ast: Expr = parse(expr_src)?
+    let refs: Vec<str> = referenced_vars(ast)
+
+    let staged: ParamTable = t.clone()
+    let .Some(existing) = staged.entries.get_cloned(name) else {
+        fail ExprError { message: "unknown parameter `$name`", offset: 0 }
+    }
+    let updated: Param = Param {
+        expr_src: expr_src.clone(),
+        valid: true,
+        error: "",
+        ..existing
+    }
+    staged.entries.insert(name.clone(), move updated)
+    staged.parsed.insert(name.clone(), move ast)
+    staged.deps.insert(name.clone(), move refs)
+
+    recompute_strict(mut staged)?
+    t = move staged
+}
+
+/// Applies multiple `(name, expr_src)` updates in one coalesced batch: parses all expressions,
+/// checks the combined DAG once, re-evaluates in topological order once, and rolls back
+/// atomically if any update fails or introduces a cycle.
+pub fn ParamTable.set_batch(mut t: ParamTable, updates: Vec<(str, str)>) fails { ExprError } {
+    if updates.is_empty() {
+        return
+    }
+    // Validate existence and syntax for all updates up front.
+    let parsed_batch: Vec<(str, str, Expr, Vec<str>)> = Vec.with_capacity(updates.len())
+    for u in updates {
+        let name: str = u.0.clone()
+        let expr_src: str = u.1.clone()
+        if !t.entries.contains(name) {
+            fail ExprError { message: "unknown parameter `$name`", offset: 0 }
+        }
+        let ast: Expr = parse(expr_src)?
+        let refs: Vec<str> = referenced_vars(ast)
+        parsed_batch.push((move name, move expr_src, move ast, move refs))
+    }
+
+    let staged: ParamTable = t.clone()
+    for item in move parsed_batch {
+        let name: str = item.0
+        let expr_src: str = item.1
+        let ast: Expr = item.2
+        let refs: Vec<str> = item.3
+        let .Some(existing) = staged.entries.get_cloned(name) else {
+            fail ExprError { message: "unknown parameter `$name`", offset: 0 }
+        }
+        let updated: Param = Param {
+            expr_src: move expr_src,
+            valid: true,
+            error: "",
+            ..existing
+        }
+        staged.entries.insert(name.clone(), move updated)
+        staged.parsed.insert(name.clone(), move ast)
+        staged.deps.insert(move name, move refs)
+    }
+
+    recompute_strict(mut staged)?
+    t = move staged
+}
+
+/// Renames `old_name` to `new_name` and rewrites all references in dependent parameter expressions.
+/// Preserves parameter ordering and rolls back atomically on error.
+pub fn ParamTable.rename(mut t: ParamTable, old_name: str, new_name: str) fails { ExprError } {
+    if !t.entries.contains(old_name) {
+        fail ExprError { message: "unknown parameter `$old_name`", offset: 0 }
+    }
+    if old_name == new_name {
+        return
+    }
+    validate_param_name(new_name)?
+    if t.entries.contains(new_name) {
+        fail ExprError { message: "parameter `$new_name` already exists", offset: 0 }
+    }
+
+    let staged: ParamTable = ParamTable.new()
+    let n: u64 = t.entries.len()
+    for i in 0..n {
+        let .Some(p_view) = t.entries.value_view_at(i) else { continue }
+        let p: Param = p_view.to_owned()
+        let next_name: str = if p.name == old_name { new_name.clone() } else { p.name.clone() }
+        let next_expr: str = rename_expr_var(p.expr_src, old_name, new_name)
+        let ast: Expr = parse(next_expr)?
+        let refs: Vec<str> = referenced_vars(ast)
+        let next_param: Param = Param {
+            name: next_name.clone(),
+            expr_src: move next_expr,
+            ..p
+        }
+        staged.entries.insert(next_name.clone(), move next_param)
+        staged.parsed.insert(next_name.clone(), move ast)
+        staged.deps.insert(move next_name, move refs)
+    }
+
+    recompute_strict(mut staged)?
+    t = move staged
+}
+
+/// Removes parameter `name`, refusing if any other parameter references it.
+pub fn ParamTable.remove(mut t: ParamTable, name: str) fails { ExprError } {
+    if !t.entries.contains(name) {
+        fail ExprError { message: "unknown parameter `$name`", offset: 0 }
+    }
+    let users: Vec<str> = t.direct_dependents_of(name)
+    if !users.is_empty() {
+        let joined: str = std.text.join(users, ", ")
+        fail ExprError {
+            message: "cannot remove `$name`: referenced by $joined",
+            offset: 0
+        }
+    }
+    let _ = t.entries.remove(name)
+    let _ = t.parsed.remove(name)
+    let _ = t.deps.remove(name)
+    let next_order: Vec<str> = topo_sort_table(t)?
+    t.order = move next_order
+}
+
+/// Forcibly removes parameter `name` even if other parameters reference it.
+/// Any remaining parameters whose evaluation now fails are marked `valid = false` with their error.
+pub fn ParamTable.remove_force(mut t: ParamTable, name: str) fails { ExprError } {
+    if !t.entries.contains(name) {
+        fail ExprError { message: "unknown parameter `$name`", offset: 0 }
+    }
+    let _ = t.entries.remove(name)
+    let _ = t.parsed.remove(name)
+    let _ = t.deps.remove(name)
+    recompute_best_effort(mut t)?
+}
+
+/// Sets the comment on an existing parameter.
+pub fn ParamTable.set_comment(mut t: ParamTable, name: str, comment: str) fails { ExprError } {
+    let .Some(existing) = t.entries.get_cloned(name) else {
+        fail ExprError { message: "unknown parameter `$name`", offset: 0 }
+    }
+    let updated: Param = Param { comment: comment.clone(), ..existing }
+    t.entries.insert(name.clone(), move updated)
+}
+
+/// Sets the favorite flag on an existing parameter.
+pub fn ParamTable.set_favorite(mut t: ParamTable, name: str, is_favorite: bool) fails { ExprError } {
+    let .Some(existing) = t.entries.get_cloned(name) else {
+        fail ExprError { message: "unknown parameter `$name`", offset: 0 }
+    }
+    let updated: Param = Param { is_favorite: is_favorite, ..existing }
+    t.entries.insert(name.clone(), move updated)
+}
+
+/// Sets the feature-parameter flag on an existing parameter.
+pub fn ParamTable.set_feature_param(mut t: ParamTable, name: str, is_feature_param: bool) fails { ExprError } {
+    let .Some(existing) = t.entries.get_cloned(name) else {
+        fail ExprError { message: "unknown parameter `$name`", offset: 0 }
+    }
+    let updated: Param = Param { is_feature_param: is_feature_param, ..existing }
+    t.entries.insert(name.clone(), move updated)
+}
+
+/// Returns the canonical numeric value of `name`.
+pub fn ParamTable.get_value(t: ParamTable, name: str) -> f64 fails { ExprError } {
+    let q: Quantity = t.get_quantity(name)?
+    q.value
+}
+
+/// Returns the canonical `Quantity` of `name`.
+pub fn ParamTable.get_quantity(t: ParamTable, name: str) -> Quantity fails { ExprError } {
+    let .Some(p) = t.entries.get_view(name) else {
+        fail ExprError { message: "unknown parameter `$name`", offset: 0 }
+    }
+    if !p.valid {
+        fail ExprError { message: p.error.clone(), offset: 0 }
+    }
+    Quantity { value: p.value, dim: p.dim }
+}
+
+/// Returns the names of parameters directly referenced by `name`.
+pub fn ParamTable.dependencies_of(t: ParamTable, name: str) -> Vec<str> {
+    if t.deps.get_view(name) is .Some(refs) {
+        let out: Vec<str> = Vec.with_capacity(refs.len())
+        for j in 0..refs.len() {
+            let r: view str = refs[j]
+            if t.entries.contains(r) {
+                out.push(r.to_owned())
+            }
+        }
+        return out
+    }
+    []
+}
+
+/// Returns the names of parameters that directly reference `name`, in insertion order.
+pub fn ParamTable.direct_dependents_of(t: ParamTable, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n: u64 = t.entries.len()
+    for i in 0..n {
+        let .Some(k) = t.entries.key_view_at(i) else { continue }
+        if k == name { continue }
+        if t.deps.get_view(k) is .Some(refs) {
+            for j in 0..refs.len() {
+                if refs[j] == name {
+                    out.push(k.to_owned())
+                    break
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Returns all transitive dependents of `name` in topological evaluation order.
+pub fn ParamTable.dependents_of(t: ParamTable, name: str) -> Vec<str> {
+    if !t.entries.contains(name) {
+        return []
+    }
+    let affected: Set<str> = Set.new()
+    let _ = affected.insert(name.clone())
+    let out: Vec<str> = []
+    // Since `t.order` is already topologically sorted, a single forward pass finds all transitive
+    // dependents in topological order.
+    for cur in t.order {
+        if cur == name { continue }
+        if t.deps.get_view(cur) is .Some(refs) {
+            let hit: bool = for j in 0..refs.len() {
+                if affected.contains(refs[j]) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if hit {
+                let _ = affected.insert(cur.clone())
+                out.push(cur.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Returns the current topological evaluation order of all parameters.
+pub fn ParamTable.eval_order(t: ParamTable) -> Vec<str> {
+    t.order.clone()
+}
+
+/// Exports all valid parameters as an evaluation environment `Map<str, Quantity>`.
+pub fn ParamTable.to_env(t: ParamTable) -> Map<str, Quantity> {
+    let env: Map<str, Quantity> = Map.with_capacity(t.entries.len())
+    t.entries.for_each { k, p =>
+        if p.valid {
+            env.insert(k.clone(), Quantity { value: p.value, dim: p.dim })
+        }
+    }
+    env
+}
+
+/// Evaluates the parameter table with hypothetical `(name, expr_src)` overrides applied, without
+/// mutating the live table. Returns the full evaluated `Map<str, Quantity>`.
+pub fn ParamTable.eval_with_overrides(t: ParamTable, overrides: Vec<(str, str)>) -> Map<str, Quantity> fails { ExprError } {
+    if overrides.is_empty() {
+        // Verify all current parameters are valid.
+        let n: u64 = t.entries.len()
+        for i in 0..n {
+            if t.entries.value_view_at(i) is .Some(p) {
+                if !p.valid {
+                    fail ExprError { message: p.error.clone(), offset: 0 }
+                }
+            }
+        }
+        return t.to_env()
+    }
+    let staged: ParamTable = t.clone()
+    staged.set_batch(overrides)?
+    staged.to_env()
+}
+
+// Recomputes topological order and evaluates all parameters strictly (fails on any error).
+priv fn recompute_strict(mut t: ParamTable) fails { ExprError } {
+    let order: Vec<str> = topo_sort_table(t)?
+    let env: Map<str, Quantity> = Map.with_capacity(order.len())
+    for name in order {
+        let .Some(p) = t.entries.get_cloned(name) else {
+            fail ExprError { message: "internal error: missing parameter `$name`", offset: 0 }
+        }
+        let .Some(ast) = t.parsed.get_view(name) else {
+            fail ExprError { message: "internal error: missing AST for `$name`", offset: 0 }
+        }
+        let q: Quantity = eval_expr(ast, env)?
+        let coerced: Quantity = coerce_param_dim(name, q, p.dim)?
+        env.insert(name.clone(), coerced)
+        let updated: Param = Param {
+            value: coerced.value,
+            valid: true,
+            error: "",
+            ..p
+        }
+        t.entries.insert(name.clone(), move updated)
+    }
+    t.order = move order
+}
+
+// Recomputes topological order and evaluates parameters best-effort, recording per-param errors.
+priv fn recompute_best_effort(mut t: ParamTable) fails { ExprError } {
+    let order: Vec<str> = topo_sort_table(t)?
+    let env: Map<str, Quantity> = Map.with_capacity(order.len())
+    for name in order {
+        let .Some(p) = t.entries.get_cloned(name) else { continue }
+        let .Some(ast) = t.parsed.get_view(name) else { continue }
+        let res: Result<Quantity, ExprError> = try {
+            let q: Quantity = eval_expr(ast, env)?
+            coerce_param_dim(name, q, p.dim)?
+        }
+        match res {
+            .Ok(coerced) => {
+                env.insert(name.clone(), coerced)
+                let updated: Param = Param {
+                    value: coerced.value,
+                    valid: true,
+                    error: "",
+                    ..p
+                }
+                t.entries.insert(name.clone(), move updated)
+            }
+            .Err(err) => {
+                let updated: Param = Param {
+                    valid: false,
+                    error: err.message,
+                    ..p
+                }
+                t.entries.insert(name.clone(), move updated)
+            }
+        }
+    }
+    t.order = move order
+}
+
+priv fn coerce_param_dim(name: str, q: Quantity, target: UnitDim) -> Quantity fails { ExprError } {
+    if q.dim == target {
+        return q
+    }
+    if q.dim == .Scalar {
+        return Quantity { value: q.value, dim: target }
+    }
+    fail ExprError {
+        message: "dimension mismatch for `$name`: expected ${target.label()}, got ${q.dim.label()}",
+        offset: 0
+    }
+}
+
+// Kahn's topological sort over `t.entries`, reporting a concrete cycle path on circular dependency.
+priv fn topo_sort_table(t: ParamTable) -> Vec<str> fails { ExprError } {
+    let n: u64 = t.entries.len()
+    let in_deg: Map<str, u64> = Map.with_capacity(n)
+    let rdeps: Map<str, Vec<str>> = Map.with_capacity(n)
+
+    for i in 0..n {
+        let .Some(k) = t.entries.key_view_at(i) else { continue }
+        in_deg.insert(k.to_owned(), 0)
+        rdeps.insert(k.to_owned(), [])
+    }
+
+    for i in 0..n {
+        let .Some(k) = t.entries.key_view_at(i) else { continue }
+        if t.deps.get_view(k) is .Some(refs) {
+            let deg: u64 = 0
+            for j in 0..refs.len() {
+                let r: view str = refs[j]
+                if t.entries.contains(r) {
+                    deg += 1
+                    if rdeps.get_cloned(r) is .Some(list) {
+                        let next_list: Vec<str> = move list
+                        next_list.push(k.to_owned())
+                        rdeps.insert(r.to_owned(), move next_list)
+                    }
+                }
+            }
+            in_deg.insert(k.to_owned(), deg)
+        }
+    }
+
+    let queue: Vec<str> = Vec.with_capacity(n)
+    for i in 0..n {
+        let .Some(k) = t.entries.key_view_at(i) else { continue }
+        if in_deg.get_view(k) is .Some(d) && d == 0 {
+            queue.push(k.to_owned())
+        }
+    }
+
+    let order: Vec<str> = Vec.with_capacity(n)
+    let head: u64 = 0
+    while head < queue.len() {
+        let cur: str = queue[head].clone()
+        head += 1
+        order.push(cur.clone())
+        if rdeps.get_view(cur) is .Some(children) {
+            for j in 0..children.len() {
+                let child: view str = children[j]
+                if in_deg.get_view(child) is .Some(prev_d) {
+                    let next_d: u64 = prev_d - 1
+                    in_deg.insert(child.to_owned(), next_d)
+                    if next_d == 0 {
+                        queue.push(child.to_owned())
+                    }
+                }
+            }
+        }
+    }
+
+    if order.len() < n {
+        let cycle: str = find_cycle_description(t, in_deg)
+        fail ExprError { message: "circular dependency: $cycle", offset: 0 }
+    }
+    order
+}
+
+// Finds a concrete cycle path among nodes with remaining positive in-degree for diagnostics.
+priv fn find_cycle_description(t: ParamTable, in_deg: Map<str, u64>) -> str {
+    let n: u64 = t.entries.len()
+    let visited: Set<str> = Set.new()
+    for i in 0..n {
+        let .Some(start_view) = t.entries.key_view_at(i) else { continue }
+        let start: str = start_view.to_owned()
+        let active: bool = in_deg.get_view(start) is .Some(d) && d > 0
+        if !active || visited.contains(start) {
+            continue
+        }
+        let path: Vec<str> = []
+        let on_stack: Set<str> = Set.new()
+        let found: Option<str> = dfs_cycle(t, start, mut visited, mut on_stack, mut path)
+        if found is .Some(desc) {
+            return desc
+        }
+    }
+    "cycle detected"
+}
+
+priv fn dfs_cycle(
+    t: ParamTable,
+    node: str,
+    mut visited: Set<str>,
+    mut on_stack: Set<str>,
+    mut path: Vec<str>
+) -> Option<str> {
+    let _ = visited.insert(node.clone())
+    let _ = on_stack.insert(node.clone())
+    path.push(node.clone())
+
+    if t.deps.get_view(node) is .Some(refs) {
+        for idx in 0..refs.len() {
+            let dep: view str = refs[idx]
+            if !t.entries.contains(dep) {
+                continue
+            }
+            if on_stack.contains(dep) {
+                // Build `dep -> ... -> node -> dep`
+                let start_idx: u64 = 0
+                for j in 0..path.len() {
+                    if path[j] == dep {
+                        start_idx = j
+                        break
+                    }
+                }
+                let parts: Vec<str> = []
+                for j in start_idx..path.len() {
+                    parts.push(path[j].clone())
+                }
+                parts.push(dep.to_owned())
+                return .Some(std.text.join(parts, " -> "))
+            }
+            if !visited.contains(dep) {
+                let res: Option<str> = dfs_cycle(t, dep.to_owned(), mut visited, mut on_stack, mut path)
+                if res.is_some() {
+                    return res
+                }
+            }
+        }
+    }
+
+    let _ = on_stack.remove(node)
+    if !path.is_empty() {
+        path.truncate(path.len() - 1)
+    }
+    .None
+}

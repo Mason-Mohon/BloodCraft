@@ -1,0 +1,517 @@
+/// Plugin identity, capability grants, resource ceilings, and JSON manifest parsing.
+///
+/// A plugin is data until the registry approves it. Parsing never grants authority.
+/// The Net capability does not exist. Requests for net, shell, or unsafe permission fail.
+namespace bc_plugin
+
+/// Largest manifest JSON the parser accepts (128 KiB).
+pub const MAX_MANIFEST_BYTES: u64 = 131_072
+
+/// Default fuel budget: one million instructions.
+pub const DEFAULT_MAX_FUEL: u64 = 1_000_000
+
+/// Default linear memory ceiling: 16 MiB.
+pub const DEFAULT_MAX_MEMORY_BYTES: u64 = 16_777_216
+
+/// Default host command emission ceiling.
+pub const DEFAULT_MAX_COMMANDS: u64 = 1_000
+
+/// Default table element ceiling.
+pub const DEFAULT_MAX_TABLE_ELEMS: u64 = 1_024
+
+/// Default Wasm call-stack depth.
+pub const DEFAULT_MAX_CALL_DEPTH: u64 = 128
+
+/// Actionable failure at the plugin boundary.
+///
+/// `code` is a stable machine token. `message` describes the failure.
+/// `fix_hint` tells the caller how to correct the input.
+pub struct PluginError {
+    pub code: str
+    pub message: str
+    pub fix_hint: str
+}
+
+impl std.Show for PluginError {
+    fn show(e: Self, mut s: str) {
+        s.push(e.code)
+        s.push(": ")
+        s.push(e.message)
+    }
+}
+
+impl std.Eq for PluginError {
+    fn eq(a: PluginError, b: PluginError) -> bool {
+        a.code == b.code && a.message == b.message && a.fix_hint == b.fix_hint
+    }
+}
+
+/// Builds a `PluginError` from borrowed pieces.
+pub fn plugin_err(code: str, message: str, fix_hint: str) -> PluginError {
+    PluginError { code: code.clone(), message: message.clone(), fix_hint: fix_hint.clone() }
+}
+
+/// Host capabilities a plugin may request. Net is intentionally absent.
+@derive(Copy, Eq, Show)
+pub enum PluginCapability {
+    ReadDesign
+    WriteDesign
+    ExportFile
+    RegisterCommand
+    RegisterImporter
+    RegisterTheme
+    ReadParameters
+}
+
+/// Deterministic execution ceilings for one plugin invocation.
+///
+/// Fuel counts executed instructions. Memory is linear memory in bytes.
+/// `max_commands` bounds host CAD command emissions.
+@derive(Copy, Eq)
+pub struct ResourceLimits {
+    pub max_fuel: u64 = 1_000_000
+    pub max_memory_bytes: u64 = 16_777_216
+    pub max_commands: u64 = 1_000
+    pub max_table_elems: u64 = 1_024
+    pub max_call_depth: u64 = 128
+}
+
+/// Default sandbox ceilings used when a caller omits an override.
+pub fn ResourceLimits.standard() -> ResourceLimits {
+    ResourceLimits {}
+}
+
+/// One command a plugin registers with the host.
+pub struct PluginCommandDef {
+    pub id: str
+    pub title: str
+    pub description: str
+    pub input_schema: str
+}
+
+/// Declared identity, entry, capabilities, and surface of one plugin package.
+///
+/// `id` is the stable folder-style name. `entry_wasm` is the Wasm file name inside the package.
+/// Capability and command lists are requests. The registry grants them separately.
+pub struct PluginManifest {
+    pub id: str
+    pub name: str
+    pub version: str
+    pub description: str
+    pub author: str
+    pub entry_wasm: str
+    pub capabilities: Vec<PluginCapability>
+    pub commands: Vec<PluginCommandDef>
+    pub importers: Vec<str>
+    pub themes: Vec<str>
+}
+
+priv fn json_bad(field: str) -> PluginError {
+    plugin_err("invalid_manifest", "invalid JSON field '${field}'", "repair the '${field}' field in the manifest")
+}
+
+priv fn json_str(cur: std.json.Cursor) -> str fails { PluginError } {
+    try {
+        cur.as_str()?
+    } catch {
+        std.json.Bad { .. } => fail json_bad("string")
+    }
+}
+
+priv fn json_field_str(cur: std.json.Cursor, key: str) -> str fails { PluginError } {
+    try {
+        cur.field(key)?.as_str()?
+    } catch {
+        std.json.Bad { .. } => fail json_bad(key)
+    }
+}
+
+priv fn json_opt_str(cur: std.json.Cursor, key: str) -> Option<str> fails { PluginError } {
+    try {
+        cur.opt_str(key)?
+    } catch {
+        std.json.Bad { .. } => fail json_bad(key)
+    }
+}
+
+priv fn json_opt_field(cur: std.json.Cursor, key: str) -> Option<std.json.Cursor> fails { PluginError } {
+    try {
+        cur.opt_field(key)?
+    } catch {
+        std.json.Bad { .. } => fail json_bad(key)
+    }
+}
+
+priv fn is_forbidden_perm(s: str) -> Option<str> {
+    if s == "net" || s == "Net" || s == "NET" || s == "network" || s == "Network" {
+        return .Some("net")
+    }
+    if s == "http" || s == "Http" || s == "HTTP" || s == "fetch" || s == "Fetch" || s == "socket" || s == "Socket" {
+        return .Some("net")
+    }
+    if s == "shell" || s == "Shell" || s == "SHELL" || s == "exec" || s == "Exec" {
+        return .Some("shell")
+    }
+    if s == "unsafe" || s == "Unsafe" || s == "UNSAFE" {
+        return .Some("unsafe")
+    }
+    .None
+}
+
+priv fn refuse_forbidden(name: str) -> PluginError {
+    plugin_err(
+        "forbidden_capability",
+        "permission '${name}' is refused",
+        "remove net, shell, and unsafe permissions from the manifest",
+    )
+}
+
+/// Maps a capability token to `PluginCapability`. Forbidden tokens fail.
+pub fn parse_capability(s: str) -> PluginCapability fails { PluginError } {
+    let .Some(forbidden) = is_forbidden_perm(s) else {
+        if s == "read_design" || s == "ReadDesign" || s == "read-design" {
+            return .ReadDesign
+        }
+        if s == "write_design" || s == "WriteDesign" || s == "write-design" {
+            return .WriteDesign
+        }
+        if s == "export_file" || s == "ExportFile" || s == "export-file" {
+            return .ExportFile
+        }
+        if s == "register_command" || s == "RegisterCommand" || s == "register-command" {
+            return .RegisterCommand
+        }
+        if s == "register_importer" || s == "RegisterImporter" || s == "register-importer" {
+            return .RegisterImporter
+        }
+        if s == "register_theme" || s == "RegisterTheme" || s == "register-theme" {
+            return .RegisterTheme
+        }
+        if s == "read_parameters" || s == "ReadParameters" || s == "read-parameters" {
+            return .ReadParameters
+        }
+        fail plugin_err(
+            "unknown_capability",
+            "unknown capability '${s}'",
+            "use read_design, write_design, export_file, register_command, register_importer, register_theme, or read_parameters",
+        )
+    }
+    fail refuse_forbidden(forbidden)
+}
+
+priv fn parse_capabilities(cur: std.json.Cursor) -> Vec<PluginCapability> fails { PluginError } {
+    let out: Vec<PluginCapability> = []
+    let walk = cur
+    loop {
+        let next = try {
+            walk.next_elem()?
+        } catch {
+            std.json.Bad { .. } => fail json_bad("capabilities")
+        }
+        let .Some(elem) = next else { break }
+        let s = json_str(elem)?
+        out.push(parse_capability(s)?)
+    }
+    out
+}
+
+priv fn parse_str_array(cur: std.json.Cursor, field: str) -> Vec<str> fails { PluginError } {
+    let out: Vec<str> = []
+    let walk = cur
+    loop {
+        let next = try {
+            walk.next_elem()?
+        } catch {
+            std.json.Bad { .. } => fail json_bad(field)
+        }
+        let .Some(elem) = next else { break }
+        out.push(json_str(elem)?)
+    }
+    out
+}
+
+priv fn parse_command(cur: std.json.Cursor) -> PluginCommandDef fails { PluginError } {
+    let id = json_field_str(cur, "id")?
+    let title = json_opt_str(cur, "title")? ?? id.clone()
+    let description = json_opt_str(cur, "description")? ?? ""
+    let input_schema = json_opt_str(cur, "input_schema")? ?? "{}"
+    PluginCommandDef { id: move id, title: move title, description: move description, input_schema: move input_schema }
+}
+
+priv fn parse_commands(cur: std.json.Cursor) -> Vec<PluginCommandDef> fails { PluginError } {
+    let out: Vec<PluginCommandDef> = []
+    let walk = cur
+    loop {
+        let next = try {
+            walk.next_elem()?
+        } catch {
+            std.json.Bad { .. } => fail json_bad("commands")
+        }
+        let .Some(elem) = next else { break }
+        out.push(parse_command(elem)?)
+    }
+    out
+}
+
+priv fn refuse_perm_object(cur: std.json.Cursor) fails { PluginError } {
+    let walk = cur
+    loop {
+        let next = try {
+            walk.next_field()?
+        } catch {
+            std.json.Bad { .. } => fail json_bad("permissions")
+        }
+        let .Some(field) = next else { break }
+        let key = try {
+            field.key_str()?
+        } catch {
+            std.json.Bad { .. } => fail json_bad("permissions")
+        }
+        let .Some(forbidden) = is_forbidden_perm(key) else { continue }
+        fail refuse_forbidden(forbidden)
+    }
+}
+
+/// Parses a plugin manifest from RFC 8259 JSON.
+///
+/// Required fields: `id`, `name`, `version`, `entry_wasm`.
+/// Arrays `capabilities`, `commands`, `importers`, `themes` default to empty.
+/// A `permissions` array or object that names net, shell, or unsafe fails.
+pub fn parse_manifest(json_text: str) -> PluginManifest fails { PluginError } {
+    if json_text.len() > MAX_MANIFEST_BYTES {
+        fail plugin_err("manifest_too_large", "manifest exceeds 128 KiB", "shrink the manifest JSON")
+    }
+    let cur = std.json.Cursor.new(json_text)
+    let kind = try {
+        cur.kind()?
+    } catch {
+        std.json.Bad { .. } => fail plugin_err("invalid_json", "manifest is not valid JSON", "supply an RFC 8259 object")
+    }
+    if !(kind is .Object) {
+        fail plugin_err("invalid_json", "manifest root must be a JSON object", "wrap fields in { }")
+    }
+    let check_cur = std.json.Cursor.new(json_text)
+    try {
+        check_cur.skip_value()?
+    } catch {
+        std.json.Bad { .. } => fail plugin_err("invalid_json", "manifest is not valid JSON", "supply an RFC 8259 object")
+    }
+    let perm_opt = json_opt_field(cur, "permissions")?
+    if perm_opt is .Some(perm) {
+        let pk = try {
+            perm.kind()?
+        } catch {
+            std.json.Bad { .. } => fail json_bad("permissions")
+        }
+        if pk is .Array {
+            let names = parse_str_array(perm, "permissions")?
+            for n in names {
+                let .Some(forbidden) = is_forbidden_perm(n) else { continue }
+                fail refuse_forbidden(forbidden)
+            }
+        } else if pk is .Object {
+            refuse_perm_object(perm)?
+        } else {
+            fail json_bad("permissions")
+        }
+    }
+    let id = json_field_str(cur, "id")?
+    let name = json_field_str(cur, "name")?
+    let version = json_field_str(cur, "version")?
+    let description = json_opt_str(cur, "description")? ?? ""
+    let author = json_opt_str(cur, "author")? ?? ""
+    let entry_wasm = json_field_str(cur, "entry_wasm")?
+    let cap_opt = json_opt_field(cur, "capabilities")?
+    let capabilities: Vec<PluginCapability> = if cap_opt is .Some(c) {
+        parse_capabilities(c)?
+    } else {
+        []
+    }
+    let cmd_opt = json_opt_field(cur, "commands")?
+    let commands: Vec<PluginCommandDef> = if cmd_opt is .Some(c) {
+        parse_commands(c)?
+    } else {
+        []
+    }
+    let imp_opt = json_opt_field(cur, "importers")?
+    let importers: Vec<str> = if imp_opt is .Some(c) {
+        parse_str_array(c, "importers")?
+    } else {
+        []
+    }
+    let th_opt = json_opt_field(cur, "themes")?
+    let themes: Vec<str> = if th_opt is .Some(c) {
+        parse_str_array(c, "themes")?
+    } else {
+        []
+    }
+    PluginManifest {
+        id: move id,
+        name: move name,
+        version: move version,
+        description: move description,
+        author: move author,
+        entry_wasm: move entry_wasm,
+        capabilities: move capabilities,
+        commands: move commands,
+        importers: move importers,
+        themes: move themes,
+    }
+}
+
+priv fn is_lower_ident_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+}
+
+/// True when `s` is a lowercase plugin id: a letter, then letters, digits, dash, or underscore.
+pub fn valid_plugin_id(s: str) -> bool {
+    if s.len() == 0 || s.len() > 64 {
+        return false
+    }
+    let first: u8 = s.byte(0)
+    if first < 'a' || first > 'z' {
+        return false
+    }
+    for i in 1..s.len() {
+        if !is_lower_ident_char(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_digit_byte(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn valid_numeric_ident(s: str) -> bool {
+    if s.len() == 0 {
+        return false
+    }
+    if s.len() > 1 && s.byte(0) == '0' {
+        return false
+    }
+    for i in 0..s.len() {
+        if !is_digit_byte(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn valid_prerelease_or_build(s: str) -> bool {
+    if s.len() == 0 {
+        return false
+    }
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || is_digit_byte(b) || b == '-' || b == '.'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// True when `s` is SemVer 2.0 core `MAJOR.MINOR.PATCH` with optional prerelease and build.
+pub fn valid_semver(s: str) -> bool {
+    if s.len() == 0 || s.len() > 64 {
+        return false
+    }
+    let plus = s.split("+")
+    if plus.len() > 2 {
+        return false
+    }
+    if plus.len() == 2 && !valid_prerelease_or_build(plus[1]) {
+        return false
+    }
+    let core_and_pre = plus[0]
+    let dash = core_and_pre.split("-")
+    if dash.len() == 0 {
+        return false
+    }
+    let core = dash[0]
+    if dash.len() > 1 {
+        for i in 1..dash.len() {
+            if !valid_prerelease_or_build(dash[i]) {
+                return false
+            }
+        }
+    }
+    let nums = core.split(".")
+    if nums.len() != 3 {
+        return false
+    }
+    valid_numeric_ident(nums[0]) && valid_numeric_ident(nums[1]) && valid_numeric_ident(nums[2])
+}
+
+priv fn command_prefix(id: str) -> str {
+    let p: str = id.clone()
+    p.push(".")
+    p
+}
+
+priv fn valid_command_id_body(s: str) -> bool {
+    if s.len() == 0 {
+        return false
+    }
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        let ok = is_lower_ident_char(b) || b == '.'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Collects structural problems in `m`. An empty vector means the manifest is installable.
+///
+/// Checks id shape, SemVer, non-empty name and entry, `.wasm` suffix, unique command ids,
+/// and that every command id uses the `id.` prefix.
+pub fn validate_manifest(m: PluginManifest) -> Vec<PluginError> {
+    let errs: Vec<PluginError> = []
+    if !valid_plugin_id(m.id) {
+        errs.push(plugin_err(
+            "invalid_id",
+            "plugin id '${m.id}' is not a lowercase alphanumeric name",
+            "use [a-z][a-z0-9_-]{0,63}",
+        ))
+    }
+    if !valid_semver(m.version) {
+        errs.push(plugin_err(
+            "invalid_version",
+            "version '${m.version}' is not SemVer",
+            "use MAJOR.MINOR.PATCH such as 1.0.0",
+        ))
+    }
+    if m.name.len() == 0 {
+        errs.push(plugin_err("invalid_name", "plugin name is empty", "set a human-readable name"))
+    }
+    if m.entry_wasm.len() == 0 || !m.entry_wasm.ends_with(".wasm") {
+        errs.push(plugin_err(
+            "invalid_entry",
+            "entry_wasm must be a .wasm file name",
+            "set entry_wasm to a file ending in .wasm",
+        ))
+    }
+    let prefix = command_prefix(m.id)
+    let seen: Set<str> = Set.new()
+    for cmd in m.commands {
+        if !cmd.id.starts_with(prefix) || !valid_command_id_body(cmd.id) {
+            errs.push(plugin_err(
+                "invalid_command_id",
+                "command id '${cmd.id}' must start with '${prefix}'",
+                "prefix every command id with the plugin id and a dot",
+            ))
+        }
+        if cmd.title.len() == 0 {
+            errs.push(plugin_err("invalid_command", "command '${cmd.id}' has an empty title", "set a title"))
+        }
+        if seen.contains(cmd.id) {
+            errs.push(plugin_err("duplicate_command", "command id '${cmd.id}' is duplicated", "give each command a unique id"))
+        }
+        seen.insert(cmd.id.clone())
+    }
+    errs
+}

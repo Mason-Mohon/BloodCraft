@@ -1,0 +1,70 @@
+namespace bc_catalog
+
+/// Built-in agent skill guide entry served by `skill_reference` and `bloodcraft-cli skill`.
+pub struct SkillDoc {
+    pub name: str
+    pub file: str
+    pub summary: str
+    pub body: str
+}
+
+/// Returns all built-in BloodCraft skill guides (matching SolidCraft's MCP skill_reference).
+pub fn all_skills() -> Vec<SkillDoc> {
+    [
+        SkillDoc {
+            name: "solidcraft-modeling"
+            file: "SKILL.md"
+            summary: "Parametric 3D modeling workflow, primitives, sketches, booleans, fillets, and coordinates."
+            body: "# BloodCraft / SolidCraft Modeling Guide\n\nUnits are millimeters and degrees in expressions; Z is up.\n\n## Preferred Routes\n- Use primitives directly (`solid.box`, `solid.cylinder`, `solid.sphere`, `solid.cone`, `solid.torus`) with expression fields (`\"L/2\"`).\n- Use `sketch.create`, `sketch.line`, `sketch.rectangle.two_point`, `sketch.circle.center`, `sketch.constraint.*`, `sketch.dimension`, `sketch.solve` (target DOF 0), then `solid.extrude` / `solid.revolve` / `solid.sweep` / `solid.loft`.\n- Use `solid.combine` for join/cut/intersect, `solid.fillet`, `solid.chamfer`, `solid.shell`, `solid.hole`, `solid.pattern.*`, `solid.mirror`.\n- Fillet outside edges before shelling; build interior bosses after shelling, then cut holes.\n- Verify with `measure`, `body_topology`, `inspect.interference`, `inspect.thickness`, and `screenshot`."
+        },
+        SkillDoc {
+            name: "solidcraft-checking"
+            file: "SKILL.md"
+            summary: "Numerical CAD verification loop: dimensions, holes, wall thickness, interference, and parametric rebuild."
+            body: "# Checking & Verification Loop\n\n1. Check extents and volumes via `measure`.\n2. Inspect exact faces, cylinders, and edge midpoints via `body_topology`.\n3. Run `inspect.interference` across all bodies before finalizing.\n4. Check minimum wall thickness via `inspect.thickness` and holes via `inspect.holes`.\n5. Test parametric rebuild by perturbing parameters with `check_parameters` or coalesced `batch`."
+        },
+        SkillDoc {
+            name: "solidcraft-editing"
+            file: "SKILL.md"
+            summary: "In-place editing of timeline features, parameters, checkpoints, and rollback."
+            body: "# Editing Existing Designs\n\n- Use `parameters.change` / `set_parameter` for user parameters.\n- Use `timeline.inspect` to inspect stored feature keys and `timeline.edit` to modify a feature in place.\n- Use `edit.checkpoint` and `edit.restore_checkpoint` to bracket risky edits."
+        },
+        SkillDoc {
+            name: "solidcraft-mechanisms"
+            file: "SKILL.md"
+            summary: "Assemblies, occurrences, joints, motion links, contact sets, and dynamics."
+            body: "# Assemblies & Mechanisms\n\n- Create components (`component.new`), place occurrences (`occurrence.add`), ground the frame (`joint.ground`).\n- Add joints (`joint.create` with rigid/revolute/slider/cylindrical/ball/planar), limits (`joint.limits`), and gear/cam relations (`joint.motion_link`).\n- Run `motion.solve` and `inspect.interference` across the range of travel."
+        },
+        SkillDoc {
+            name: "solidcraft-sheetmetal"
+            file: "SKILL.md"
+            summary: "Sheet metal rules, K-factor, flanges, hems, unfold/refold, and DXF flat patterns."
+            body: "# Sheet Metal Guide\n\n- Set rule via `sheet.rule` (thickness, bend radius, K-factor).\n- Create base and edge flanges (`sheet.flange`, `sheet.hem`, `sheet.tab`, `sheet.jog`).\n- Generate flat pattern via `sheet.flat_pattern` and export DXF with `file.export`."
+        },
+        SkillDoc {
+            name: "solidcraft-plugins"
+            file: "SKILL.md"
+            summary: "Sandboxed WebAssembly plugins: manifest, capabilities, limits, check, and test."
+            body: "# BloodCraft Plugin Guide\n\n- Plugins run inside BloodCraft's pure-Blood WebAssembly sandbox with deterministic fuel and memory limits.\n- Network access is refused by policy.\n- Validate with `bloodcraft-cli plugin check` and `bloodcraft-cli plugin test`."
+        },
+    ]
+}
+
+/// Looks up a skill guide by name (and optional file name).
+pub fn find_skill(name: str, file_opt: Option<str>) -> Option<SkillDoc> {
+    let want_name = to_ascii_lower(name.trim())
+    let want_file = match file_opt {
+        .Some(f) => to_ascii_lower(f.trim())
+        .None => ""
+    }
+    let docs = all_skills()
+    for i in 0..docs.len() {
+        if to_ascii_lower(docs[i].name) == want_name {
+            if want_file.is_empty() || to_ascii_lower(docs[i].file) == want_file {
+                return .Some(docs[i].clone())
+            }
+            return .Some(docs[i].clone())
+        }
+    }
+    .None
+}

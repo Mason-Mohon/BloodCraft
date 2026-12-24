@@ -1,0 +1,116 @@
+/// Manifest parsing, capability refusal, and validation tests.
+namespace bc_plugin
+
+priv fn sample_json() -> str {
+    "{\"id\":\"hello-box\",\"name\":\"Hello Box\",\"version\":\"1.0.0\",\"description\":\"demo\",\"author\":\"bc\",\"entry_wasm\":\"plugin.wasm\",\"capabilities\":[\"read_design\",\"write_design\",\"register_command\"],\"commands\":[{\"id\":\"hello-box.make\",\"title\":\"Make\",\"description\":\"make a box\",\"input_schema\":\"{}\"}],\"importers\":[],\"themes\":[]}"
+}
+
+test "parse sample manifest fields" {
+    let m = parse_manifest(sample_json())?
+    assert m.id == "hello-box"
+    assert m.name == "Hello Box"
+    assert m.version == "1.0.0"
+    assert m.entry_wasm == "plugin.wasm"
+    assert m.capabilities.len() == 3
+    assert m.commands.len() == 1
+    assert m.commands[0].id == "hello-box.make"
+    assert validate_manifest(m).len() == 0
+}
+
+test "resource limits use documented defaults" {
+    let l = ResourceLimits.standard()
+    assert l.max_fuel == DEFAULT_MAX_FUEL
+    assert l.max_memory_bytes == DEFAULT_MAX_MEMORY_BYTES
+    assert l.max_commands == DEFAULT_MAX_COMMANDS
+    assert l.max_table_elems == DEFAULT_MAX_TABLE_ELEMS
+    assert l.max_call_depth == DEFAULT_MAX_CALL_DEPTH
+}
+
+test "plugin id validator accepts lowercase names" {
+    assert valid_plugin_id("hello-box")
+    assert valid_plugin_id("a")
+    assert valid_plugin_id("box_1")
+    assert !valid_plugin_id("")
+    assert !valid_plugin_id("Hello")
+    assert !valid_plugin_id("1box")
+    assert !valid_plugin_id("-box")
+}
+
+test "semver validator accepts core versions" {
+    assert valid_semver("1.0.0")
+    assert valid_semver("0.1.2")
+    assert valid_semver("1.0.0-alpha.1")
+    assert !valid_semver("1.0")
+    assert !valid_semver("01.0.0")
+    assert !valid_semver("")
+}
+
+test "parse refuses net permission array" {
+    try {
+        let _ = parse_manifest("{\"id\":\"hello-box\",\"name\":\"n\",\"version\":\"1.0.0\",\"entry_wasm\":\"a.wasm\",\"permissions\":[\"net\"]}")?
+        assert false
+    } catch {
+        PluginError { code, message: _, fix_hint: _ } => {
+            assert code == "forbidden_capability"
+        }
+    }
+}
+
+test "parse refuses shell permission object" {
+    try {
+        let _ = parse_manifest("{\"id\":\"hello-box\",\"name\":\"n\",\"version\":\"1.0.0\",\"entry_wasm\":\"a.wasm\",\"permissions\":{\"shell\":true}}")?
+        assert false
+    } catch {
+        PluginError { code, message: _, fix_hint: _ } => {
+            assert code == "forbidden_capability"
+        }
+    }
+}
+
+test "parse refuses unsafe capability token" {
+    try {
+        let _ = parse_manifest("{\"id\":\"hello-box\",\"name\":\"n\",\"version\":\"1.0.0\",\"entry_wasm\":\"a.wasm\",\"capabilities\":[\"unsafe\"]}")?
+        assert false
+    } catch {
+        PluginError { code, message: _, fix_hint: _ } => {
+            assert code == "forbidden_capability"
+        }
+    }
+}
+
+test "parse refuses malformed json" {
+    try {
+        let _ = parse_manifest("{")?
+        assert false
+    } catch {
+        PluginError { code, message: _, fix_hint: _ } => {
+            assert code == "invalid_json"
+        }
+    }
+}
+
+test "validate rejects command without plugin prefix" {
+    let m = parse_manifest("{\"id\":\"hello-box\",\"name\":\"n\",\"version\":\"1.0.0\",\"entry_wasm\":\"a.wasm\",\"commands\":[{\"id\":\"make\",\"title\":\"Make\"}]}")?
+    let errs = validate_manifest(m)
+    assert errs.len() > 0
+    assert errs[0].code == "invalid_command_id"
+}
+
+test "validate rejects bad version and empty name" {
+    let m = parse_manifest("{\"id\":\"hello-box\",\"name\":\"\",\"version\":\"nope\",\"entry_wasm\":\"a.wasm\"}")?
+    let errs = validate_manifest(m)
+    assert errs.len() >= 2
+}
+
+test "parse capability names from enum spellings" {
+    assert parse_capability("ReadDesign")? is .ReadDesign
+    assert parse_capability("export_file")? is .ExportFile
+    assert parse_capability("register_theme")? is .RegisterTheme
+}
+
+test "plugin error show includes code" {
+    let e = plugin_err("trap", "boom", "fix it")
+    let s = std.text.show(e)
+    assert s.contains("trap")
+    assert s.contains("boom")
+}

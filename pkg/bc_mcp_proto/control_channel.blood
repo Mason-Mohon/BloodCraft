@@ -1,0 +1,558 @@
+/// SolidCraft Desktop Control Channel protocol: loopback discovery info (`url`, `token`, `pid`),
+/// single-request HTTP/1.1 parser & JSON response encoder, constant-time Bearer auth, and
+/// MCP Streamable HTTP POST `/mcp` & `/rpc` request dispatcher.
+namespace bc_mcp_proto
+
+/// Default loopback TCP port for the desktop control channel.
+pub const DEFAULT_CONTROL_PORT: u16 = 27878
+
+/// Maximum total byte size accepted for one HTTP/1.1 control request (4 MiB).
+pub const MAX_HTTP_REQUEST_BYTES: u64 = 4_194_304
+
+/// Maximum byte size accepted for the HTTP/1.1 header section (16 KiB).
+pub const MAX_HTTP_HEADER_BYTES: u64 = 16_384
+
+/// Discovery record written to `<control>.json` so local clients can connect to the
+/// loopback control server with its bearer token and owning process ID.
+@derive(Eq, Show)
+pub struct ControlChannelInfo {
+    pub url: str
+    pub token: str
+    pub pid: u64
+}
+
+/// Constructs a loopback `ControlChannelInfo` bound to `127.0.0.1:<port>`.
+pub fn ControlChannelInfo.loopback(port: u16, token: str, pid: u64) -> ControlChannelInfo {
+    ControlChannelInfo {
+        url: "http://127.0.0.1:${port}",
+        token: token.clone(),
+        pid,
+    }
+}
+
+/// Encodes `info` as deterministic compact JSON `{"url":...,"token":...,"pid":...}`.
+pub fn format_control_info_json(info: ControlChannelInfo) -> str {
+    let jb = JsonBuf.with_capacity(128)
+    jb.push_byte('{')
+    jb.push_key("url")
+    jb.push_str_lit(info.url)
+    jb.push_byte(',')
+    jb.push_key("token")
+    jb.push_str_lit(info.token)
+    jb.push_byte(',')
+    jb.push_key("pid")
+    jb.push_u64(info.pid)
+    jb.push_byte('}')
+    jb.finish()
+}
+
+/// Strictly parses a desktop control info `.json` document (`{"url","token","pid"}`).
+pub fn parse_control_info_json(json: str) -> ControlChannelInfo fails { McpError } {
+    let check = std.json.Cursor.new(json)
+    try {
+        check.skip_value()?
+    } catch {
+        std.json.Bad { .. } => fail McpError.parse_error("malformed control info JSON"),
+    }
+    if !check.at_end() {
+        fail McpError.parse_error("trailing data in control info JSON")
+    }
+    let root = std.json.Cursor.new(json)
+    let is_obj = try { root.kind()? is .Object } catch { std.json.Bad { .. } => false }
+    if !is_obj {
+        fail McpError.invalid_request("control info must be a JSON object")
+    }
+
+    let url = try {
+        root.field("url")?.as_str()?
+    } catch {
+        std.json.Bad { .. } => fail McpError.invalid_params("control info requires string url"),
+    }
+    let token = try {
+        root.field("token")?.as_str()?
+    } catch {
+        std.json.Bad { .. } => fail McpError.invalid_params("control info requires string token"),
+    }
+    let pid = try {
+        root.field("pid")?.as_u64()?
+    } catch {
+        std.json.Bad { .. } => fail McpError.invalid_params("control info requires integer pid"),
+    }
+    if url.is_empty() || !is_loopback_url(url) {
+        fail McpError.invalid_params("control info url must target a loopback host")
+    }
+    if token.is_empty() {
+        fail McpError.invalid_params("control info token must not be empty")
+    }
+    ControlChannelInfo { url, token, pid }
+}
+
+/// Returns `true` when `url` is a plain HTTP loopback URL (`127.0.0.1`, `localhost`, or `[::1]`)
+/// without embedded userinfo (`@`).
+pub fn is_loopback_url(url: str) -> bool {
+    let after_scheme: view str = if url.starts_with("http://") {
+        url[7..url.len()]
+    } else {
+        return false
+    }
+    if after_scheme.is_empty() {
+        return false
+    }
+    let authority_end = find_authority_end(after_scheme)
+    let authority: view str = after_scheme[0..authority_end]
+    if authority.contains("@") {
+        return false
+    }
+    if authority == "127.0.0.1" || authority == "localhost" || authority == "[::1]" {
+        return true
+    }
+    if authority.starts_with("127.0.0.1:") {
+        return is_valid_port_str(authority[10..authority.len()])
+    }
+    if authority.starts_with("localhost:") {
+        return is_valid_port_str(authority[10..authority.len()])
+    }
+    if authority.starts_with("[::1]:") {
+        return is_valid_port_str(authority[6..authority.len()])
+    }
+    false
+}
+
+/// Writes `info` as JSON to `path` via `std.sys.Fs`.
+pub fn write_control_info_file(
+    path: str,
+    info: ControlChannelInfo,
+) needs { std.sys.Fs } fails { McpError } {
+    if !is_loopback_url(info.url) || info.token.is_empty() {
+        fail McpError.invalid_params("control info must have a loopback url and non-empty token")
+    }
+    let json = format_control_info_json(info)
+    let buf = std.bytes.Bytes.with_capacity(json.len())
+    buf.push_str(json)
+    std.sys.Fs.write(path, buf.into_vec()) catch {
+        std.sys.IoError { kind, path: p } => {
+            fail McpError.internal_error("failed writing control info ${p}: ${kind.message()}")
+        }
+    }
+}
+
+/// Reads and strictly validates a `ControlChannelInfo` `.json` file from `path`.
+pub fn read_control_info_file(path: str) -> ControlChannelInfo needs { std.sys.Fs } fails { McpError } {
+    let buf = std.bytes.Bytes.new()
+    std.sys.Fs.read_into(path, mut buf) catch {
+        std.sys.IoError { kind, path: p } => {
+            fail McpError.internal_error("failed reading control info ${p}: ${kind.message()}")
+        }
+    }
+    let text = buf.into_str() catch {
+        std.Malformed { .. } => fail McpError.parse_error("control info file is not valid UTF-8"),
+    }
+    parse_control_info_json(text)?
+}
+
+/// Parsed single-request HTTP/1.1 control or MCP Streamable HTTP message.
+@derive(Eq, Show)
+pub struct HttpRequest {
+    pub method: str
+    pub path: str
+    pub auth_bearer: Option<str>
+    pub content_type: str
+    pub body: str
+}
+
+/// Parses one complete HTTP/1.1 request from `raw`.
+///
+/// Validates request size ceilings, request line syntax, header structure, `Content-Length`,
+/// rejects `Transfer-Encoding` and duplicate `Authorization` or conflicting `Content-Length`
+/// headers, and validates UTF-8 body decoding.
+pub fn parse_http_request(raw: [u8]) -> HttpRequest fails { McpError } {
+    if raw.len() == 0 {
+        fail McpError.invalid_request("empty HTTP request")
+    }
+    if raw.len() > MAX_HTTP_REQUEST_BYTES {
+        fail McpError.invalid_request("HTTP request exceeds maximum size")
+    }
+
+    let hdr_end = find_header_end(raw)
+    if hdr_end == raw.len() {
+        fail McpError.invalid_request("incomplete HTTP request headers")
+    }
+    if hdr_end > MAX_HTTP_HEADER_BYTES {
+        fail McpError.invalid_request("HTTP headers exceed maximum size")
+    }
+
+    let body_start = hdr_end + 4
+    let first_crlf = find_crlf(raw, 0, hdr_end)
+    let req_line_end = if first_crlf < hdr_end { first_crlf } else { hdr_end }
+    let req_line = raw[0..req_line_end]
+    if std.bytes.find_byte2(req_line, 0, req_line.len(), '\r', '\n') < req_line.len() {
+        fail McpError.invalid_request("bare CR or LF in HTTP request line")
+    }
+    let (method, path) = parse_request_line(req_line)?
+
+    let auth_bearer: Option<str> = .None
+    let saw_auth = false
+    let content_type = ""
+    let content_length: Option<u64> = .None
+
+    let line_start = if first_crlf < hdr_end { first_crlf + 2 } else { hdr_end }
+    while line_start < hdr_end {
+        let next_crlf = find_crlf(raw, line_start, hdr_end)
+        let line_end = if next_crlf < hdr_end { next_crlf } else { hdr_end }
+        let line = raw[line_start..line_end]
+        if std.bytes.find_byte2(line, 0, line.len(), '\r', '\n') < line.len() {
+            fail McpError.invalid_request("bare CR or LF in HTTP header")
+        }
+        let colon = std.bytes.find_byte(line, 0, line.len(), ':')
+        if colon == 0 || colon >= line.len() {
+            fail McpError.invalid_request("malformed HTTP header line")
+        }
+        let name = line[0..colon]
+        let val = trim_http_ows(line[colon + 1..line.len()])
+
+        if ascii_eq_ignore_case(name, "authorization") {
+            if saw_auth {
+                fail McpError.invalid_request("duplicate Authorization header")
+            }
+            saw_auth = true
+            auth_bearer = parse_bearer_value(val)
+        } else if ascii_eq_ignore_case(name, "content-type") {
+            content_type = try {
+                std.text.from_utf8_slice(val)?
+            } catch {
+                std.Malformed { .. } => fail McpError.invalid_request("invalid UTF-8 in Content-Type"),
+            }
+        } else if ascii_eq_ignore_case(name, "content-length") {
+            let parsed_len = parse_strict_u64_bytes(val)?
+            if content_length is .Some(prev) && prev != parsed_len {
+                fail McpError.invalid_request("conflicting Content-Length headers")
+            }
+            content_length = .Some(parsed_len)
+        } else if ascii_eq_ignore_case(name, "transfer-encoding") {
+            fail McpError.invalid_request("Transfer-Encoding is not supported on control channel")
+        }
+
+        line_start = if next_crlf < hdr_end { next_crlf + 2 } else { hdr_end }
+    }
+
+    let avail = raw.len() - body_start
+    let body_bytes: [u8] = match content_length {
+        .Some(need) => {
+            if need > MAX_HTTP_REQUEST_BYTES || avail < need {
+                fail McpError.invalid_request("truncated HTTP request body")
+            }
+            raw[body_start..body_start + need]
+        }
+        .None => raw[body_start..raw.len()],
+    }
+
+    let body = try {
+        std.text.from_utf8_slice(body_bytes)?
+    } catch {
+        std.Malformed { .. } => fail McpError.parse_error("invalid UTF-8 in HTTP request body"),
+    }
+
+    HttpRequest {
+        method,
+        path,
+        auth_bearer,
+        content_type,
+        body,
+    }
+}
+
+/// Encodes one HTTP/1.1 JSON response with exact `Content-Length`, `Cache-Control: no-store`,
+/// and `Connection: close`.
+pub fn format_http_json_response(status: u16, status_text: str, body: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(140 + status_text.len() + body.len())
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(status.to_u64())
+    out.push_byte(' ')
+    out.push_str(status_text)
+    out.push_str("\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: ")
+    out.push_u64(body.len())
+    out.push_str("\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n")
+    out.push_str(body)
+    out.into_vec()
+}
+
+/// Encodes one HTTP/1.1 empty-body response (for example `202 Accepted` for MCP notifications).
+pub fn format_http_empty_response(status: u16, status_text: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(96 + status_text.len())
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(status.to_u64())
+    out.push_byte(' ')
+    out.push_str(status_text)
+    out.push_str("\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n")
+    out.into_vec()
+}
+
+/// Authenticates `req`'s Bearer token against `expected_token` using constant-time comparison.
+///
+/// Always returns `false` when `expected_token` is empty or `req.auth_bearer` is `.None`.
+pub fn check_bearer_auth(req: HttpRequest, expected_token: str) -> bool {
+    if expected_token.is_empty() {
+        return false
+    }
+    match req.auth_bearer {
+        .Some(candidate) => std.crypto.ct_eq(candidate, expected_token),
+        .None => false,
+    }
+}
+
+/// Authenticates `req` with `expected_token`, validates method/route/content-type, and
+/// dispatches the JSON-RPC body through `handle_line`.
+///
+/// Status mapping:
+/// - `401 Unauthorized`: missing or invalid Bearer token
+/// - `405 Method Not Allowed`: non-`POST` HTTP method
+/// - `404 Not Found`: path is neither `/mcp` nor `/rpc`
+/// - `400 Bad Request`: invalid `Content-Type`, empty body, `-32700` parse error, or `-32600` invalid request
+/// - `202 Accepted`: valid JSON-RPC notification (no response payload)
+/// - `200 OK`: JSON-RPC response payload
+pub fn handle_http_mcp(req: HttpRequest, expected_token: str) -> Vec<u8> needs { McpHandler } {
+    if !check_bearer_auth(req, expected_token) {
+        let body = format_error_reply(.Null, McpError.invalid_request("unauthorized"))
+        return format_http_json_response(401u16, "Unauthorized", body)
+    }
+    if req.method != "POST" {
+        let body = format_error_reply(.Null, McpError.invalid_request("method not allowed; use POST"))
+        return format_http_json_response(405u16, "Method Not Allowed", body)
+    }
+    let route = strip_query(req.path)
+    if route != "/mcp" && route != "/rpc" {
+        let body = format_error_reply(.Null, McpError.method_not_found("unknown endpoint: $route"))
+        return format_http_json_response(404u16, "Not Found", body)
+    }
+    if !req.content_type.is_empty() && !is_json_content_type(req.content_type) {
+        let body = format_error_reply(.Null, McpError.invalid_request("Content-Type must be application/json"))
+        return format_http_json_response(400u16, "Bad Request", body)
+    }
+    let trimmed: view str = req.body.trim_view()
+    if trimmed.is_empty() {
+        let body = format_error_reply(.Null, McpError.parse_error("empty JSON-RPC request body"))
+        return format_http_json_response(400u16, "Bad Request", body)
+    }
+
+    match handle_line(req.body) {
+        .None => format_http_empty_response(202u16, "Accepted"),
+        .Some(reply_json) => {
+            if is_http_400_rpc_error(reply_json) {
+                format_http_json_response(400u16, "Bad Request", reply_json)
+            } else {
+                format_http_json_response(200u16, "OK", reply_json)
+            }
+        }
+    }
+}
+
+priv fn is_http_400_rpc_error(reply_json: str) -> bool {
+    let cur = std.json.Cursor.new(reply_json)
+    let err_opt = try {
+        cur.get_field("error")?
+    } catch {
+        std.json.Bad { .. } => return false,
+    }
+    let .Some(err_cur) = err_opt else { return false }
+    let code_opt = try {
+        err_cur.opt_i64("code")?
+    } catch {
+        std.json.Bad { .. } => return false,
+    }
+    match code_opt {
+        .Some(c) => c == ERR_PARSE_ERROR || c == ERR_INVALID_REQUEST,
+        .None => false,
+    }
+}
+
+priv fn strip_query(path: str) -> view str {
+    let b: [u8] = path
+    let q = std.bytes.find_byte(b, 0, b.len(), '?')
+    path[0..q]
+}
+
+priv fn is_json_content_type(ct: str) -> bool {
+    let b: [u8] = ct
+    let semi = std.bytes.find_byte(b, 0, b.len(), ';')
+    let media = trim_http_ows(b[0..semi])
+    ascii_eq_ignore_case(media, "application/json")
+}
+
+priv fn parse_request_line(line: [u8]) -> (str, str) fails { McpError } {
+    let sp1 = std.bytes.find_byte(line, 0, line.len(), ' ')
+    if sp1 == 0 || sp1 >= line.len() {
+        fail McpError.invalid_request("malformed HTTP request line")
+    }
+    let sp2 = std.bytes.find_byte(line, sp1 + 1, line.len(), ' ')
+    if sp2 <= sp1 + 1 || sp2 >= line.len() {
+        fail McpError.invalid_request("malformed HTTP request line")
+    }
+    if std.bytes.find_byte(line, sp2 + 1, line.len(), ' ') < line.len() {
+        fail McpError.invalid_request("unexpected extra space in HTTP request line")
+    }
+    let method_bytes = line[0..sp1]
+    for i in 0..method_bytes.len() {
+        let ch = method_bytes[i]
+        if ch < 'A' || ch > 'Z' {
+            fail McpError.invalid_request("invalid HTTP method token")
+        }
+    }
+    let path_bytes = line[sp1 + 1..sp2]
+    if path_bytes.len() == 0 || path_bytes[0] != '/' {
+        fail McpError.invalid_request("HTTP request path must start with '/'")
+    }
+    let ver_bytes = line[sp2 + 1..line.len()]
+    if !is_http_1_version(ver_bytes) {
+        fail McpError.invalid_request("unsupported HTTP version")
+    }
+    let method = try {
+        std.text.from_utf8_slice(method_bytes)?
+    } catch {
+        std.Malformed { .. } => fail McpError.invalid_request("invalid HTTP method"),
+    }
+    let path = try {
+        std.text.from_utf8_slice(path_bytes)?
+    } catch {
+        std.Malformed { .. } => fail McpError.invalid_request("invalid UTF-8 in HTTP path"),
+    }
+    (method, path)
+}
+
+priv fn is_http_1_version(ver: [u8]) -> bool {
+    ver.len() == 8
+        && ver[0] == 'H'
+        && ver[1] == 'T'
+        && ver[2] == 'T'
+        && ver[3] == 'P'
+        && ver[4] == '/'
+        && ver[5] == '1'
+        && ver[6] == '.'
+        && (ver[7] == '0' || ver[7] == '1')
+}
+
+priv fn find_header_end(raw: [u8]) -> u64 {
+    let n = raw.len()
+    if n < 4 {
+        return n
+    }
+    let i: u64 = 0
+    while i + 3 < n {
+        let cr = std.bytes.find_byte(raw, i, n - 3, '\r')
+        if cr >= n - 3 {
+            return n
+        }
+        if raw[cr + 1] == '\n' && raw[cr + 2] == '\r' && raw[cr + 3] == '\n' {
+            return cr
+        }
+        i = cr + 1
+    }
+    n
+}
+
+priv fn find_crlf(raw: [u8], from: u64, to: u64) -> u64 {
+    if to <= from + 1 {
+        return to
+    }
+    let i = from
+    while i + 1 < to {
+        let cr = std.bytes.find_byte(raw, i, to - 1, '\r')
+        if cr >= to - 1 {
+            return to
+        }
+        if raw[cr + 1] == '\n' {
+            return cr
+        }
+        i = cr + 1
+    }
+    to
+}
+
+priv fn trim_http_ows(b: [u8]) -> [u8] from { b } {
+    let lo: u64 = 0
+    let hi = b.len()
+    while lo < hi && (b[lo] == ' ' || b[lo] == '\t') {
+        lo += 1
+    }
+    while hi > lo && (b[hi - 1] == ' ' || b[hi - 1] == '\t') {
+        hi -= 1
+    }
+    b[lo..hi]
+}
+
+priv fn ascii_lower(ch: u8) -> u8 {
+    if ch >= 'A' && ch <= 'Z' { ch + 32u8 } else { ch }
+}
+
+priv fn ascii_eq_ignore_case(a: [u8], lower_lit: str) -> bool {
+    let b: [u8] = lower_lit
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if ascii_lower(a[i]) != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_bearer_value(val: [u8]) -> Option<str> {
+    if val.len() < 7 {
+        return .None
+    }
+    if !ascii_eq_ignore_case(val[0..6], "bearer") {
+        return .None
+    }
+    if val[6] != ' ' && val[6] != '\t' {
+        return .None
+    }
+    let tok_bytes = trim_http_ows(val[7..val.len()])
+    if tok_bytes.len() == 0 {
+        return .None
+    }
+    try {
+        .Some(std.text.from_utf8_slice(tok_bytes)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn parse_strict_u64_bytes(b: [u8]) -> u64 fails { McpError } {
+    if b.len() == 0 || b.len() > 20 {
+        fail McpError.invalid_request("invalid Content-Length header")
+    }
+    let acc: u64 = 0
+    for i in 0..b.len() {
+        let ch = b[i]
+        if ch < '0' || ch > '9' {
+            fail McpError.invalid_request("invalid Content-Length digit")
+        }
+        let d = (ch - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 {
+            fail McpError.invalid_request("Content-Length overflow")
+        }
+        acc = acc * 10u64 + d
+    }
+    acc
+}
+
+priv fn find_authority_end(s: view str) -> u64 {
+    let b: [u8] = s
+    std.bytes.find_byte3(b, 0, b.len(), '/', '?', '#')
+}
+
+priv fn is_valid_port_str(port_s: view str) -> bool {
+    let b: [u8] = port_s
+    if b.len() == 0 || b.len() > 5 {
+        return false
+    }
+    let acc: u64 = 0
+    for i in 0..b.len() {
+        let ch = b[i]
+        if ch < '0' || ch > '9' {
+            return false
+        }
+        acc = acc * 10u64 + (ch - '0').to_u64()
+    }
+    acc >= 1u64 && acc <= 65535u64
+}

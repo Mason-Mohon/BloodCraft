@@ -1,0 +1,117 @@
+namespace bc_standards
+
+// Timing pulleys are transverse outlines. V-belt pulleys use a meridian
+// section for revolution, with axial position along X and radius along Y.
+
+@derive(Copy, Eq, Show)
+pub enum TimingBelt { Gt2, Mxl, Htd3M, Htd5M }
+
+@derive(Copy, Eq, Show)
+pub struct TimingPulley {
+    pub pitch_mm: f64,
+    pub pitch_dia_mm: f64,
+    pub outside_dia_mm: f64,
+    pub root_dia_mm: f64,
+    pub groove_radius_mm: f64,
+}
+
+/// SolidCraft engine/cmd/pulleys dimensions and circular groove approximation.
+/// MXL uses the straight-flank ContiTech section, with zero groove radius.
+pub fn timing_pulley_dimensions(belt: TimingBelt, teeth: u64) -> Option<TimingPulley> {
+    if teeth < 10 || teeth > 200 { return .None }
+    let sizes: (f64, f64, f64, f64) = match belt {
+        .Gt2 => (2.0, 0.254, 0.75, 0.555),
+        .Mxl => (2.032, 0.254, 0.69, 0.0),
+        .Htd3M => (3.0, 0.381, 1.14, 0.86),
+        .Htd5M => (5.0, 0.5715, 2.06, 1.49),
+    }
+    let (pitch, offset, depth, groove) = sizes
+    let pitch_dia = pitch * teeth.to_f64() / std.f64.PI
+    let outside = pitch_dia - 2.0 * offset
+    .Some(TimingPulley {
+        pitch_mm: pitch, pitch_dia_mm: pitch_dia, outside_dia_mm: outside,
+        root_dia_mm: outside - 2.0 * depth, groove_radius_mm: groove,
+    })
+}
+
+// MXL has a 0.84 mm flat at the root and a 40 degree included angle.
+// Intersect the straight flank with the outside circle.
+priv fn mxl_groove(mut points: Vec<(f64, f64)>, r: f64, root: f64) -> f64 {
+    let b = 0.42
+    let a = radians(20.0)
+    let beta = a + std.f64.asin((b * std.f64.cos(a) - root * std.f64.sin(a)) / r)
+    points.push(polar(r, -beta))
+    points.push((root, -b))
+    points.push((root, b))
+    points.push(polar(r, beta))
+    beta
+}
+
+/// The first groove is centred at +X. Each circular groove passes
+/// through its root and joins the outside circle at their intersections.
+pub fn generate_timing_pulley_profile(belt: TimingBelt, teeth: u64, samples: u64) -> Vec<(f64, f64)> {
+    let .Some(p) = timing_pulley_dimensions(belt, teeth) else { return [] }
+    if samples < 2 || samples > 1024 { return [] }
+    let r = p.outside_dia_mm * 0.5
+    let root = p.root_dia_mm * 0.5
+    let g = p.groove_radius_mm
+    let step = std.f64.TAU / teeth.to_f64()
+    let points = Vec.with_capacity<(f64, f64)>(3 * samples + 2)
+    let beta = 0.0
+    if belt == .Mxl {
+        beta = mxl_groove(mut points, r, root)
+    } else {
+        let center = root + g
+        beta = std.f64.acos((r * r + center * center - g * g) / (2.0 * r * center))
+        let half = std.f64.atan2(r * std.f64.sin(beta), center - r * std.f64.cos(beta))
+        for i in 0..=(2 * samples) {
+            let angle = half * (i.to_f64() / samples.to_f64() - 1.0)
+            points.push((center - g * std.f64.cos(angle), g * std.f64.sin(angle)))
+        }
+    }
+    if !(beta > 0.0 && 2.0 * beta < step) { return [] }
+    for i in 1..samples {
+        points.push(polar(r, beta + (step - 2.0 * beta) * i.to_f64() / samples.to_f64()))
+    }
+    repeat_pitch(points, teeth)
+}
+
+/// Symmetric V grooves separated by equal lands. Width is the groove
+/// mouth at the outside diameter, angle is the included flank angle.
+@derive(Copy, Eq, Show)
+pub struct VBeltPulleyParams {
+    pub outside_dia_mm: f64,
+    pub bore_dia_mm: f64,
+    pub grooves: u64,
+    pub groove_width_mm: f64,
+    pub groove_depth_mm: f64,
+    pub groove_angle_deg: f64,
+    pub land_mm: f64,
+}
+
+pub fn generate_v_belt_pulley_profile(p: VBeltPulleyParams) -> Vec<(f64, f64)> {
+    let r = p.outside_dia_mm / 2.0
+    let bore = p.bore_dia_mm / 2.0
+    let root = r - p.groove_depth_mm
+    let w = p.groove_width_mm
+    if !(p.grooves > 0 && p.grooves <= 1024 && r > root && root > bore && bore >= 0.0 &&
+        p.groove_angle_deg > 0.0 && p.groove_angle_deg < 180.0 && p.land_mm > 0.0) { return [] }
+    let inset = p.groove_depth_mm * std.f64.tan(radians(p.groove_angle_deg) / 2.0)
+    let pitch = w + p.land_mm
+    let half = (pitch * p.grooves.to_f64() + p.land_mm) / 2.0
+    if !(2.0 * inset < w && std.f64.is_finite(half)) { return [] }
+    let points = Vec.with_capacity<(f64, f64)>(4 * p.grooves + 5)
+    points.push((-half, bore))
+    points.push((half, bore))
+    points.push((half, r))
+    for i in 0..p.grooves {
+        let x = half - p.land_mm - i.to_f64() * pitch
+        points.push((x, r))
+        points.push((x - inset, root))
+        points.push((x - w + inset, root))
+        points.push((x - w, r))
+    }
+    points.push((-half, r))
+    points.push((-half, bore))
+    points
+}

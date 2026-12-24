@@ -1,0 +1,128 @@
+namespace bc_color
+
+/// The display length also determines the square and cubic units.
+@derive(Copy, Eq, Show)
+pub enum DisplayLength { Mm, Cm, M, In, Ft }
+
+/// Values enter the formatter in radians.
+@derive(Copy, Eq, Show)
+pub enum DisplayAngle { Deg, Rad }
+
+/// Values enter the formatter in grams. Pounds and ounces are avoirdupois.
+@derive(Copy, Eq, Show)
+pub enum DisplayMass { G, Kg, Lb, Oz }
+
+/// Presentation settings only. Precision counts fractional digits, capped
+/// at eight. Inch lengths retain at least three and significant fourth digits.
+@derive(Copy, Eq)
+pub struct DisplayUnits {
+    pub length: DisplayLength,
+    pub angle: DisplayAngle,
+    pub mass: DisplayMass,
+    pub precision: u8,
+}
+
+/// Millimetres, degrees and grams, with two decimal places.
+pub fn default_metric() -> DisplayUnits {
+    DisplayUnits { length: .Mm, angle: .Deg, mass: .G, precision: 2 }
+}
+
+/// Decimal inches, degrees and pounds, with three decimal places.
+pub fn default_imperial() -> DisplayUnits {
+    DisplayUnits { length: .In, angle: .Deg, mass: .Lb, precision: 3 }
+}
+
+// The longest accepted names are eleven ASCII bytes. Reject longer
+// tokens before allocating a lowercase copy of untrusted input.
+priv fn unit_key(s: str) -> str {
+    let trimmed: view str = s.trim_view()
+    if trimmed.len() > 11 { return "" }
+    std.text.ascii_lower_str(trimmed.to_owned())
+}
+
+/// Parse a symbol or English unit name, ignoring case and outer whitespace.
+/// Unknown units return None so callers can choose a fallback explicitly.
+pub fn parse_length_unit(s: str) -> Option<DisplayLength> {
+    match unit_key(s) {
+        "mm" | "millimeter" | "millimeters" | "millimetre" | "millimetres" => .Some(.Mm),
+        "cm" | "centimeter" | "centimeters" | "centimetre" | "centimetres" => .Some(.Cm),
+        "m" | "meter" | "meters" | "metre" | "metres" => .Some(.M),
+        "in" | "inch" | "inches" | "\"" | "″" => .Some(.In),
+        "ft" | "foot" | "feet" | "'" | "′" => .Some(.Ft),
+        _ => .None,
+    }
+}
+
+/// Parse a mass symbol or name, ignoring case and outer whitespace.
+pub fn parse_mass_unit(s: str) -> Option<DisplayMass> {
+    match unit_key(s) {
+        "g" | "gram" | "grams" => .Some(.G),
+        "kg" | "kilogram" | "kilograms" => .Some(.Kg),
+        "lb" | "lbs" | "pound" | "pounds" => .Some(.Lb),
+        "oz" | "ounce" | "ounces" => .Some(.Oz),
+        _ => .None,
+    }
+}
+
+// Use SolidCraft's units per millimetre. Multiplying by the reciprocal
+// and dividing by millimetres per unit can round differently at ties.
+priv fn length_scale(unit: DisplayLength) -> (f64, str) {
+    match unit {
+        .Mm => (1.0, "mm"),
+        .Cm => (0.1, "cm"),
+        .M => (0.001, "m"),
+        .In => (1.0 / 25.4, "in"),
+        .Ft => (1.0 / 304.8, "ft"),
+    }
+}
+
+// Keep SolidCraft's ties-to-even rounding, signed zero and nonfinite text.
+priv fn measurement(value: f64, precision: u8, suffix: str) -> str {
+    let label = std.text.fmt_f64_fixed_ties_even(value, std.num.min(precision.to_u64(), 8))
+    label.push(suffix)
+    label
+}
+
+/// Length with a unit suffix. Compare rounded inch values to avoid
+/// promoting conversion noise to a fourth decimal place.
+pub fn format_length_mm(mm: f64, units: DisplayUnits) -> str {
+    let (scale, symbol) = length_scale(units.length)
+    let value = mm * scale
+    let places = units.precision
+    if units.length == .In && places < 4 {
+        let delta = std.f64.round(value * 10000.0) - std.f64.round(value * 1000.0) * 10.0
+        places = if std.f64.abs(delta) >= 0.5 { 4 } else { 3 }
+    }
+    measurement(value, places, " $symbol")
+}
+
+/// Area in the square of the selected length unit.
+pub fn format_area_mm2(mm2: f64, units: DisplayUnits) -> str {
+    let (scale, symbol) = length_scale(units.length)
+    measurement(mm2 * (scale * scale), units.precision, " ${symbol}²")
+}
+
+/// Volume in the cube of the selected length unit.
+pub fn format_volume_mm3(mm3: f64, units: DisplayUnits) -> str {
+    let (scale, symbol) = length_scale(units.length)
+    measurement(mm3 * (scale * scale * scale), units.precision, " ${symbol}³")
+}
+
+/// Mass in the selected unit, using the exact international pound.
+pub fn format_mass_g(grams: f64, units: DisplayUnits) -> str {
+    let (scale, suffix): (f64, str) = match units.mass {
+        .G => (1.0, " g"),
+        .Kg => (1000.0, " kg"),
+        .Lb => (453.59237, " lb"),
+        .Oz => (453.59237 / 16.0, " oz"),
+    }
+    measurement(grams / scale, units.precision, suffix)
+}
+
+/// Signed angle without reducing revolutions.
+pub fn format_angle_rad(radians: f64, units: DisplayUnits) -> str {
+    match units.angle {
+        .Deg => measurement(radians * (180.0 / std.f64.PI), units.precision, "°"),
+        .Rad => measurement(radians, units.precision, " rad"),
+    }
+}

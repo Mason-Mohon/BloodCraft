@@ -1,0 +1,200 @@
+namespace bc_math
+
+/// Error-free Two-Sum transformation: returns `(s, err)` such that `a + b == s + err` exactly.
+priv fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let s = a + b
+    let b_virt = s - a
+    let a_virt = s - b_virt
+    let b_err = b - b_virt
+    let a_err = a - a_virt
+    (s, a_err + b_err)
+}
+
+/// Error-free Two-Product via FMA: returns `(p, err)` such that `a * b == p + err` exactly.
+priv fn two_prod(a: f64, b: f64) -> (f64, f64) {
+    let p = a * b
+    let err = std.f64.fma(a, b, -p)
+    (p, err)
+}
+
+/// Exact sum of a 2x2 determinant `a * d - b * c` using double-double arithmetic.
+priv fn det2_exact(a: f64, b: f64, c: f64, d: f64) -> f64 {
+    let (p1, e1) = two_prod(a, d)
+    let (p2, e2) = two_prod(b, c)
+    let (s, es) = two_sum(p1, -p2)
+    s + (es + e1 - e2)
+}
+
+/// Robust 2D orientation predicate. Positive if `(a, b, c)` is counter-clockwise,
+/// negative if clockwise, zero if collinear.
+pub fn orient2d(a: Vec2, b: Vec2, c: Vec2) -> f64 {
+    let ax = a.x - c.x
+    let ay = a.y - c.y
+    let bx = b.x - c.x
+    let by = b.y - c.y
+    let det_left = ax * by
+    let det_right = ay * bx
+    let det = det_left - det_right
+    let det_sum = std.f64.abs(det_left) + std.f64.abs(det_right)
+    if std.f64.abs(det) >= 3.3306690738754716e-16 * det_sum {
+        det
+    } else {
+        det2_exact(ax, ay, bx, by)
+    }
+}
+
+/// Robust 3D orientation predicate. Positive when `d` lies below the oriented plane `(a, b, c)`.
+pub fn orient3d(a: Vec3, b: Vec3, c: Vec3, d: Vec3) -> f64 {
+    let adx = a.x - d.x
+    let ady = a.y - d.y
+    let adz = a.z - d.z
+    let bdx = b.x - d.x
+    let bdy = b.y - d.y
+    let bdz = b.z - d.z
+    let cdx = c.x - d.x
+    let cdy = c.y - d.y
+    let cdz = c.z - d.z
+    let m0 = det2_exact(bdy, bdz, cdy, cdz)
+    let m1 = det2_exact(cdy, cdz, ady, adz)
+    let m2 = det2_exact(ady, adz, bdy, bdz)
+    let (p0, e0) = two_prod(adx, m0)
+    let (p1, e1) = two_prod(bdx, m1)
+    let (p2, e2) = two_prod(cdx, m2)
+    let (s0, es0) = two_sum(p0, p1)
+    let (s1, es1) = two_sum(s0, p2)
+    s1 + (es0 + es1 + e0 + e1 + e2)
+}
+
+/// Robust 2D incircle predicate. Positive if `d` lies inside the circumcircle of CCW `(a, b, c)`.
+pub fn incircle(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> f64 {
+    let adx = a.x - d.x
+    let ady = a.y - d.y
+    let bdx = b.x - d.x
+    let bdy = b.y - d.y
+    let cdx = c.x - d.x
+    let cdy = c.y - d.y
+    let alift = adx * adx + ady * ady
+    let blift = bdx * bdx + bdy * bdy
+    let clift = cdx * cdx + cdy * cdy
+    let bc = det2_exact(bdx, bdy, cdx, cdy)
+    let ca = det2_exact(cdx, cdy, adx, ady)
+    let ab = det2_exact(adx, ady, bdx, bdy)
+    alift * bc + blift * ca + clift * ab
+}
+
+/// Tests if point `p` is inside or on triangle `(a, b, c)` in 2D.
+pub fn point_in_triangle_2d(p: Vec2, a: Vec2, b: Vec2, c: Vec2) -> bool {
+    let o1 = orient2d(a, b, p)
+    let o2 = orient2d(b, c, p)
+    let o3 = orient2d(c, a, p)
+    let has_neg = o1 < 0.0 || o2 < 0.0 || o3 < 0.0
+    let has_pos = o1 > 0.0 || o2 > 0.0 || o3 > 0.0
+    !(has_neg && has_pos)
+}
+
+/// Tests if 2D segments `ab` and `cd` intersect; returns intersection point when proper or touching.
+pub fn segments_intersect_2d(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> Option<Vec2> {
+    let r = b.sub(a)
+    let s = d.sub(c)
+    let denom = r.cross(s)
+    if std.f64.abs(denom) <= EPS {
+        return .None
+    }
+    let ca = c.sub(a)
+    let t = ca.cross(s) / denom
+    let u = ca.cross(r) / denom
+    if t >= -EPS && t <= 1.0 + EPS && u >= -EPS && u <= 1.0 + EPS {
+        .Some(a.add(r.scale(clamp_f64(t, 0.0, 1.0))))
+    } else {
+        .None
+    }
+}
+
+/// Closest point and distance from 2D point `p` to segment `ab`.
+pub fn point_segment_dist_2d(p: Vec2, a: Vec2, b: Vec2) -> (f64, Vec2) {
+    let ab = b.sub(a)
+    let l2 = ab.len_sq()
+    if l2 <= EPS * EPS {
+        return (p.dist(a), a)
+    }
+    let t = clamp_f64(p.sub(a).dot(ab) / l2, 0.0, 1.0)
+    let cp = a.add(ab.scale(t))
+    (p.dist(cp), cp)
+}
+
+/// Closest point and distance from 3D point `p` to segment `ab`.
+pub fn point_segment_dist_3d(p: Vec3, a: Vec3, b: Vec3) -> (f64, Vec3) {
+    let ab = b.sub(a)
+    let l2 = ab.len_sq()
+    if l2 <= EPS * EPS {
+        return (p.dist(a), a)
+    }
+    let t = clamp_f64(p.sub(a).dot(ab) / l2, 0.0, 1.0)
+    let cp = a.add(ab.scale(t))
+    (p.dist(cp), cp)
+}
+
+/// Closest point and distance from 3D point `p` to triangle `(a, b, c)` (Ericson Voronoi regions).
+pub fn point_triangle_dist_3d(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> (f64, Vec3) {
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let ap = p.sub(a)
+    let d1 = ab.dot(ap)
+    let d2 = ac.dot(ap)
+    if d1 <= 0.0 && d2 <= 0.0 { return (p.dist(a), a) }
+
+    let bp = p.sub(b)
+    let d3 = ab.dot(bp)
+    let d4 = ac.dot(bp)
+    if d3 >= 0.0 && d4 <= d3 { return (p.dist(b), b) }
+
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3)
+        let cp = a.add(ab.scale(v))
+        return (p.dist(cp), cp)
+    }
+
+    let cp_vec = p.sub(c)
+    let d5 = ab.dot(cp_vec)
+    let d6 = ac.dot(cp_vec)
+    if d6 >= 0.0 && d5 <= d6 { return (p.dist(c), c) }
+
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6)
+        let cp = a.add(ac.scale(w))
+        return (p.dist(cp), cp)
+    }
+
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+        let cp = b.add(c.sub(b).scale(w))
+        return (p.dist(cp), cp)
+    }
+
+    let denom = 1.0 / (va + vb + vc)
+    let v = vb * denom
+    let w = vc * denom
+    let cp = a.add(ab.scale(v)).add(ac.scale(w))
+    (p.dist(cp), cp)
+}
+
+/// Möller-Trumbore ray-triangle intersection returning `(t, u, v)` for `t >= 0`.
+pub fn ray_triangle_intersect(ray: Ray3, a: Vec3, b: Vec3, c: Vec3) -> Option<(f64, f64, f64)> {
+    let e1 = b.sub(a)
+    let e2 = c.sub(a)
+    let pvec = ray.dir.cross(e2)
+    let det = e1.dot(pvec)
+    if std.f64.abs(det) <= EPS { return .None }
+    let inv_det = 1.0 / det
+    let tvec = ray.origin.sub(a)
+    let u = tvec.dot(pvec) * inv_det
+    if u < -EPS || u > 1.0 + EPS { return .None }
+    let qvec = tvec.cross(e1)
+    let v = ray.dir.dot(qvec) * inv_det
+    if v < -EPS || u + v > 1.0 + EPS { return .None }
+    let t = e2.dot(qvec) * inv_det
+    if t >= 0.0 { .Some((t, u, v)) } else { .None }
+}

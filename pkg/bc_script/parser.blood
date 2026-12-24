@@ -1,0 +1,1182 @@
+namespace bc_script
+
+priv const NONE_ID: u32 = 4294967295
+priv const MAX_PARSE_DEPTH: u64 = 128
+
+@derive(Copy, Eq, Show)
+priv enum UnaryOp {
+    Not
+    Neg
+    Pos
+    BitNot
+    Typeof
+}
+
+@derive(Copy, Eq, Show)
+priv enum UpdateOp {
+    Inc
+    Dec
+}
+
+@derive(Copy, Eq, Show)
+priv enum BinOp {
+    Or
+    And
+    Nullish
+    BitOr
+    BitXor
+    BitAnd
+    Eq
+    StrictEq
+    Neq
+    StrictNeq
+    Lt
+    Lte
+    Gt
+    Gte
+    Shl
+    Shr
+    Add
+    Sub
+    Mul
+    Div
+    Mod
+    Pow
+}
+
+@derive(Copy, Eq, Show)
+priv enum AssignOp {
+    Assign
+    AddAssign
+    SubAssign
+    MulAssign
+    DivAssign
+    ModAssign
+    PowAssign
+}
+
+priv enum ExprKind {
+    Null
+    Bool(bool)
+    Num(f64)
+    Str(str)
+    Ident(str)
+    Array { elems: Vec<u32> }
+    Object { keys: Vec<str>, vals: Vec<u32> }
+    Template { parts: Vec<str>, exprs: Vec<u32> }
+    Unary { op: UnaryOp, operand: u32 }
+    Update { op: UpdateOp, target: u32, is_prefix: bool }
+    Binary { op: BinOp, left: u32, right: u32 }
+    Ternary { cond: u32, then_expr: u32, else_expr: u32 }
+    Assign { op: AssignOp, target: u32, value: u32 }
+    Member { object: u32, field: str }
+    Index { object: u32, index: u32 }
+    Call { callee: u32, args: Vec<u32> }
+    ArrowFn { params: Vec<str>, defaults: Vec<u32>, expr_body: u32, block_body: Vec<u32>, is_block: bool }
+}
+
+priv struct Expr {
+    priv line: u64
+    priv col: u64
+    priv kind: ExprKind
+}
+
+priv enum StmtKind {
+    Empty
+    ExprStmt { expr: u32 }
+    VarDecl { name: str, is_const: bool, init: u32 }
+    FnDecl { name: str, params: Vec<str>, defaults: Vec<u32>, body: Vec<u32> }
+    Block { stmts: Vec<u32> }
+    If { cond: u32, then_stmt: u32, else_stmt: u32 }
+    While { cond: u32, body: u32 }
+    For { init: u32, cond: u32, step: u32, body: u32 }
+    ForOf { var_name: str, is_const: bool, iter: u32, body: u32 }
+    Break
+    Continue
+    Return { value: u32 }
+}
+
+priv struct Stmt {
+    priv line: u64
+    priv col: u64
+    priv kind: StmtKind
+}
+
+/// Flat arena AST holding all statements and expressions of a parsed script.
+priv struct Program {
+    priv stmts: Vec<Stmt>
+    priv exprs: Vec<Expr>
+    priv top_stmts: Vec<u32>
+}
+
+priv struct Parser {
+    priv tokens: Vec<Token>
+    priv pos: u64
+    priv stmts: Vec<Stmt>
+    priv exprs: Vec<Expr>
+    priv depth: u64
+}
+
+priv fn parse_cur(p: Parser) -> view Token {
+    if p.pos < p.tokens.len() {
+        p.tokens[p.pos]
+    } else {
+        p.tokens[p.tokens.len() - 1]
+    }
+}
+
+priv fn parse_peek_at(p: Parser, offset: u64) -> view Token {
+    let idx: u64 = p.pos + offset
+    if idx < p.tokens.len() {
+        p.tokens[idx]
+    } else {
+        p.tokens[p.tokens.len() - 1]
+    }
+}
+
+priv fn parse_prev_line(p: Parser) -> u64 {
+    if p.pos > 0 { p.tokens[p.pos - 1].line } else { 1 }
+}
+
+priv fn parse_advance(mut p: Parser) {
+    if p.pos + 1 < p.tokens.len() {
+        p.pos += 1
+    }
+}
+
+priv fn parse_check(p: Parser, kind: TokKind) -> bool {
+    parse_cur(p).kind == kind
+}
+
+priv fn parse_match(mut p: Parser, kind: TokKind) -> bool {
+    if parse_check(p, kind) {
+        parse_advance(mut p)
+        true
+    } else {
+        false
+    }
+}
+
+priv fn parse_expect(mut p: Parser, kind: TokKind, msg: str) fails { ScriptError } {
+    if parse_check(p, kind) {
+        parse_advance(mut p)
+    } else {
+        let t: view Token = parse_cur(p)
+        fail ScriptError.new(t.line, t.col, msg)
+    }
+}
+
+priv fn add_expr(mut p: Parser, line: u64, col: u64, move kind: ExprKind) -> u32 {
+    let id: u32 = p.exprs.len().to_u32()
+    p.exprs.push(Expr { line, col, kind: move kind })
+    id
+}
+
+priv fn add_stmt(mut p: Parser, line: u64, col: u64, move kind: StmtKind) -> u32 {
+    let id: u32 = p.stmts.len().to_u32()
+    p.stmts.push(Stmt { line, col, kind: move kind })
+    id
+}
+
+priv fn enter_depth(mut p: Parser) fails { ScriptError } {
+    p.depth += 1
+    if p.depth > MAX_PARSE_DEPTH {
+        let t: view Token = parse_cur(p)
+        fail ScriptError.new(t.line, t.col, "maximum syntax nesting depth exceeded")
+    }
+}
+
+priv fn leave_depth(mut p: Parser) {
+    if p.depth > 0 { p.depth -= 1 }
+}
+
+priv fn is_prop_name_tok(k: TokKind) -> bool {
+    match k {
+        .Ident | .KwLet | .KwConst | .KwVar | .KwFunction | .KwReturn | .KwIf | .KwElse
+        | .KwWhile | .KwFor | .KwOf | .KwIn | .KwBreak | .KwContinue | .KwTrue | .KwFalse
+        | .KwNull | .KwUndefined | .KwTypeof | .KwType | .KwInterface | .KwExport => true
+        _ => false
+    }
+}
+
+priv fn is_assign_target(p: Parser, expr_id: u32) -> bool {
+    match p.exprs[expr_id.to_u64()].kind {
+        .Ident(_) | .Member { .. } | .Index { .. } => true
+        _ => false
+    }
+}
+
+priv fn skip_balanced(mut p: Parser, open: TokKind, close: TokKind) fails { ScriptError } {
+    let start_line: u64 = parse_cur(p).line
+    let start_col: u64 = parse_cur(p).col
+    parse_advance(mut p)
+    let depth: u64 = 1
+    while depth > 0 {
+        let k: TokKind = parse_cur(p).kind
+        if k is .Eof {
+            fail ScriptError.new(start_line, start_col, "unclosed delimiter in type annotation")
+        }
+        if k == open { depth += 1 }
+        else if k == close { depth -= 1 }
+        parse_advance(mut p)
+    }
+}
+
+priv fn skip_balanced_angles(mut p: Parser) fails { ScriptError } {
+    let start_line: u64 = parse_cur(p).line
+    let start_col: u64 = parse_cur(p).col
+    parse_advance(mut p)
+    let depth: u64 = 1
+    while depth > 0 {
+        let k: TokKind = parse_cur(p).kind
+        if k is .Eof {
+            fail ScriptError.new(start_line, start_col, "unclosed generic type argument list")
+        }
+        if k is .Lt { depth += 1 }
+        else if k is .LtLt { depth += 2 }
+        else if k is .Gt { depth -= 1 }
+        else if k is .GtGt {
+            depth = if depth >= 2 { depth - 2 } else { 0 }
+        }
+        parse_advance(mut p)
+    }
+}
+
+/// Skips a TypeScript type annotation without allocating AST nodes.
+priv fn skip_ts_type(mut p: Parser) fails { ScriptError } {
+    enter_depth(mut p)?
+    defer leave_depth(mut p)
+
+    let _ = parse_match(mut p, .Pipe)
+    let _ = parse_match(mut p, .Amp)
+
+    loop {
+        let k: TokKind = parse_cur(p).kind
+        if k is .KwTypeof {
+            parse_advance(mut p)
+            if is_prop_name_tok(parse_cur(p).kind) {
+                parse_advance(mut p)
+                while parse_match(mut p, .Dot) {
+                    if is_prop_name_tok(parse_cur(p).kind) { parse_advance(mut p) }
+                }
+            }
+        } else if (k is .Ident) && (parse_cur(p).text == "readonly" || parse_cur(p).text == "keyof") {
+            parse_advance(mut p)
+            continue
+        } else if is_prop_name_tok(k) {
+            parse_advance(mut p)
+            while parse_match(mut p, .Dot) {
+                if is_prop_name_tok(parse_cur(p).kind) { parse_advance(mut p) }
+            }
+            if parse_check(p, .Lt) {
+                skip_balanced_angles(mut p)?
+            }
+        } else if k is .Str | .Num {
+            parse_advance(mut p)
+        } else if k is .Minus {
+            parse_advance(mut p)
+            if parse_check(p, .Num) { parse_advance(mut p) }
+        } else if k is .LBracket {
+            skip_balanced(mut p, .LBracket, .RBracket)?
+        } else if k is .LBrace {
+            skip_balanced(mut p, .LBrace, .RBrace)?
+        } else if k is .LParen {
+            skip_balanced(mut p, .LParen, .RParen)?
+            if parse_match(mut p, .Arrow) {
+                skip_ts_type(mut p)?
+            }
+        } else {
+            let t: view Token = parse_cur(p)
+            fail ScriptError.new(t.line, t.col, "expected type annotation")
+        }
+
+        // Array type suffixes such as `number[][]`.
+        while parse_check(p, .LBracket) && (parse_peek_at(p, 1).kind is .RBracket) {
+            parse_advance(mut p)
+            parse_advance(mut p)
+        }
+
+        if parse_match(mut p, .Pipe) || parse_match(mut p, .Amp) {
+            continue
+        }
+        break
+    }
+}
+
+/// Scans ahead without mutating `p` to detect `(params)[: ret] =>` arrow functions.
+priv fn lookahead_is_paren_arrow(p: Parser) -> bool {
+    if !(parse_cur(p).kind is .LParen) { return false }
+    let idx: u64 = p.pos + 1
+    let depth: u64 = 1
+    while idx < p.tokens.len() && depth > 0 {
+        let k: TokKind = p.tokens[idx].kind
+        if k is .LParen { depth += 1 }
+        else if k is .RParen { depth -= 1 }
+        else if k is .Eof { return false }
+        idx += 1
+    }
+    if depth != 0 || idx >= p.tokens.len() { return false }
+    if p.tokens[idx].kind is .Arrow { return true }
+    if p.tokens[idx].kind is .Colon {
+        // Scan past an optional return type up to `=>` before any statement boundary.
+        idx += 1
+        let nested: u64 = 0
+        while idx < p.tokens.len() {
+            let k: TokKind = p.tokens[idx].kind
+            if k is .Eof | .Semi { return false }
+            if nested == 0 && (k is .Arrow) { return true }
+            if nested == 0 && (k is .LBrace | .Eq) { return false }
+            if k is .LParen | .LBracket | .LBrace | .Lt { nested += 1 }
+            else if k is .RParen | .RBracket | .RBrace | .Gt {
+                if nested == 0 { return false }
+                nested -= 1
+            } else if k is .GtGt {
+                nested = if nested >= 2 { nested - 2 } else { 0 }
+            }
+            idx += 1
+        }
+    }
+    false
+}
+
+priv fn parse_param_list(mut p: Parser) -> (Vec<str>, Vec<u32>) fails { ScriptError } {
+    parse_expect(mut p, .LParen, "expected '(' for parameter list")?
+    let params: Vec<str> = []
+    let defaults: Vec<u32> = []
+    while !parse_check(p, .RParen) && !parse_check(p, .Eof) {
+        let t: view Token = parse_cur(p)
+        if !(t.kind is .Ident) {
+            fail ScriptError.new(t.line, t.col, "expected parameter name")
+        }
+        let pname: str = t.text.clone()
+        parse_advance(mut p)
+        let _ = parse_match(mut p, .Question)
+        if parse_match(mut p, .Colon) {
+            skip_ts_type(mut p)?
+        }
+        let def_id: u32 = if parse_match(mut p, .Eq) {
+            parse_assign(mut p)?
+        } else {
+            NONE_ID
+        }
+        params.push(move pname)
+        defaults.push(def_id)
+        if !parse_match(mut p, .Comma) { break }
+    }
+    parse_expect(mut p, .RParen, "expected ')' after parameter list")?
+    (move params, move defaults)
+}
+
+priv fn parse_block_stmts(mut p: Parser) -> Vec<u32> fails { ScriptError } {
+    parse_expect(mut p, .LBrace, "expected '{'")?
+    let stmts: Vec<u32> = []
+    while !parse_check(p, .RBrace) && !parse_check(p, .Eof) {
+        stmts.push(parse_stmt(mut p)?)
+    }
+    parse_expect(mut p, .RBrace, "expected '}'")?
+    stmts
+}
+
+priv fn parse_var_decl(mut p: Parser, is_const: bool, consume_semi: bool) -> u32 fails { ScriptError } {
+    let start_line: u64 = parse_cur(p).line
+    let start_col: u64 = parse_cur(p).col
+    parse_advance(mut p)
+    let decls: Vec<u32> = []
+    loop {
+        let t: view Token = parse_cur(p)
+        if !(t.kind is .Ident) {
+            fail ScriptError.new(t.line, t.col, "expected variable name")
+        }
+        let vname: str = t.text.clone()
+        let vline: u64 = t.line
+        let vcol: u64 = t.col
+        parse_advance(mut p)
+        if parse_match(mut p, .Colon) {
+            skip_ts_type(mut p)?
+        }
+        let init_id: u32 = if parse_match(mut p, .Eq) {
+            parse_assign(mut p)?
+        } else {
+            if is_const {
+                fail ScriptError.new(vline, vcol, "const declaration requires an initializer")
+            }
+            NONE_ID
+        }
+        decls.push(add_stmt(mut p, vline, vcol, .VarDecl { name: move vname, is_const, init: init_id }))
+        if !parse_match(mut p, .Comma) { break }
+    }
+    if consume_semi {
+        let _ = parse_match(mut p, .Semi)
+    }
+    if decls.len() == 1 {
+        decls[0]
+    } else {
+        add_stmt(mut p, start_line, start_col, .Block { stmts: move decls })
+    }
+}
+
+priv fn parse_fn_decl(mut p: Parser) -> u32 fails { ScriptError } {
+    let start_line: u64 = parse_cur(p).line
+    let start_col: u64 = parse_cur(p).col
+    parse_advance(mut p)
+    let t: view Token = parse_cur(p)
+    if !(t.kind is .Ident) {
+        fail ScriptError.new(t.line, t.col, "expected function name")
+    }
+    let fname: str = t.text.clone()
+    parse_advance(mut p)
+    if parse_check(p, .Lt) {
+        skip_balanced_angles(mut p)?
+    }
+    let (params, defaults) = parse_param_list(mut p)?
+    if parse_match(mut p, .Colon) {
+        skip_ts_type(mut p)?
+    }
+    let body: Vec<u32> = parse_block_stmts(mut p)?
+    add_stmt(mut p, start_line, start_col, .FnDecl { name: move fname, params: move params, defaults: move defaults, body: move body })
+}
+
+priv fn parse_if(mut p: Parser) -> u32 fails { ScriptError } {
+    let start_line: u64 = parse_cur(p).line
+    let start_col: u64 = parse_cur(p).col
+    parse_advance(mut p)
+    parse_expect(mut p, .LParen, "expected '(' after 'if'")?
+    let cond: u32 = parse_expr(mut p)?
+    parse_expect(mut p, .RParen, "expected ')' after 'if' condition")?
+    let then_stmt: u32 = parse_stmt(mut p)?
+    let else_stmt: u32 = if parse_match(mut p, .KwElse) {
+        parse_stmt(mut p)?
+    } else {
+        NONE_ID
+    }
+    add_stmt(mut p, start_line, start_col, .If { cond, then_stmt, else_stmt })
+}
+
+priv fn parse_while(mut p: Parser) -> u32 fails { ScriptError } {
+    let start_line: u64 = parse_cur(p).line
+    let start_col: u64 = parse_cur(p).col
+    parse_advance(mut p)
+    parse_expect(mut p, .LParen, "expected '(' after 'while'")?
+    let cond: u32 = parse_expr(mut p)?
+    parse_expect(mut p, .RParen, "expected ')' after 'while' condition")?
+    let body: u32 = parse_stmt(mut p)?
+    add_stmt(mut p, start_line, start_col, .While { cond, body })
+}
+
+priv fn lookahead_is_for_of(p: Parser) -> bool {
+    let k0: TokKind = parse_cur(p).kind
+    let idx: u64 = p.pos
+    if k0 is .KwLet | .KwConst | .KwVar {
+        idx += 1
+    }
+    if idx >= p.tokens.len() || !(p.tokens[idx].kind is .Ident) { return false }
+    idx += 1
+    if idx < p.tokens.len() && (p.tokens[idx].kind is .Colon) {
+        idx += 1
+        let nested: u64 = 0
+        while idx < p.tokens.len() {
+            let k: TokKind = p.tokens[idx].kind
+            if k is .Eof | .Semi | .RParen { return false }
+            if nested == 0 && (k is .KwOf) { return true }
+            if nested == 0 && (k is .Eq) { return false }
+            if k is .LParen | .LBracket | .LBrace | .Lt { nested += 1 }
+            else if k is .RParen | .RBracket | .RBrace | .Gt {
+                if nested == 0 { return false }
+                nested -= 1
+            } else if k is .GtGt {
+                nested = if nested >= 2 { nested - 2 } else { 0 }
+            }
+            idx += 1
+        }
+        return false
+    }
+    idx < p.tokens.len() && (p.tokens[idx].kind is .KwOf)
+}
+
+priv fn parse_for(mut p: Parser) -> u32 fails { ScriptError } {
+    let start_line: u64 = parse_cur(p).line
+    let start_col: u64 = parse_cur(p).col
+    parse_advance(mut p)
+    parse_expect(mut p, .LParen, "expected '(' after 'for'")?
+
+    if lookahead_is_for_of(p) {
+        let is_const: bool = false
+        let k0: TokKind = parse_cur(p).kind
+        if k0 is .KwConst {
+            is_const = true
+            parse_advance(mut p)
+        } else if k0 is .KwLet | .KwVar {
+            parse_advance(mut p)
+        }
+        let var_name: str = parse_cur(p).text.clone()
+        parse_advance(mut p)
+        if parse_match(mut p, .Colon) {
+            skip_ts_type(mut p)?
+        }
+        parse_expect(mut p, .KwOf, "expected 'of' in for-of loop")?
+        let iter: u32 = parse_expr(mut p)?
+        parse_expect(mut p, .RParen, "expected ')' after for-of header")?
+        let body: u32 = parse_stmt(mut p)?
+        return add_stmt(mut p, start_line, start_col, .ForOf { var_name: move var_name, is_const, iter, body })
+    }
+
+    let init_id: u32 = if parse_check(p, .Semi) {
+        NONE_ID
+    } else if parse_check(p, .KwLet) || parse_check(p, .KwVar) {
+        parse_var_decl(mut p, false, false)?
+    } else if parse_check(p, .KwConst) {
+        parse_var_decl(mut p, true, false)?
+    } else {
+        let e: u32 = parse_expr(mut p)?
+        let eline: u64 = p.exprs[e.to_u64()].line
+        let ecol: u64 = p.exprs[e.to_u64()].col
+        add_stmt(mut p, eline, ecol, .ExprStmt { expr: e })
+    }
+    parse_expect(mut p, .Semi, "expected ';' after for-loop initializer")?
+
+    let cond_id: u32 = if parse_check(p, .Semi) {
+        NONE_ID
+    } else {
+        parse_expr(mut p)?
+    }
+    parse_expect(mut p, .Semi, "expected ';' after for-loop condition")?
+
+    let step_id: u32 = if parse_check(p, .RParen) {
+        NONE_ID
+    } else {
+        parse_expr(mut p)?
+    }
+    parse_expect(mut p, .RParen, "expected ')' after for-loop header")?
+
+    let body: u32 = parse_stmt(mut p)?
+    add_stmt(mut p, start_line, start_col, .For { init: init_id, cond: cond_id, step: step_id, body })
+}
+
+priv fn skip_ts_type_alias(mut p: Parser) -> u32 fails { ScriptError } {
+    let start_line: u64 = parse_cur(p).line
+    let start_col: u64 = parse_cur(p).col
+    parse_advance(mut p)
+    if parse_check(p, .Ident) { parse_advance(mut p) }
+    if parse_check(p, .Lt) { skip_balanced_angles(mut p)? }
+    parse_expect(mut p, .Eq, "expected '=' in type alias")?
+    skip_ts_type(mut p)?
+    let _ = parse_match(mut p, .Semi)
+    add_stmt(mut p, start_line, start_col, .Empty)
+}
+
+priv fn skip_ts_interface(mut p: Parser) -> u32 fails { ScriptError } {
+    let start_line: u64 = parse_cur(p).line
+    let start_col: u64 = parse_cur(p).col
+    parse_advance(mut p)
+    while !parse_check(p, .LBrace) && !parse_check(p, .Eof) {
+        parse_advance(mut p)
+    }
+    if parse_check(p, .LBrace) {
+        skip_balanced(mut p, .LBrace, .RBrace)?
+    } else {
+        fail ScriptError.new(start_line, start_col, "expected '{' in interface declaration")
+    }
+    let _ = parse_match(mut p, .Semi)
+    add_stmt(mut p, start_line, start_col, .Empty)
+}
+
+priv fn parse_stmt(mut p: Parser) -> u32 fails { ScriptError } {
+    enter_depth(mut p)?
+    defer leave_depth(mut p)
+
+    let _ = parse_match(mut p, .KwExport)
+    let k: TokKind = parse_cur(p).kind
+    let line: u64 = parse_cur(p).line
+    let col: u64 = parse_cur(p).col
+
+    if k is .Semi {
+        parse_advance(mut p)
+        return add_stmt(mut p, line, col, .Empty)
+    }
+    if k is .LBrace {
+        let stmts: Vec<u32> = parse_block_stmts(mut p)?
+        return add_stmt(mut p, line, col, .Block { stmts: move stmts })
+    }
+    if k is .KwLet | .KwVar {
+        return parse_var_decl(mut p, false, true)?
+    }
+    if k is .KwConst {
+        return parse_var_decl(mut p, true, true)?
+    }
+    if k is .KwFunction {
+        return parse_fn_decl(mut p)?
+    }
+    if k is .KwIf {
+        return parse_if(mut p)?
+    }
+    if k is .KwWhile {
+        return parse_while(mut p)?
+    }
+    if k is .KwFor {
+        return parse_for(mut p)?
+    }
+    if k is .KwBreak {
+        parse_advance(mut p)
+        let _ = parse_match(mut p, .Semi)
+        return add_stmt(mut p, line, col, .Break)
+    }
+    if k is .KwContinue {
+        parse_advance(mut p)
+        let _ = parse_match(mut p, .Semi)
+        return add_stmt(mut p, line, col, .Continue)
+    }
+    if k is .KwReturn {
+        parse_advance(mut p)
+        let next_k: TokKind = parse_cur(p).kind
+        let next_line: u64 = parse_cur(p).line
+        if (next_k is .Semi | .RBrace | .Eof) || next_line > line {
+            let _ = parse_match(mut p, .Semi)
+            return add_stmt(mut p, line, col, .Return { value: NONE_ID })
+        }
+        let val: u32 = parse_expr(mut p)?
+        let _ = parse_match(mut p, .Semi)
+        return add_stmt(mut p, line, col, .Return { value: val })
+    }
+    if (k is .KwType) && (parse_peek_at(p, 1).kind is .Ident) {
+        let k2: TokKind = parse_peek_at(p, 2).kind
+        if k2 is .Eq | .Lt {
+            return skip_ts_type_alias(mut p)?
+        }
+    }
+    if (k is .KwInterface) && (parse_peek_at(p, 1).kind is .Ident) {
+        return skip_ts_interface(mut p)?
+    }
+
+    let expr: u32 = parse_expr(mut p)?
+    let _ = parse_match(mut p, .Semi)
+    add_stmt(mut p, line, col, .ExprStmt { expr })
+}
+
+priv fn parse_expr(mut p: Parser) -> u32 fails { ScriptError } {
+    enter_depth(mut p)?
+    defer leave_depth(mut p)
+    parse_assign(mut p)?
+}
+
+priv fn parse_arrow_body(mut p: Parser, line: u64, col: u64, move params: Vec<str>, move defaults: Vec<u32>) -> u32 fails { ScriptError } {
+    parse_expect(mut p, .Arrow, "expected '=>'")?
+    if parse_check(p, .LBrace) {
+        let block_body: Vec<u32> = parse_block_stmts(mut p)?
+        add_expr(mut p, line, col, .ArrowFn {
+            params: move params
+            defaults: move defaults
+            expr_body: NONE_ID
+            block_body: move block_body
+            is_block: true
+        })
+    } else {
+        let expr_body: u32 = parse_assign(mut p)?
+        add_expr(mut p, line, col, .ArrowFn {
+            params: move params
+            defaults: move defaults
+            expr_body
+            block_body: []
+            is_block: false
+        })
+    }
+}
+
+priv fn parse_assign(mut p: Parser) -> u32 fails { ScriptError } {
+    let line: u64 = parse_cur(p).line
+    let col: u64 = parse_cur(p).col
+
+    // Single-parameter arrow function: `x => expr`.
+    if (parse_cur(p).kind is .Ident) && (parse_peek_at(p, 1).kind is .Arrow) {
+        let pname: str = parse_cur(p).text.clone()
+        parse_advance(mut p)
+        let params: Vec<str> = [move pname]
+        let defaults: Vec<u32> = [NONE_ID]
+        return parse_arrow_body(mut p, line, col, move params, move defaults)?
+    }
+
+    // Parenthesized arrow function: `(a, b): T => expr`.
+    if lookahead_is_paren_arrow(p) {
+        let (params, defaults) = parse_param_list(mut p)?
+        if parse_match(mut p, .Colon) {
+            skip_ts_type(mut p)?
+        }
+        return parse_arrow_body(mut p, line, col, move params, move defaults)?
+    }
+
+    let left: u32 = parse_ternary(mut p)?
+    let k: TokKind = parse_cur(p).kind
+    let op_opt: Option<AssignOp> = match k {
+        .Eq => .Some(.Assign)
+        .PlusEq => .Some(.AddAssign)
+        .MinusEq => .Some(.SubAssign)
+        .StarEq => .Some(.MulAssign)
+        .SlashEq => .Some(.DivAssign)
+        .PercentEq => .Some(.ModAssign)
+        .StarStarEq => .Some(.PowAssign)
+        _ => .None
+    }
+    if op_opt is .Some(op) {
+        let op_line: u64 = parse_cur(p).line
+        let op_col: u64 = parse_cur(p).col
+        if !is_assign_target(p, left) {
+            fail ScriptError.new(op_line, op_col, "invalid assignment target")
+        }
+        parse_advance(mut p)
+        let right: u32 = parse_assign(mut p)?
+        return add_expr(mut p, op_line, op_col, .Assign { op, target: left, value: right })
+    }
+    left
+}
+
+priv fn parse_ternary(mut p: Parser) -> u32 fails { ScriptError } {
+    let cond: u32 = parse_nullish(mut p)?
+    if parse_check(p, .Question) {
+        let line: u64 = parse_cur(p).line
+        let col: u64 = parse_cur(p).col
+        parse_advance(mut p)
+        let then_expr: u32 = parse_assign(mut p)?
+        parse_expect(mut p, .Colon, "expected ':' in ternary expression")?
+        let else_expr: u32 = parse_assign(mut p)?
+        return add_expr(mut p, line, col, .Ternary { cond, then_expr, else_expr })
+    }
+    cond
+}
+
+priv fn parse_nullish(mut p: Parser) -> u32 fails { ScriptError } {
+    let left: u32 = parse_or(mut p)?
+    while parse_check(p, .QuestionQuestion) {
+        let line: u64 = parse_cur(p).line
+        let col: u64 = parse_cur(p).col
+        parse_advance(mut p)
+        let right: u32 = parse_or(mut p)?
+        left = add_expr(mut p, line, col, .Binary { op: .Nullish, left, right })
+    }
+    left
+}
+
+priv fn parse_or(mut p: Parser) -> u32 fails { ScriptError } {
+    let left: u32 = parse_and(mut p)?
+    while parse_check(p, .PipePipe) {
+        let line: u64 = parse_cur(p).line
+        let col: u64 = parse_cur(p).col
+        parse_advance(mut p)
+        let right: u32 = parse_and(mut p)?
+        left = add_expr(mut p, line, col, .Binary { op: .Or, left, right })
+    }
+    left
+}
+
+priv fn parse_and(mut p: Parser) -> u32 fails { ScriptError } {
+    let left: u32 = parse_bit_or(mut p)?
+    while parse_check(p, .AmpAmp) {
+        let line: u64 = parse_cur(p).line
+        let col: u64 = parse_cur(p).col
+        parse_advance(mut p)
+        let right: u32 = parse_bit_or(mut p)?
+        left = add_expr(mut p, line, col, .Binary { op: .And, left, right })
+    }
+    left
+}
+
+priv fn parse_bit_or(mut p: Parser) -> u32 fails { ScriptError } {
+    let left: u32 = parse_bit_xor(mut p)?
+    while parse_check(p, .Pipe) {
+        let line: u64 = parse_cur(p).line
+        let col: u64 = parse_cur(p).col
+        parse_advance(mut p)
+        let right: u32 = parse_bit_xor(mut p)?
+        left = add_expr(mut p, line, col, .Binary { op: .BitOr, left, right })
+    }
+    left
+}
+
+priv fn parse_bit_xor(mut p: Parser) -> u32 fails { ScriptError } {
+    let left: u32 = parse_bit_and(mut p)?
+    while parse_check(p, .Caret) {
+        let line: u64 = parse_cur(p).line
+        let col: u64 = parse_cur(p).col
+        parse_advance(mut p)
+        let right: u32 = parse_bit_and(mut p)?
+        left = add_expr(mut p, line, col, .Binary { op: .BitXor, left, right })
+    }
+    left
+}
+
+priv fn parse_bit_and(mut p: Parser) -> u32 fails { ScriptError } {
+    let left: u32 = parse_equality(mut p)?
+    while parse_check(p, .Amp) {
+        let line: u64 = parse_cur(p).line
+        let col: u64 = parse_cur(p).col
+        parse_advance(mut p)
+        let right: u32 = parse_equality(mut p)?
+        left = add_expr(mut p, line, col, .Binary { op: .BitAnd, left, right })
+    }
+    left
+}
+
+priv fn parse_equality(mut p: Parser) -> u32 fails { ScriptError } {
+    let left: u32 = parse_relational(mut p)?
+    loop {
+        let k: TokKind = parse_cur(p).kind
+        let op_opt: Option<BinOp> = match k {
+            .EqEq => .Some(.Eq)
+            .EqEqEq => .Some(.StrictEq)
+            .BangEq => .Some(.Neq)
+            .BangEqEq => .Some(.StrictNeq)
+            _ => .None
+        }
+        let .Some(op) = op_opt else { break }
+        let line: u64 = parse_cur(p).line
+        let col: u64 = parse_cur(p).col
+        parse_advance(mut p)
+        let right: u32 = parse_relational(mut p)?
+        left = add_expr(mut p, line, col, .Binary { op, left, right })
+    }
+    left
+}
+
+priv fn parse_relational(mut p: Parser) -> u32 fails { ScriptError } {
+    let left: u32 = parse_shift(mut p)?
+    loop {
+        let k: TokKind = parse_cur(p).kind
+        let op_opt: Option<BinOp> = match k {
+            .Lt => .Some(.Lt)
+            .LtEq => .Some(.Lte)
+            .Gt => .Some(.Gt)
+            .GtEq => .Some(.Gte)
+            _ => .None
+        }
+        let .Some(op) = op_opt else { break }
+        let line: u64 = parse_cur(p).line
+        let col: u64 = parse_cur(p).col
+        parse_advance(mut p)
+        let right: u32 = parse_shift(mut p)?
+        left = add_expr(mut p, line, col, .Binary { op, left, right })
+    }
+    left
+}
+
+priv fn parse_shift(mut p: Parser) -> u32 fails { ScriptError } {
+    let left: u32 = parse_additive(mut p)?
+    loop {
+        let k: TokKind = parse_cur(p).kind
+        let op_opt: Option<BinOp> = match k {
+            .LtLt => .Some(.Shl)
+            .GtGt => .Some(.Shr)
+            _ => .None
+        }
+        let .Some(op) = op_opt else { break }
+        let line: u64 = parse_cur(p).line
+        let col: u64 = parse_cur(p).col
+        parse_advance(mut p)
+        let right: u32 = parse_additive(mut p)?
+        left = add_expr(mut p, line, col, .Binary { op, left, right })
+    }
+    left
+}
+
+priv fn parse_additive(mut p: Parser) -> u32 fails { ScriptError } {
+    let left: u32 = parse_multiplicative(mut p)?
+    loop {
+        let k: TokKind = parse_cur(p).kind
+        let op_opt: Option<BinOp> = match k {
+            .Plus => .Some(.Add)
+            .Minus => .Some(.Sub)
+            _ => .None
+        }
+        let .Some(op) = op_opt else { break }
+        let line: u64 = parse_cur(p).line
+        let col: u64 = parse_cur(p).col
+        parse_advance(mut p)
+        let right: u32 = parse_multiplicative(mut p)?
+        left = add_expr(mut p, line, col, .Binary { op, left, right })
+    }
+    left
+}
+
+priv fn parse_multiplicative(mut p: Parser) -> u32 fails { ScriptError } {
+    let left: u32 = parse_unary(mut p)?
+    loop {
+        let k: TokKind = parse_cur(p).kind
+        let op_opt: Option<BinOp> = match k {
+            .Star => .Some(.Mul)
+            .Slash => .Some(.Div)
+            .Percent => .Some(.Mod)
+            _ => .None
+        }
+        let .Some(op) = op_opt else { break }
+        let line: u64 = parse_cur(p).line
+        let col: u64 = parse_cur(p).col
+        parse_advance(mut p)
+        let right: u32 = parse_unary(mut p)?
+        left = add_expr(mut p, line, col, .Binary { op, left, right })
+    }
+    left
+}
+
+priv fn parse_unary(mut p: Parser) -> u32 fails { ScriptError } {
+    let k: TokKind = parse_cur(p).kind
+    let line: u64 = parse_cur(p).line
+    let col: u64 = parse_cur(p).col
+
+    if k is .PlusPlus | .MinusMinus {
+        let op: UpdateOp = if k is .PlusPlus { .Inc } else { .Dec }
+        parse_advance(mut p)
+        let target: u32 = parse_unary(mut p)?
+        if !is_assign_target(p, target) {
+            fail ScriptError.new(line, col, "invalid update target")
+        }
+        return add_expr(mut p, line, col, .Update { op, target, is_prefix: true })
+    }
+
+    let uop_opt: Option<UnaryOp> = match k {
+        .Bang => .Some(.Not)
+        .Minus => .Some(.Neg)
+        .Plus => .Some(.Pos)
+        .Tilde => .Some(.BitNot)
+        .KwTypeof => .Some(.Typeof)
+        _ => .None
+    }
+    if uop_opt is .Some(op) {
+        parse_advance(mut p)
+        let operand: u32 = parse_unary(mut p)?
+        return add_expr(mut p, line, col, .Unary { op, operand })
+    }
+
+    parse_power(mut p)?
+}
+
+priv fn parse_power(mut p: Parser) -> u32 fails { ScriptError } {
+    let left: u32 = parse_postfix(mut p)?
+    if parse_check(p, .StarStar) {
+        let line: u64 = parse_cur(p).line
+        let col: u64 = parse_cur(p).col
+        parse_advance(mut p)
+        let right: u32 = parse_unary(mut p)?
+        return add_expr(mut p, line, col, .Binary { op: .Pow, left, right })
+    }
+    left
+}
+
+priv fn parse_postfix(mut p: Parser) -> u32 fails { ScriptError } {
+    let expr: u32 = parse_primary(mut p)?
+    loop {
+        let k: TokKind = parse_cur(p).kind
+        let line: u64 = parse_cur(p).line
+        let col: u64 = parse_cur(p).col
+
+        if k is .Dot {
+            parse_advance(mut p)
+            let field_tok: view Token = parse_cur(p)
+            if !is_prop_name_tok(field_tok.kind) {
+                fail ScriptError.new(field_tok.line, field_tok.col, "expected property name after '.'")
+            }
+            let field: str = field_tok.text.clone()
+            parse_advance(mut p)
+            expr = add_expr(mut p, line, col, .Member { object: expr, field: move field })
+            continue
+        }
+
+        if k is .LBracket {
+            parse_advance(mut p)
+            let idx_expr: u32 = parse_expr(mut p)?
+            parse_expect(mut p, .RBracket, "expected ']' after index expression")?
+            expr = add_expr(mut p, line, col, .Index { object: expr, index: idx_expr })
+            continue
+        }
+
+        if k is .LParen {
+            parse_advance(mut p)
+            let args: Vec<u32> = []
+            while !parse_check(p, .RParen) && !parse_check(p, .Eof) {
+                args.push(parse_assign(mut p)?)
+                if !parse_match(mut p, .Comma) { break }
+            }
+            parse_expect(mut p, .RParen, "expected ')' after call arguments")?
+            expr = add_expr(mut p, line, col, .Call { callee: expr, args: move args })
+            continue
+        }
+
+        if (k is .PlusPlus | .MinusMinus) && line == parse_prev_line(p) {
+            if !is_assign_target(p, expr) {
+                fail ScriptError.new(line, col, "invalid postfix update target")
+            }
+            let op: UpdateOp = if k is .PlusPlus { .Inc } else { .Dec }
+            parse_advance(mut p)
+            expr = add_expr(mut p, line, col, .Update { op, target: expr, is_prefix: false })
+            continue
+        }
+
+        // Contextual TypeScript type assertion: `expr as SomeType`.
+        if (k is .Ident) && parse_cur(p).text == "as" && line == parse_prev_line(p) {
+            parse_advance(mut p)
+            skip_ts_type(mut p)?
+            continue
+        }
+
+        break
+    }
+    expr
+}
+
+priv fn parse_object_literal(mut p: Parser) -> u32 fails { ScriptError } {
+    let start_line: u64 = parse_cur(p).line
+    let start_col: u64 = parse_cur(p).col
+    parse_advance(mut p)
+    let keys: Vec<str> = []
+    let vals: Vec<u32> = []
+    while !parse_check(p, .RBrace) && !parse_check(p, .Eof) {
+        let kt: view Token = parse_cur(p)
+        let kline: u64 = kt.line
+        let kcol: u64 = kt.col
+        let key: str = ""
+        let is_ident_key: bool = false
+
+        if kt.kind is .Str | .Num {
+            key = kt.text.clone()
+            parse_advance(mut p)
+        } else if is_prop_name_tok(kt.kind) {
+            key = kt.text.clone()
+            is_ident_key = true
+            parse_advance(mut p)
+        } else {
+            fail ScriptError.new(kline, kcol, "expected property key in object literal")
+        }
+
+        let val_id: u32 = if parse_match(mut p, .Colon) {
+            parse_assign(mut p)?
+        } else if is_ident_key {
+            add_expr(mut p, kline, kcol, .Ident(key.clone()))
+        } else {
+            fail ScriptError.new(kline, kcol, "expected ':' after object property key")
+        }
+
+        keys.push(move key)
+        vals.push(val_id)
+        if !parse_match(mut p, .Comma) { break }
+    }
+    parse_expect(mut p, .RBrace, "expected '}' after object literal")?
+    add_expr(mut p, start_line, start_col, .Object { keys: move keys, vals: move vals })
+}
+
+priv fn parse_template_literal(mut p: Parser) -> u32 fails { ScriptError } {
+    let start_line: u64 = parse_cur(p).line
+    let start_col: u64 = parse_cur(p).col
+    let parts: Vec<str> = [parse_cur(p).text.clone()]
+    let exprs: Vec<u32> = []
+    parse_advance(mut p)
+    loop {
+        exprs.push(parse_expr(mut p)?)
+        let k: TokKind = parse_cur(p).kind
+        if k is .TmplMid {
+            parts.push(parse_cur(p).text.clone())
+            parse_advance(mut p)
+            continue
+        }
+        if k is .TmplTail {
+            parts.push(parse_cur(p).text.clone())
+            parse_advance(mut p)
+            break
+        }
+        let t: view Token = parse_cur(p)
+        fail ScriptError.new(t.line, t.col, "expected closing '}' in template literal")
+    }
+    add_expr(mut p, start_line, start_col, .Template { parts: move parts, exprs: move exprs })
+}
+
+priv fn parse_primary(mut p: Parser) -> u32 fails { ScriptError } {
+    let t: view Token = parse_cur(p)
+    let k: TokKind = t.kind
+    let line: u64 = t.line
+    let col: u64 = t.col
+
+    if k is .KwNull | .KwUndefined {
+        parse_advance(mut p)
+        return add_expr(mut p, line, col, .Null)
+    }
+    if k is .KwTrue {
+        parse_advance(mut p)
+        return add_expr(mut p, line, col, .Bool(true))
+    }
+    if k is .KwFalse {
+        parse_advance(mut p)
+        return add_expr(mut p, line, col, .Bool(false))
+    }
+    if k is .Num {
+        let num_val: f64 = t.num_val
+        parse_advance(mut p)
+        return add_expr(mut p, line, col, .Num(num_val))
+    }
+    if k is .Str | .TmplNoSub {
+        let s: str = t.text.clone()
+        parse_advance(mut p)
+        return add_expr(mut p, line, col, .Str(move s))
+    }
+    if k is .TmplHead {
+        return parse_template_literal(mut p)?
+    }
+    if k is .Ident {
+        let name: str = t.text.clone()
+        parse_advance(mut p)
+        return add_expr(mut p, line, col, .Ident(move name))
+    }
+    if k is .LParen {
+        parse_advance(mut p)
+        let inner: u32 = parse_expr(mut p)?
+        parse_expect(mut p, .RParen, "expected ')' after expression")?
+        return inner
+    }
+    if k is .LBracket {
+        parse_advance(mut p)
+        let elems: Vec<u32> = []
+        while !parse_check(p, .RBracket) && !parse_check(p, .Eof) {
+            elems.push(parse_assign(mut p)?)
+            if !parse_match(mut p, .Comma) { break }
+        }
+        parse_expect(mut p, .RBracket, "expected ']' after array literal")?
+        return add_expr(mut p, line, col, .Array { elems: move elems })
+    }
+    if k is .LBrace {
+        return parse_object_literal(mut p)?
+    }
+    if k is .KwFunction {
+        parse_advance(mut p)
+        if parse_check(p, .Ident) { parse_advance(mut p) }
+        if parse_check(p, .Lt) { skip_balanced_angles(mut p)? }
+        let (params, defaults) = parse_param_list(mut p)?
+        if parse_match(mut p, .Colon) {
+            skip_ts_type(mut p)?
+        }
+        let block_body: Vec<u32> = parse_block_stmts(mut p)?
+        return add_expr(mut p, line, col, .ArrowFn {
+            params: move params
+            defaults: move defaults
+            expr_body: NONE_ID
+            block_body: move block_body
+            is_block: true
+        })
+    }
+
+    fail ScriptError.new(line, col, "unexpected token in expression")
+}
+
+/// Lexes and parses `source` into a flat arena `Program`.
+priv fn parse_program(source: str) -> Program fails { ScriptError } {
+    let tokens: Vec<Token> = lex_source(source)?
+    let p: Parser = Parser {
+        tokens: move tokens
+        pos: 0
+        stmts: []
+        exprs: []
+        depth: 0
+    }
+    let top_stmts: Vec<u32> = []
+    while !parse_check(p, .Eof) {
+        top_stmts.push(parse_stmt(mut p)?)
+    }
+    Program {
+        stmts: move p.stmts
+        exprs: move p.exprs
+        top_stmts: move top_stmts
+    }
+}

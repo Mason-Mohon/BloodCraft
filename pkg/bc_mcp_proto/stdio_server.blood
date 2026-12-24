@@ -1,0 +1,303 @@
+/// Sans-I/O MCP request dispatcher (`handle_line`) and bounded newline-delimited stdio server.
+namespace bc_mcp_proto
+
+/// Default maximum byte length of one inbound newline-delimited JSON-RPC frame (4 MiB).
+pub const MAX_LINE_BYTES: u64 = 4_194_304
+
+/// Application service implementing the MCP tool, resource, and prompt surface.
+pub service McpHandler {
+    fn server_info() -> ServerInfo;
+    fn list_tools() -> Vec<ToolDef>;
+    fn call_tool(name: str, args_json: str) -> ToolReply;
+    fn list_resources() -> Vec<ResourceDef>;
+    fn read_resource(uri: str) -> str fails { McpError };
+    fn list_prompts() -> Vec<PromptDef>;
+    fn get_prompt(name: str, args_json: str) -> str fails { McpError };
+}
+
+/// Pure sans-I/O single-line JSON-RPC 2.0 / MCP dispatcher.
+///
+/// Blank lines and notifications return `.None`; requests and protocol errors return `.Some`
+/// containing one compact single-line JSON-RPC response ready for stdio or HTTP transport.
+pub fn handle_line(line: str) -> Option<str> needs { McpHandler } {
+    let trimmed: view str = line.trim_view()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let req = match parse_jsonrpc_line_with_id(line) {
+        .Ok(r) => r,
+        .Err((id, err)) => return .Some(format_error_reply(id, err)),
+    }
+    match move req {
+        .Initialize { id, client_version: _ } => {
+            let info = McpHandler.server_info()
+            .Some(format_initialize_reply(id, info))
+        }
+        .Ping { id } => .Some(format_ping_reply(id)),
+        .ToolsList { id } => {
+            let tools = McpHandler.list_tools()
+            .Some(format_tools_list_reply(id, tools))
+        }
+        .ToolsCall { id, name, args_json } => {
+            let reply = McpHandler.call_tool(name, args_json)
+            .Some(format_tool_call_reply(id, reply))
+        }
+        .ResourcesList { id } => {
+            let resources = McpHandler.list_resources()
+            .Some(format_resources_list_reply(id, resources))
+        }
+        .ResourcesRead { id, uri } => {
+            try {
+                let text = McpHandler.read_resource(uri)?
+                let mime = find_resource_mime(McpHandler.list_resources(), uri)
+                .Some(format_resource_read_reply(id, uri, mime, text))
+            } catch {
+                McpError { code, message } => {
+                    .Some(format_error_reply(id, McpError { code, message }))
+                }
+            }
+        }
+        .PromptsList { id } => {
+            let prompts = McpHandler.list_prompts()
+            .Some(format_prompts_list_reply(id, prompts))
+        }
+        .PromptsGet { id, name, args_json } => {
+            try {
+                let text = McpHandler.get_prompt(name, args_json)?
+                let desc = find_prompt_desc(McpHandler.list_prompts(), name)
+                .Some(format_prompt_get_reply(id, desc, text))
+            } catch {
+                McpError { code, message } => {
+                    .Some(format_error_reply(id, McpError { code, message }))
+                }
+            }
+        }
+        .Cancelled { request_id: _ } => .None,
+        .InitializedNotif => .None,
+        .Unknown { id, method } => match id {
+            .Some(req_id) => {
+                .Some(format_error_reply(req_id, McpError.method_not_found("unknown method: $method")))
+            }
+            .None => .None,
+        },
+    }
+}
+
+priv fn find_resource_mime(resources: [ResourceDef], uri: str) -> str {
+    for i in 0..resources.len() {
+        if resources[i].uri == uri {
+            return resources[i].mime_type.clone()
+        }
+    }
+    "text/plain"
+}
+
+priv fn find_prompt_desc(prompts: [PromptDef], name: str) -> str {
+    for i in 0..prompts.len() {
+        if prompts[i].name == name {
+            return prompts[i].description.clone()
+        }
+    }
+    ""
+}
+
+/// Runs the bounded newline-delimited JSON-RPC stdio server until EOF or broken pipe.
+///
+/// Never writes anything other than valid JSON-RPC frames to stdout, and never writes to stderr.
+/// Returns `0` on clean EOF or broken pipe, and `1` on an unrecoverable I/O error.
+pub fn serve_stdio() -> u8 needs { std.sys.Stdio, McpHandler } {
+    serve_stdio_with_limit(MAX_LINE_BYTES)
+}
+
+/// Runs the bounded newline-delimited JSON-RPC stdio server rejecting lines longer than
+/// `max_line_bytes` in O(1) memory while resynchronizing at the next `\n`.
+pub fn serve_stdio_with_limit(max_line_bytes: u64) -> u8 needs { std.sys.Stdio, McpHandler } {
+    let limit = if max_line_bytes == 0 { 1u64 } else { max_line_bytes }
+    let read_buf = std.bytes.Bytes.new()
+    let line_buf = std.bytes.Bytes.new()
+    let write_buf = std.bytes.Bytes.new()
+    let discarding = false
+
+    loop {
+        read_buf.clear()
+        let n = try {
+            std.sys.Stdio.read_in(mut read_buf)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .BrokenPipe {
+                    return 0u8
+                }
+                return 1u8
+            }
+        }
+        if n == 0 {
+            if discarding {
+                let err_reply = format_error_reply(
+                    .Null,
+                    McpError.invalid_request("request line exceeds maximum length"),
+                )
+                let _ = write_jsonrpc_line(err_reply, mut write_buf)
+                return 0u8
+            }
+            let len = line_buf.len()
+            let eff = if len > 0 && line_buf.byte(len - 1) == '\r' { len - 1 } else { len }
+            if eff > limit {
+                let err_reply = format_error_reply(
+                    .Null,
+                    McpError.invalid_request("request line exceeds maximum length"),
+                )
+                let _ = write_jsonrpc_line(err_reply, mut write_buf)
+                return 0u8
+            }
+            if eff > 0 && !is_ascii_blank_bytes(line_buf.view_range(0, eff)) {
+                let _ = dispatch_raw_line(line_buf.view_range(0, eff), mut write_buf)
+            }
+            return 0u8
+        }
+
+        let chunk = read_buf.view_of()
+        let pos: u64 = 0
+        while pos < chunk.len() {
+            let nl = std.bytes.find_byte(chunk, pos, chunk.len(), '\n')
+            if discarding {
+                if nl < chunk.len() {
+                    discarding = false
+                    pos = nl + 1
+                    let err_reply = format_error_reply(
+                        .Null,
+                        McpError.invalid_request("request line exceeds maximum length"),
+                    )
+                    match write_jsonrpc_line(err_reply, mut write_buf) {
+                        .Ok => ()
+                        .BrokenPipe => return 0u8,
+                        .IoErr => return 1u8,
+                    }
+                    continue
+                }
+                pos = chunk.len()
+                continue
+            }
+
+            if nl < chunk.len() {
+                let seg_len = nl - pos
+                let has_cr = if seg_len > 0 {
+                    chunk[nl - 1] == '\r'
+                } else {
+                    !line_buf.is_empty() && line_buf.byte(line_buf.len() - 1) == '\r'
+                }
+                let eff_seg = if seg_len > 0 && has_cr { seg_len - 1 } else { seg_len }
+                let eff_buf = if seg_len == 0 && has_cr {
+                    line_buf.len() - 1
+                } else {
+                    line_buf.len()
+                }
+                if eff_seg > limit || eff_buf > limit - eff_seg {
+                    line_buf.clear()
+                    pos = nl + 1
+                    let err_reply = format_error_reply(
+                        .Null,
+                        McpError.invalid_request("request line exceeds maximum length"),
+                    )
+                    match write_jsonrpc_line(err_reply, mut write_buf) {
+                        .Ok => ()
+                        .BrokenPipe => return 0u8,
+                        .IoErr => return 1u8,
+                    }
+                    continue
+                }
+                if eff_buf < line_buf.len() {
+                    line_buf.truncate(eff_buf)
+                }
+                if eff_seg > 0 {
+                    line_buf.push_bytes(chunk[pos..pos + eff_seg])
+                }
+                if !is_ascii_blank_bytes(line_buf.view_of()) {
+                    match dispatch_raw_line(line_buf.view_of(), mut write_buf) {
+                        .Ok => ()
+                        .BrokenPipe => return 0u8,
+                        .IoErr => return 1u8,
+                    }
+                }
+                line_buf.clear()
+                pos = nl + 1
+            } else {
+                let seg_len = chunk.len() - pos
+                let buf_len = line_buf.len()
+                let fits = buf_len <= limit && seg_len <= limit - buf_len
+                let fits_trailing_cr = chunk[chunk.len() - 1] == '\r'
+                    && buf_len <= limit
+                    && seg_len - 1 == limit - buf_len
+                if fits || fits_trailing_cr {
+                    line_buf.push_bytes(chunk[pos..chunk.len()])
+                } else {
+                    line_buf.clear()
+                    discarding = true
+                }
+                pos = chunk.len()
+            }
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum WriteOutcome {
+    Ok
+    BrokenPipe
+    IoErr
+}
+
+priv fn dispatch_raw_line(
+    raw: [u8],
+    mut write_buf: std.bytes.Bytes,
+) -> WriteOutcome needs { std.sys.Stdio, McpHandler } {
+    let line_str = try {
+        std.text.from_utf8_slice(raw)?
+    } catch {
+        std.Malformed { .. } => {
+            let err_reply = format_error_reply(.Null, McpError.parse_error("invalid UTF-8 in JSON-RPC request"))
+            return write_jsonrpc_line(err_reply, mut write_buf)
+        }
+    }
+    match handle_line(line_str) {
+        .Some(reply) => write_jsonrpc_line(reply, mut write_buf),
+        .None => .Ok,
+    }
+}
+
+priv fn write_jsonrpc_line(
+    reply: str,
+    mut write_buf: std.bytes.Bytes,
+) -> WriteOutcome needs { std.sys.Stdio } {
+    write_buf.clear()
+    write_buf.reserve(reply.len() + 1)
+    let raw: [u8] = reply
+    if std.bytes.find_byte2(raw, 0, raw.len(), '\r', '\n') < raw.len() {
+        let fallback = format_error_reply(.Null, McpError.internal_error("outbound frame contained newline"))
+        write_buf.push_str(fallback)
+    } else {
+        write_buf.push_bytes(raw)
+    }
+    write_buf.push_byte('\n')
+    try {
+        std.sys.Stdio.write_out(write_buf.view_of())?
+        .Ok
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .BrokenPipe {
+                .BrokenPipe
+            } else {
+                .IoErr
+            }
+        }
+    }
+}
+
+priv fn is_ascii_blank_bytes(bytes: [u8]) -> bool {
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b != ' ' && b != '\t' && b != '\r' {
+            return false
+        }
+    }
+    true
+}

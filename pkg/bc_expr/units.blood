@@ -1,0 +1,687 @@
+/// Dimensional unit algebra and canonical CAD quantity representation.
+///
+/// Canonical internal units match SolidCraft:
+/// - `Scalar`: dimensionless
+/// - `Length`: millimeters (`mm`)
+/// - `Angle`: radians (`rad`)
+/// - `Area`: square millimeters (`mm^2`)
+/// - `Volume`: cubic millimeters (`mm^3`)
+/// - `Mass`: grams (`g`)
+/// - `Time`: seconds (`s`)
+/// - `Force`: Newtons (`N`)
+/// - `Pressure`: Megapascals (`MPa` = `N / mm^2`)
+namespace bc_expr
+
+/// Physical dimension tag of a parametric quantity.
+@derive(Copy, Eq, Show)
+pub enum UnitDim {
+    Scalar
+    Length
+    Angle
+    Area
+    Volume
+    Mass
+    Time
+    Force
+    Pressure
+}
+
+/// Supported display/input length units.
+@derive(Copy, Eq, Show)
+pub enum LengthUnit {
+    Mm
+    Cm
+    M
+    Um
+    In
+    Ft
+    Mil
+}
+
+/// Supported display/input angle units.
+@derive(Copy, Eq, Show)
+pub enum AngleUnit {
+    Deg
+    Rad
+    Turn
+}
+
+/// Supported display/input mass units.
+@derive(Copy, Eq, Show)
+pub enum MassUnit {
+    G
+    Kg
+    Mg
+    Lb
+    Oz
+}
+
+/// Parsed unit specification: canonical scale factor and physical dimension.
+@derive(Copy, Eq, Show)
+pub struct UnitSpec {
+    pub factor: f64
+    pub dim: UnitDim
+}
+
+/// A scalar floating-point value stored in canonical internal units with its physical dimension.
+@derive(Copy, Eq, Show)
+pub struct Quantity {
+    pub value: f64
+    pub dim: UnitDim
+}
+
+priv const DEG_TO_RAD: f64 = std.f64.PI / 180.0
+priv const RAD_TO_DEG: f64 = 180.0 / std.f64.PI
+priv const GRAD_TO_RAD: f64 = std.f64.PI / 200.0
+
+/// Returns the canonical internal unit suffix for a dimension.
+pub fn UnitDim.canonical_unit(d: UnitDim) -> str {
+    match d {
+        .Scalar => ""
+        .Length => "mm"
+        .Angle => "rad"
+        .Area => "mm2"
+        .Volume => "mm3"
+        .Mass => "g"
+        .Time => "s"
+        .Force => "N"
+        .Pressure => "MPa"
+    }
+}
+
+/// Returns the default human-readable display unit for a dimension.
+pub fn UnitDim.default_display_unit(d: UnitDim) -> str {
+    match d {
+        .Scalar => ""
+        .Length => "mm"
+        .Angle => "deg"
+        .Area => "mm2"
+        .Volume => "mm3"
+        .Mass => "g"
+        .Time => "s"
+        .Force => "N"
+        .Pressure => "MPa"
+    }
+}
+
+/// Returns a readable lowercase name for a dimension, suitable for error messages.
+pub fn UnitDim.label(d: UnitDim) -> str {
+    match d {
+        .Scalar => "scalar"
+        .Length => "length"
+        .Angle => "angle"
+        .Area => "area"
+        .Volume => "volume"
+        .Mass => "mass"
+        .Time => "time"
+        .Force => "force"
+        .Pressure => "pressure"
+    }
+}
+
+/// Returns the conversion factor from `u` to canonical millimeters.
+pub fn LengthUnit.to_mm_factor(u: LengthUnit) -> f64 {
+    match u {
+        .Mm => 1.0
+        .Cm => 10.0
+        .M => 1000.0
+        .Um => 0.001
+        .In => 25.4
+        .Ft => 304.8
+        .Mil => 0.0254
+    }
+}
+
+/// Returns the canonical display suffix for `u`.
+pub fn LengthUnit.symbol(u: LengthUnit) -> str {
+    match u {
+        .Mm => "mm"
+        .Cm => "cm"
+        .M => "m"
+        .Um => "um"
+        .In => "in"
+        .Ft => "ft"
+        .Mil => "mil"
+    }
+}
+
+/// Parses a length unit suffix into a `LengthUnit`.
+pub fn LengthUnit.from_str(s: str) -> Option<LengthUnit> {
+    let t: view str = s.trim_view()
+    match t {
+        "mm" => .Some(.Mm)
+        "cm" => .Some(.Cm)
+        "m" => .Some(.M)
+        "um" | "µm" | "μm" => .Some(.Um)
+        "in" | "inch" | "inches" | "\"" | "″" => .Some(.In)
+        "ft" | "foot" | "feet" | "'" | "′" => .Some(.Ft)
+        "mil" | "thou" => .Some(.Mil)
+        _ => .None
+    }
+}
+
+/// Returns the conversion factor from `u` to canonical radians.
+pub fn AngleUnit.to_rad_factor(u: AngleUnit) -> f64 {
+    match u {
+        .Deg => DEG_TO_RAD
+        .Rad => 1.0
+        .Turn => std.f64.TAU
+    }
+}
+
+/// Returns the canonical display suffix for `u`.
+pub fn AngleUnit.symbol(u: AngleUnit) -> str {
+    match u {
+        .Deg => "deg"
+        .Rad => "rad"
+        .Turn => "turn"
+    }
+}
+
+/// Parses an angle unit suffix into an `AngleUnit`.
+pub fn AngleUnit.from_str(s: str) -> Option<AngleUnit> {
+    let t: view str = s.trim_view()
+    match t {
+        "deg" | "°" | "degree" | "degrees" => .Some(.Deg)
+        "rad" | "radian" | "radians" => .Some(.Rad)
+        "turn" | "turns" | "rev" => .Some(.Turn)
+        _ => .None
+    }
+}
+
+/// Returns the conversion factor from `u` to canonical grams.
+pub fn MassUnit.to_g_factor(u: MassUnit) -> f64 {
+    match u {
+        .G => 1.0
+        .Kg => 1000.0
+        .Mg => 0.001
+        .Lb => 453.592_37
+        .Oz => 28.349_523_125
+    }
+}
+
+/// Returns the canonical display suffix for `u`.
+pub fn MassUnit.symbol(u: MassUnit) -> str {
+    match u {
+        .G => "g"
+        .Kg => "kg"
+        .Mg => "mg"
+        .Lb => "lb"
+        .Oz => "oz"
+    }
+}
+
+/// Parses a mass unit suffix into a `MassUnit`.
+pub fn MassUnit.from_str(s: str) -> Option<MassUnit> {
+    let t: view str = s.trim_view()
+    match t {
+        "g" | "gram" | "grams" => .Some(.G)
+        "kg" | "kilogram" | "kilograms" => .Some(.Kg)
+        "mg" => .Some(.Mg)
+        "lb" | "lbs" => .Some(.Lb)
+        "oz" => .Some(.Oz)
+        _ => .None
+    }
+}
+
+/// Parses any supported unit suffix string into its canonical conversion factor and `UnitDim`.
+///
+/// Intentionally leaves `l`, `L`, and `t` unreserved because they are common CAD parameter names.
+pub fn parse_unit(suffix: str) -> Option<UnitSpec> {
+    let t: view str = suffix.trim_view()
+    match t {
+        // Length -> canonical mm
+        "mm" => .Some(UnitSpec { factor: 1.0, dim: .Length })
+        "cm" => .Some(UnitSpec { factor: 10.0, dim: .Length })
+        "m" => .Some(UnitSpec { factor: 1000.0, dim: .Length })
+        "km" => .Some(UnitSpec { factor: 1_000_000.0, dim: .Length })
+        "um" | "µm" | "μm" => .Some(UnitSpec { factor: 0.001, dim: .Length })
+        "nm" => .Some(UnitSpec { factor: 1.0e-6, dim: .Length })
+        "in" | "inch" | "inches" | "\"" | "″" => .Some(UnitSpec { factor: 25.4, dim: .Length })
+        "ft" | "foot" | "feet" | "'" | "′" => .Some(UnitSpec { factor: 304.8, dim: .Length })
+        "yd" => .Some(UnitSpec { factor: 914.4, dim: .Length })
+        "mil" | "thou" => .Some(UnitSpec { factor: 0.0254, dim: .Length })
+
+        // Angle -> canonical rad
+        "rad" | "radian" | "radians" => .Some(UnitSpec { factor: 1.0, dim: .Angle })
+        "deg" | "°" | "degree" | "degrees" => .Some(UnitSpec { factor: DEG_TO_RAD, dim: .Angle })
+        "turn" | "turns" | "rev" => .Some(UnitSpec { factor: std.f64.TAU, dim: .Angle })
+        "grad" => .Some(UnitSpec { factor: GRAD_TO_RAD, dim: .Angle })
+
+        // Area -> canonical mm^2
+        "mm2" | "mm²" => .Some(UnitSpec { factor: 1.0, dim: .Area })
+        "cm2" | "cm²" => .Some(UnitSpec { factor: 100.0, dim: .Area })
+        "m2" | "m²" => .Some(UnitSpec { factor: 1_000_000.0, dim: .Area })
+        "in2" | "in²" => .Some(UnitSpec { factor: 645.16, dim: .Area })
+        "ft2" | "ft²" => .Some(UnitSpec { factor: 92_903.04, dim: .Area })
+
+        // Volume -> canonical mm^3
+        "mm3" | "mm³" => .Some(UnitSpec { factor: 1.0, dim: .Volume })
+        "cm3" | "cm³" | "cc" | "ml" | "mL" => .Some(UnitSpec { factor: 1000.0, dim: .Volume })
+        "m3" | "m³" => .Some(UnitSpec { factor: 1_000_000_000.0, dim: .Volume })
+        "in3" | "in³" => .Some(UnitSpec { factor: 16_387.064, dim: .Volume })
+        "ft3" | "ft³" => .Some(UnitSpec { factor: 28_316_846.592, dim: .Volume })
+        "liter" | "liters" => .Some(UnitSpec { factor: 1_000_000.0, dim: .Volume })
+
+        // Mass -> canonical g
+        "g" | "gram" | "grams" => .Some(UnitSpec { factor: 1.0, dim: .Mass })
+        "kg" | "kilogram" | "kilograms" => .Some(UnitSpec { factor: 1000.0, dim: .Mass })
+        "mg" => .Some(UnitSpec { factor: 0.001, dim: .Mass })
+        "ug" | "µg" | "μg" => .Some(UnitSpec { factor: 1.0e-6, dim: .Mass })
+        "lb" | "lbs" => .Some(UnitSpec { factor: 453.592_37, dim: .Mass })
+        "oz" => .Some(UnitSpec { factor: 28.349_523_125, dim: .Mass })
+        "tonne" => .Some(UnitSpec { factor: 1_000_000.0, dim: .Mass })
+
+        // Time -> canonical s
+        "s" | "sec" | "secs" => .Some(UnitSpec { factor: 1.0, dim: .Time })
+        "ms" => .Some(UnitSpec { factor: 0.001, dim: .Time })
+        "us" | "µs" | "μs" => .Some(UnitSpec { factor: 1.0e-6, dim: .Time })
+        "ns" => .Some(UnitSpec { factor: 1.0e-9, dim: .Time })
+        "min" | "mins" => .Some(UnitSpec { factor: 60.0, dim: .Time })
+        "hr" | "hrs" | "hour" | "hours" => .Some(UnitSpec { factor: 3600.0, dim: .Time })
+
+        // Force -> canonical N
+        "N" => .Some(UnitSpec { factor: 1.0, dim: .Force })
+        "kN" => .Some(UnitSpec { factor: 1000.0, dim: .Force })
+        "mN" => .Some(UnitSpec { factor: 0.001, dim: .Force })
+        "lbf" => .Some(UnitSpec { factor: 4.448_221_615_260_5, dim: .Force })
+        "kgf" => .Some(UnitSpec { factor: 9.806_65, dim: .Force })
+
+        // Pressure -> canonical MPa (= N / mm^2)
+        "MPa" => .Some(UnitSpec { factor: 1.0, dim: .Pressure })
+        "Pa" => .Some(UnitSpec { factor: 1.0e-6, dim: .Pressure })
+        "kPa" => .Some(UnitSpec { factor: 0.001, dim: .Pressure })
+        "GPa" => .Some(UnitSpec { factor: 1000.0, dim: .Pressure })
+        "bar" => .Some(UnitSpec { factor: 0.1, dim: .Pressure })
+        "psi" => .Some(UnitSpec { factor: 0.006_894_757_293_168_361, dim: .Pressure })
+        "ksi" => .Some(UnitSpec { factor: 6.894_757_293_168_361, dim: .Pressure })
+        "atm" => .Some(UnitSpec { factor: 0.101_325, dim: .Pressure })
+
+        _ => .None
+    }
+}
+
+/// Dimensional product rule: returns the resulting `UnitDim` when multiplying `a * b`.
+pub fn dim_mul(a: UnitDim, b: UnitDim) -> Option<UnitDim> {
+    if a == .Scalar { return .Some(b) }
+    if b == .Scalar { return .Some(a) }
+    match (a, b) {
+        (.Length, .Length) => .Some(.Area)
+        (.Length, .Area) | (.Area, .Length) => .Some(.Volume)
+        (.Pressure, .Area) | (.Area, .Pressure) => .Some(.Force)
+        _ => .None
+    }
+}
+
+/// Dimensional quotient rule: returns the resulting `UnitDim` when dividing `a / b`.
+pub fn dim_div(a: UnitDim, b: UnitDim) -> Option<UnitDim> {
+    if b == .Scalar { return .Some(a) }
+    if a == b { return .Some(.Scalar) }
+    match (a, b) {
+        (.Area, .Length) => .Some(.Length)
+        (.Volume, .Length) => .Some(.Area)
+        (.Volume, .Area) => .Some(.Length)
+        (.Force, .Area) => .Some(.Pressure)
+        (.Force, .Pressure) => .Some(.Area)
+        _ => .None
+    }
+}
+
+/// Dimensional exponentiation rule: returns the resulting `UnitDim` for `base ^ exp`.
+pub fn dim_pow(base: UnitDim, exp: f64) -> Option<UnitDim> {
+    if !exp.is_finite() { return .None }
+    if base == .Scalar { return .Some(.Scalar) }
+    if (exp - 0.0).abs() <= 1.0e-12 { return .Some(.Scalar) }
+    if (exp - 1.0).abs() <= 1.0e-12 { return .Some(base) }
+    match base {
+        .Length => {
+            if (exp - 2.0).abs() <= 1.0e-12 { .Some(.Area) }
+            else if (exp - 3.0).abs() <= 1.0e-12 { .Some(.Volume) }
+            else { .None }
+        }
+        .Area => {
+            if (exp - 0.5).abs() <= 1.0e-12 { .Some(.Length) }
+            else if (exp - 1.5).abs() <= 1.0e-12 { .Some(.Volume) }
+            else { .None }
+        }
+        .Volume => {
+            if (exp - (1.0 / 3.0)).abs() <= 1.0e-12 { .Some(.Length) }
+            else if (exp - (2.0 / 3.0)).abs() <= 1.0e-12 { .Some(.Area) }
+            else { .None }
+        }
+        _ => .None
+    }
+}
+
+/// Dimensional square root rule.
+pub fn dim_sqrt(d: UnitDim) -> Option<UnitDim> {
+    match d {
+        .Scalar => .Some(.Scalar)
+        .Area => .Some(.Length)
+        _ => .None
+    }
+}
+
+/// Dimensional cube root rule.
+pub fn dim_cbrt(d: UnitDim) -> Option<UnitDim> {
+    match d {
+        .Scalar => .Some(.Scalar)
+        .Volume => .Some(.Length)
+        _ => .None
+    }
+}
+
+/// Constructs a dimensionless scalar quantity.
+pub fn Quantity.scalar(v: f64) -> Quantity {
+    Quantity { value: v, dim: .Scalar }
+}
+
+/// Constructs a length quantity in canonical millimeters.
+pub fn Quantity.length_mm(mm: f64) -> Quantity {
+    Quantity { value: mm, dim: .Length }
+}
+
+/// Constructs a length quantity from a value in `u`.
+pub fn Quantity.length(v: f64, u: LengthUnit) -> Quantity {
+    Quantity { value: v * u.to_mm_factor(), dim: .Length }
+}
+
+/// Constructs an angle quantity in canonical radians.
+pub fn Quantity.angle_rad(rad: f64) -> Quantity {
+    Quantity { value: rad, dim: .Angle }
+}
+
+/// Constructs an angle quantity from a value in `u`.
+pub fn Quantity.angle(v: f64, u: AngleUnit) -> Quantity {
+    Quantity { value: v * u.to_rad_factor(), dim: .Angle }
+}
+
+/// Constructs an area quantity in canonical `mm^2`.
+pub fn Quantity.area_mm2(mm2: f64) -> Quantity {
+    Quantity { value: mm2, dim: .Area }
+}
+
+/// Constructs a volume quantity in canonical `mm^3`.
+pub fn Quantity.volume_mm3(mm3: f64) -> Quantity {
+    Quantity { value: mm3, dim: .Volume }
+}
+
+/// Constructs a mass quantity in canonical grams.
+pub fn Quantity.mass_g(g: f64) -> Quantity {
+    Quantity { value: g, dim: .Mass }
+}
+
+/// Constructs a mass quantity from a value in `u`.
+pub fn Quantity.mass(v: f64, u: MassUnit) -> Quantity {
+    Quantity { value: v * u.to_g_factor(), dim: .Mass }
+}
+
+/// Constructs a time quantity in canonical seconds.
+pub fn Quantity.time_s(s: f64) -> Quantity {
+    Quantity { value: s, dim: .Time }
+}
+
+/// Constructs a force quantity in canonical Newtons.
+pub fn Quantity.force_n(n: f64) -> Quantity {
+    Quantity { value: n, dim: .Force }
+}
+
+/// Constructs a pressure quantity in canonical Megapascals.
+pub fn Quantity.pressure_mpa(mpa: f64) -> Quantity {
+    Quantity { value: mpa, dim: .Pressure }
+}
+
+/// Constructs a quantity from a numeric value and unit suffix string (empty string yields `Scalar`).
+pub fn Quantity.from_unit(v: f64, suffix: str) -> Quantity fails { ExprError } {
+    let t: view str = suffix.trim_view()
+    if t.is_empty() {
+        return Quantity { value: v, dim: .Scalar }
+    }
+    let .Some(spec) = parse_unit(suffix) else {
+        fail ExprError { message: "unknown unit `$suffix`", offset: 0 }
+    }
+    let scaled: f64 = v * spec.factor
+    if !scaled.is_finite() {
+        fail ExprError { message: "quantity value is not finite", offset: 0 }
+    }
+    Quantity { value: scaled, dim: spec.dim }
+}
+
+/// Converts `q` into the numeric value expressed in `suffix`.
+pub fn Quantity.in_unit(q: Quantity, suffix: str) -> f64 fails { ExprError } {
+    let t: view str = suffix.trim_view()
+    if t.is_empty() {
+        if q.dim != .Scalar {
+            fail ExprError {
+                message: "cannot convert ${q.dim.label()} to scalar",
+                offset: 0
+            }
+        }
+        return q.value
+    }
+    let .Some(spec) = parse_unit(suffix) else {
+        fail ExprError { message: "unknown unit `$suffix`", offset: 0 }
+    }
+    if q.dim != spec.dim {
+        fail ExprError {
+            message: "cannot convert ${q.dim.label()} to unit `$suffix` (${spec.dim.label()})",
+            offset: 0
+        }
+    }
+    q.value / spec.factor
+}
+
+/// Converts a length quantity into `u`.
+pub fn Quantity.in_length(q: Quantity, u: LengthUnit) -> f64 fails { ExprError } {
+    if q.dim != .Length {
+        fail ExprError { message: "expected length, got ${q.dim.label()}", offset: 0 }
+    }
+    q.value / u.to_mm_factor()
+}
+
+/// Converts an angle quantity into `u`.
+pub fn Quantity.in_angle(q: Quantity, u: AngleUnit) -> f64 fails { ExprError } {
+    if q.dim != .Angle {
+        fail ExprError { message: "expected angle, got ${q.dim.label()}", offset: 0 }
+    }
+    q.value / u.to_rad_factor()
+}
+
+/// Converts a mass quantity into `u`.
+pub fn Quantity.in_mass(q: Quantity, u: MassUnit) -> f64 fails { ExprError } {
+    if q.dim != .Mass {
+        fail ExprError { message: "expected mass, got ${q.dim.label()}", offset: 0 }
+    }
+    q.value / u.to_g_factor()
+}
+
+/// Negates `q`, preserving its dimension.
+pub fn Quantity.neg(q: Quantity) -> Quantity {
+    Quantity { value: 0.0 - q.value, dim: q.dim }
+}
+
+/// Adds two quantities of matching dimension.
+pub fn Quantity.add(a: Quantity, b: Quantity) -> Quantity fails { ExprError } {
+    quantity_add_at(a, b, 0)?
+}
+
+/// Subtracts two quantities of matching dimension.
+pub fn Quantity.sub(a: Quantity, b: Quantity) -> Quantity fails { ExprError } {
+    quantity_sub_at(a, b, 0)?
+}
+
+/// Multiplies two quantities using dimensional multiplication rules.
+pub fn Quantity.mul(a: Quantity, b: Quantity) -> Quantity fails { ExprError } {
+    quantity_mul_at(a, b, 0)?
+}
+
+/// Divides two quantities using dimensional division rules.
+pub fn Quantity.div(a: Quantity, b: Quantity) -> Quantity fails { ExprError } {
+    quantity_div_at(a, b, 0)?
+}
+
+/// Computes Euclidean modulo of two quantities of matching dimension.
+pub fn Quantity.rem(a: Quantity, b: Quantity) -> Quantity fails { ExprError } {
+    quantity_rem_at(a, b, 0)?
+}
+
+/// Raises `base` to scalar power `exp` using dimensional power rules.
+pub fn Quantity.pow(base: Quantity, exp: Quantity) -> Quantity fails { ExprError } {
+    quantity_pow_at(base, exp, 0)?
+}
+
+priv fn quantity_add_at(a: Quantity, b: Quantity, offset: u64) -> Quantity fails { ExprError } {
+    if a.dim != b.dim {
+        fail ExprError {
+            message: "cannot add ${a.dim.label()} and ${b.dim.label()}",
+            offset: offset
+        }
+    }
+    let v: f64 = a.value + b.value
+    if !v.is_finite() {
+        fail ExprError { message: "result is not a finite number", offset: offset }
+    }
+    Quantity { value: v, dim: a.dim }
+}
+
+priv fn quantity_sub_at(a: Quantity, b: Quantity, offset: u64) -> Quantity fails { ExprError } {
+    if a.dim != b.dim {
+        fail ExprError {
+            message: "cannot subtract ${b.dim.label()} from ${a.dim.label()}",
+            offset: offset
+        }
+    }
+    let v: f64 = a.value - b.value
+    if !v.is_finite() {
+        fail ExprError { message: "result is not a finite number", offset: offset }
+    }
+    Quantity { value: v, dim: a.dim }
+}
+
+priv fn quantity_mul_at(a: Quantity, b: Quantity, offset: u64) -> Quantity fails { ExprError } {
+    let .Some(d) = dim_mul(a.dim, b.dim) else {
+        fail ExprError {
+            message: "incompatible dimensions for multiplication: ${a.dim.label()} * ${b.dim.label()}",
+            offset: offset
+        }
+    }
+    let v: f64 = a.value * b.value
+    if !v.is_finite() {
+        fail ExprError { message: "result is not a finite number", offset: offset }
+    }
+    Quantity { value: v, dim: d }
+}
+
+priv fn quantity_div_at(a: Quantity, b: Quantity, offset: u64) -> Quantity fails { ExprError } {
+    if b.value == 0.0 {
+        fail ExprError { message: "division by zero", offset: offset }
+    }
+    let .Some(d) = dim_div(a.dim, b.dim) else {
+        fail ExprError {
+            message: "incompatible dimensions for division: ${a.dim.label()} / ${b.dim.label()}",
+            offset: offset
+        }
+    }
+    let v: f64 = a.value / b.value
+    if !v.is_finite() {
+        fail ExprError { message: "result is not a finite number", offset: offset }
+    }
+    Quantity { value: v, dim: d }
+}
+
+priv fn quantity_rem_at(a: Quantity, b: Quantity, offset: u64) -> Quantity fails { ExprError } {
+    if a.dim != b.dim {
+        fail ExprError {
+            message: "cannot take ${a.dim.label()} modulo ${b.dim.label()}",
+            offset: offset
+        }
+    }
+    if b.value == 0.0 {
+        fail ExprError { message: "modulo by zero", offset: offset }
+    }
+    // Unit conversions can leave quotients an ulp off an exact integer (e.g. `3 in % 1 in`).
+    let q: f64 = a.value / b.value
+    let nearest: f64 = q.round()
+    if nearest != 0.0 && nearest.abs() < 1.0e12 && (q - nearest).abs() <= 4.0 * std.f64.EPSILON * nearest.abs() {
+        return Quantity { value: 0.0, dim: a.dim }
+    }
+    let v: f64 = a.value.rem_euclid(b.value)
+    if !v.is_finite() {
+        fail ExprError { message: "result is not a finite number", offset: offset }
+    }
+    Quantity { value: v, dim: a.dim }
+}
+
+priv fn quantity_pow_at(base: Quantity, exp: Quantity, offset: u64) -> Quantity fails { ExprError } {
+    if exp.dim != .Scalar {
+        fail ExprError {
+            message: "exponent must be a scalar, got ${exp.dim.label()}",
+            offset: offset
+        }
+    }
+    let .Some(d) = dim_pow(base.dim, exp.value) else {
+        fail ExprError {
+            message: "unsupported exponent ${exp.value} for ${base.dim.label()}",
+            offset: offset
+        }
+    }
+    let v: f64 = base.value.pow(exp.value)
+    if !v.is_finite() {
+        fail ExprError { message: "result is not a finite number", offset: offset }
+    }
+    Quantity { value: v, dim: d }
+}
+
+/// Formats `q` into a human-readable string in `display_unit` with up to `decimals` fractional digits
+/// (trailing fractional zeros trimmed).
+pub fn Quantity.format(q: Quantity, display_unit: str, decimals: u8) -> str fails { ExprError } {
+    let scaled: f64 = q.in_unit(display_unit)?
+    let unit_trimmed: view str = display_unit.trim_view()
+    format_scaled_with_unit(scaled, unit_trimmed, decimals)
+}
+
+/// Formats `q` in its dimension's default human display unit (`mm`, `deg`, `mm2`, `mm3`, `g`, `s`, `N`, `MPa`).
+pub fn Quantity.format_default(q: Quantity, decimals: u8) -> str {
+    let unit: str = q.dim.default_display_unit()
+    let scaled: f64 = match q.dim {
+        .Angle => q.value * RAD_TO_DEG
+        _ => q.value
+    }
+    format_scaled_with_unit(scaled, unit, decimals)
+}
+
+/// Formats a length quantity in `u`.
+pub fn Quantity.format_length(q: Quantity, u: LengthUnit, decimals: u8) -> str fails { ExprError } {
+    let scaled: f64 = q.in_length(u)?
+    format_scaled_with_unit(scaled, u.symbol(), decimals)
+}
+
+/// Formats an angle quantity in `u`.
+pub fn Quantity.format_angle(q: Quantity, u: AngleUnit, decimals: u8) -> str fails { ExprError } {
+    let scaled: f64 = q.in_angle(u)?
+    format_scaled_with_unit(scaled, u.symbol(), decimals)
+}
+
+/// Formats a mass quantity in `u`.
+pub fn Quantity.format_mass(q: Quantity, u: MassUnit, decimals: u8) -> str fails { ExprError } {
+    let scaled: f64 = q.in_mass(u)?
+    format_scaled_with_unit(scaled, u.symbol(), decimals)
+}
+
+priv fn format_scaled_with_unit(scaled: f64, unit: str, decimals: u8) -> str {
+    let dec: u8 = if decimals > 18 { 18 } else { decimals }
+    let cleaned: f64 = if scaled == 0.0 { 0.0 } else { scaled }
+    let out: str = ""
+    std.text.push_f64_trimmed(mut out, cleaned, dec)
+    // Normalize "-0" produced by rounding tiny negative values to zero.
+    let norm: str = if out == "-0" { "0" } else { out }
+    let res: str = norm
+    if !unit.is_empty() {
+        let attached: bool = unit == "°" || unit == "\"" || unit == "'" || unit == "″" || unit == "′"
+        if !attached {
+            res.push(" ")
+        }
+        res.push(unit)
+    }
+    res
+}

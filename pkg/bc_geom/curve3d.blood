@@ -1,0 +1,1046 @@
+/// 3D analytic curves (line, circle, arc, helix), 3D rational NURBS curves,
+/// global B-spline interpolation, unified `Curve3D`, and Bishop parallel-transport frames.
+namespace bc_geom
+
+/// Transforms a `bc_math.Plane` by a 4x4 affine matrix, returning `(new_plane, uniform_scale, is_uniform_ortho)`.
+priv fn transform_plane_info(pl: bc_math.Plane, m: bc_math.Mat4) -> (bc_math.Plane, f64, bool) {
+    let origin = m.transform_point(pl.origin)
+    let tx = m.transform_vector(pl.x_axis)
+    let ty = m.transform_vector(pl.y_axis)
+    let sx = tx.len()
+    let sy = ty.len()
+    let ux = tx.try_normalize() ?? bc_math.Vec3.unit_x()
+    let uy_raw = ty.try_normalize() ?? bc_math.Vec3.unit_y()
+    let ortho_err = std.f64.abs(ux.dot(uy_raw))
+    let is_uniform = std.f64.abs(sx - sy) <= 1.0e-7 * std.f64.max(1.0, std.f64.max(sx, sy))
+        && ortho_err <= 1.0e-7
+    let n = ux.cross(uy_raw).try_normalize() ?? m.transform_normal(pl.normal)
+    let uy = n.cross(ux).normalize()
+    let scale = 0.5 * (sx + sy)
+    (bc_math.Plane { origin, normal: n, x_axis: ux, y_axis: uy }, scale, is_uniform)
+}
+
+// ---------------------------------------------------------------------------
+// 3D Analytic Curves
+// ---------------------------------------------------------------------------
+
+/// 3D directed line segment parameterized on `t in [0, 1]`.
+@derive(Copy, Eq, Show)
+pub struct Line3 {
+    pub start: bc_math.Vec3
+    pub end: bc_math.Vec3
+}
+
+pub fn Line3.new(start: bc_math.Vec3, end: bc_math.Vec3) -> Line3 {
+    Line3 { start, end }
+}
+
+pub fn Line3.eval(l: Line3, t: f64) -> bc_math.Vec3 {
+    l.start.lerp(l.end, t)
+}
+
+pub fn Line3.deriv(l: Line3, _t: f64) -> bc_math.Vec3 {
+    l.end.sub(l.start)
+}
+
+pub fn Line3.tangent(l: Line3, _t: f64) -> bc_math.Vec3 {
+    l.end.sub(l.start).normalize()
+}
+
+pub fn Line3.length(l: Line3) -> f64 {
+    l.start.dist(l.end)
+}
+
+pub fn Line3.aabb(l: Line3) -> bc_math.Aabb3 {
+    bc_math.Aabb3.from_point(l.start).include_point(l.end)
+}
+
+pub fn Line3.closest_point(l: Line3, p: bc_math.Vec3) -> (f64, bc_math.Vec3, f64) {
+    let ab = l.end.sub(l.start)
+    let l2 = ab.len_sq()
+    if l2 <= bc_math.EPS * bc_math.EPS {
+        return (0.0, l.start, p.dist(l.start))
+    }
+    let t = bc_math.clamp_f64(p.sub(l.start).dot(ab) / l2, 0.0, 1.0)
+    let cp = l.eval(t)
+    (t, cp, p.dist(cp))
+}
+
+pub fn Line3.tessellate(l: Line3, _chord_tol: f64) -> Vec<bc_math.Vec3> {
+    [l.start, l.end]
+}
+
+pub fn Line3.transform(l: Line3, m: bc_math.Mat4) -> Line3 {
+    Line3 { start: m.transform_point(l.start), end: m.transform_point(l.end) }
+}
+
+/// 3D circle lying in `plane` parameterized on `t in [0, 1]` (`theta = t * TAU`).
+@derive(Eq)
+pub struct Circle3 {
+    pub plane: bc_math.Plane
+    pub radius: f64
+}
+
+pub fn Circle3.new(plane: bc_math.Plane, radius: f64) -> Circle3 {
+    Circle3 { plane, radius }
+}
+
+pub fn Circle3.eval(c: Circle3, t: f64) -> bc_math.Vec3 {
+    let (s, cs) = std.f64.sin_cos(t * std.f64.TAU)
+    c.plane.origin
+        .add(c.plane.x_axis.scale(c.radius * cs))
+        .add(c.plane.y_axis.scale(c.radius * s))
+}
+
+pub fn Circle3.deriv(c: Circle3, t: f64) -> bc_math.Vec3 {
+    let (s, cs) = std.f64.sin_cos(t * std.f64.TAU)
+    let k = c.radius * std.f64.TAU
+    c.plane.x_axis.scale(-k * s).add(c.plane.y_axis.scale(k * cs))
+}
+
+pub fn Circle3.tangent(c: Circle3, t: f64) -> bc_math.Vec3 {
+    c.deriv(t).normalize()
+}
+
+pub fn Circle3.length(c: Circle3) -> f64 {
+    std.f64.TAU * std.f64.abs(c.radius)
+}
+
+pub fn Circle3.aabb(c: Circle3) -> bc_math.Aabb3 {
+    let r = std.f64.abs(c.radius)
+    let ex = r * std.f64.hypot(c.plane.x_axis.x, c.plane.y_axis.x)
+    let ey = r * std.f64.hypot(c.plane.x_axis.y, c.plane.y_axis.y)
+    let ez = r * std.f64.hypot(c.plane.x_axis.z, c.plane.y_axis.z)
+    let ext = bc_math.Vec3.new(ex, ey, ez)
+    bc_math.Aabb3.from_min_max(c.plane.origin.sub(ext), c.plane.origin.add(ext))
+}
+
+pub fn Circle3.closest_point(c: Circle3, p: bc_math.Vec3) -> (f64, bc_math.Vec3, f64) {
+    let p2 = c.plane.project_to_2d(p)
+    let theta = if p2.len_sq() <= bc_math.EPS * bc_math.EPS { 0.0 } else { wrap_angle_tau(p2.angle()) }
+    let t = theta / std.f64.TAU
+    let cp = c.eval(t)
+    (t, cp, p.dist(cp))
+}
+
+pub fn Circle3.tessellate(c: Circle3, chord_tol: f64) -> Vec<bc_math.Vec3> {
+    let r = std.f64.abs(c.radius)
+    let tol = std.f64.max(chord_tol, 1.0e-7)
+    let segs: u64 = if r <= tol {
+        8
+    } else {
+        let ratio = bc_math.clamp_f64(1.0 - tol / r, -1.0, 1.0)
+        let dtheta = 2.0 * std.f64.acos(ratio)
+        let n_f = if dtheta > 1.0e-6 { std.f64.ceil(std.f64.TAU / dtheta) } else { 4096.0 }
+        bc_math.clamp_f64(n_f, 8.0, 4096.0).to_u64()
+    }
+    let pts = Vec.with_capacity<bc_math.Vec3>(segs + 1)
+    for i in 0..=segs {
+        pts.push(c.eval(i.to_f64() / segs.to_f64()))
+    }
+    pts
+}
+
+pub fn Circle3.transform(c: Circle3, m: bc_math.Mat4) -> Circle3 {
+    let (pl, sc, _) = transform_plane_info(c.plane, m)
+    Circle3 { plane: pl, radius: c.radius * sc }
+}
+
+/// 3D circular arc lying in `plane` parameterized on `t in [0, 1]` (`theta = start_angle + t * sweep_angle`).
+@derive(Eq)
+pub struct Arc3 {
+    pub plane: bc_math.Plane
+    pub radius: f64
+    pub start_angle: f64
+    pub sweep_angle: f64
+}
+
+pub fn Arc3.new(plane: bc_math.Plane, radius: f64, start_angle: f64, sweep_angle: f64) -> Arc3 {
+    Arc3 { plane, radius, start_angle, sweep_angle }
+}
+
+pub fn Arc3.eval(a: Arc3, t: f64) -> bc_math.Vec3 {
+    let theta = a.start_angle + t * a.sweep_angle
+    let (s, cs) = std.f64.sin_cos(theta)
+    a.plane.origin
+        .add(a.plane.x_axis.scale(a.radius * cs))
+        .add(a.plane.y_axis.scale(a.radius * s))
+}
+
+pub fn Arc3.deriv(a: Arc3, t: f64) -> bc_math.Vec3 {
+    let theta = a.start_angle + t * a.sweep_angle
+    let (s, cs) = std.f64.sin_cos(theta)
+    let k = a.radius * a.sweep_angle
+    a.plane.x_axis.scale(-k * s).add(a.plane.y_axis.scale(k * cs))
+}
+
+pub fn Arc3.tangent(a: Arc3, t: f64) -> bc_math.Vec3 {
+    a.deriv(t).normalize()
+}
+
+pub fn Arc3.length(a: Arc3) -> f64 {
+    std.f64.abs(a.radius * a.sweep_angle)
+}
+
+pub fn Arc3.aabb(a: Arc3) -> bc_math.Aabb3 {
+    let box3 = bc_math.Aabb3.from_point(a.eval(0.0)).include_point(a.eval(1.0))
+    let tx = std.f64.atan2(a.plane.y_axis.x, a.plane.x_axis.x)
+    let ty = std.f64.atan2(a.plane.y_axis.y, a.plane.x_axis.y)
+    let tz = std.f64.atan2(a.plane.y_axis.z, a.plane.x_axis.z)
+    let cands: [f64; 6] = [
+        tx, tx + std.f64.PI,
+        ty, ty + std.f64.PI,
+        tz, tz + std.f64.PI,
+    ]
+    for i in 0..6u64 {
+        if angle_in_sweep(cands[i], a.start_angle, a.sweep_angle) is .Some(t) {
+            box3 = box3.include_point(a.eval(t))
+        }
+    }
+    box3
+}
+
+pub fn Arc3.closest_point(a: Arc3, p: bc_math.Vec3) -> (f64, bc_math.Vec3, f64) {
+    let p0 = a.eval(0.0)
+    let p1 = a.eval(1.0)
+    let best_t: f64 = 0.0
+    let best_p = p0
+    let best_d = p.dist(p0)
+    let d1 = p.dist(p1)
+    if d1 < best_d {
+        best_t = 1.0
+        best_p = p1
+        best_d = d1
+    }
+    let p2 = a.plane.project_to_2d(p)
+    if p2.len_sq() > bc_math.EPS * bc_math.EPS {
+        if angle_in_sweep(p2.angle(), a.start_angle, a.sweep_angle) is .Some(t) {
+            let q = a.eval(t)
+            let dq = p.dist(q)
+            if dq < best_d {
+                best_t = t
+                best_p = q
+                best_d = dq
+            }
+        }
+    }
+    (best_t, best_p, best_d)
+}
+
+pub fn Arc3.tessellate(a: Arc3, chord_tol: f64) -> Vec<bc_math.Vec3> {
+    let r = std.f64.abs(a.radius)
+    let tol = std.f64.max(chord_tol, 1.0e-7)
+    let abs_sweep = std.f64.abs(a.sweep_angle)
+    let segs: u64 = if r <= tol || abs_sweep <= bc_math.EPS {
+        2
+    } else {
+        let ratio = bc_math.clamp_f64(1.0 - tol / r, -1.0, 1.0)
+        let dtheta = 2.0 * std.f64.acos(ratio)
+        let n_f = if dtheta > 1.0e-6 { std.f64.ceil(abs_sweep / dtheta) } else { 4096.0 }
+        bc_math.clamp_f64(n_f, 2.0, 4096.0).to_u64()
+    }
+    let pts = Vec.with_capacity<bc_math.Vec3>(segs + 1)
+    for i in 0..=segs {
+        pts.push(a.eval(i.to_f64() / segs.to_f64()))
+    }
+    pts
+}
+
+pub fn Arc3.transform(a: Arc3, m: bc_math.Mat4) -> Arc3 {
+    let (pl, sc, _) = transform_plane_info(a.plane, m)
+    Arc3 { plane: pl, radius: a.radius * sc, start_angle: a.start_angle, sweep_angle: a.sweep_angle }
+}
+
+/// 3D helix (with optional conical taper `taper_rad`) parameterized on `t in [0, 1]`.
+@derive(Eq)
+pub struct Helix3 {
+    pub plane: bc_math.Plane
+    pub radius: f64
+    pub pitch: f64
+    pub turns: f64
+    pub taper_rad: f64
+}
+
+pub fn Helix3.new(
+    plane: bc_math.Plane,
+    radius: f64,
+    pitch: f64,
+    turns: f64,
+    taper_rad: f64,
+) -> Helix3 {
+    Helix3 { plane, radius, pitch, turns, taper_rad }
+}
+
+pub fn Helix3.eval(h: Helix3, t: f64) -> bc_math.Vec3 {
+    let theta = t * h.turns * std.f64.TAU
+    let z = t * h.turns * h.pitch
+    let r = h.radius + z * std.f64.tan(h.taper_rad)
+    let (s, cs) = std.f64.sin_cos(theta)
+    h.plane.origin
+        .add(h.plane.x_axis.scale(r * cs))
+        .add(h.plane.y_axis.scale(r * s))
+        .add(h.plane.normal.scale(z))
+}
+
+pub fn Helix3.deriv(h: Helix3, t: f64) -> bc_math.Vec3 {
+    let dtheta = h.turns * std.f64.TAU
+    let dz = h.turns * h.pitch
+    let dr = dz * std.f64.tan(h.taper_rad)
+    let theta = t * dtheta
+    let z = t * dz
+    let r = h.radius + z * std.f64.tan(h.taper_rad)
+    let (s, cs) = std.f64.sin_cos(theta)
+    let dx = dr * cs - r * s * dtheta
+    let dy = dr * s + r * cs * dtheta
+    h.plane.x_axis.scale(dx).add(h.plane.y_axis.scale(dy)).add(h.plane.normal.scale(dz))
+}
+
+pub fn Helix3.deriv2(h: Helix3, t: f64) -> bc_math.Vec3 {
+    let dtheta = h.turns * std.f64.TAU
+    let dz = h.turns * h.pitch
+    let dr = dz * std.f64.tan(h.taper_rad)
+    let theta = t * dtheta
+    let z = t * dz
+    let r = h.radius + z * std.f64.tan(h.taper_rad)
+    let (s, cs) = std.f64.sin_cos(theta)
+    let d2x = -2.0 * dr * s * dtheta - r * cs * dtheta * dtheta
+    let d2y = 2.0 * dr * cs * dtheta - r * s * dtheta * dtheta
+    h.plane.x_axis.scale(d2x).add(h.plane.y_axis.scale(d2y))
+}
+
+pub fn Helix3.tangent(h: Helix3, t: f64) -> bc_math.Vec3 {
+    h.deriv(t).normalize()
+}
+
+pub fn Helix3.length(h: Helix3) -> f64 {
+    if std.f64.abs(h.taper_rad) <= 1.0e-12 {
+        let circ = std.f64.TAU * h.radius
+        return std.f64.abs(h.turns) * std.f64.hypot(circ, h.pitch)
+    }
+    let nodes = gl5_nodes()
+    let weights = gl5_weights()
+    let segs: u64 = bc_math.clamp_f64(std.f64.ceil(std.f64.abs(h.turns) * 8.0), 8.0, 512.0).to_u64()
+    let step = 1.0 / segs.to_f64()
+    let total: f64 = 0.0
+    for i in 0..segs {
+        let mid = (i.to_f64() + 0.5) * step
+        let half = 0.5 * step
+        let seg_sum: f64 = 0.0
+        for k in 0..5u64 {
+            seg_sum += weights[k] * h.deriv(mid + half * nodes[k]).len()
+        }
+        total += half * seg_sum
+    }
+    total
+}
+
+pub fn Helix3.aabb(h: Helix3) -> bc_math.Aabb3 {
+    let pts = h.tessellate(std.f64.max(std.f64.abs(h.radius) * 1.0e-3, 1.0e-4))
+    let box3 = bc_math.Aabb3.empty()
+    for i in 0..pts.len() {
+        box3 = box3.include_point(pts[i])
+    }
+    box3
+}
+
+pub fn Helix3.closest_point(h: Helix3, p: bc_math.Vec3) -> (f64, bc_math.Vec3, f64) {
+    let samples: u64 = bc_math.clamp_f64(std.f64.ceil(std.f64.abs(h.turns) * 32.0), 32.0, 2048.0).to_u64()
+    let best_t = 0.0
+    let best_p = h.eval(0.0)
+    let best_d2 = p.dist_sq(best_p)
+    for i in 1..=samples {
+        let t = i.to_f64() / samples.to_f64()
+        let q = h.eval(t)
+        let d2 = p.dist_sq(q)
+        if d2 < best_d2 {
+            best_d2 = d2
+            best_t = t
+            best_p = q
+        }
+    }
+    let t = best_t
+    for _ in 0..24u64 {
+        let q = h.eval(t)
+        let d1 = h.deriv(t)
+        let d2 = h.deriv2(t)
+        let diff = q.sub(p)
+        let f = diff.dot(d1)
+        let abs_f = std.f64.abs(f)
+        if abs_f <= 1.0e-13 { break }
+        let df_raw = d1.len_sq() + diff.dot(d2)
+        let df = if df_raw > 1.0e-12 { df_raw } else { std.f64.max(d1.len_sq(), 1.0e-12) }
+        let step = f / df
+        let alpha = 1.0
+        let improved = for _ in 0..6u64 {
+            let t_new = bc_math.clamp_f64(t - alpha * step, 0.0, 1.0)
+            let q_new = h.eval(t_new)
+            let d2_new = p.dist_sq(q_new)
+            let f_new = std.f64.abs(q_new.sub(p).dot(h.deriv(t_new)))
+            let slack = 1.0e-11 * (1.0 + best_d2)
+            if d2_new < best_d2 || (d2_new <= best_d2 + slack && f_new < abs_f) {
+                best_d2 = std.f64.min(best_d2, d2_new)
+                best_t = t_new
+                best_p = q_new
+                t = t_new
+                break true
+            }
+            alpha *= 0.5
+        } else {
+            false
+        }
+        if !improved || std.f64.abs(step) <= 1.0e-13 { break }
+    }
+    (best_t, best_p, std.f64.sqrt(best_d2))
+}
+
+pub fn Helix3.tessellate(h: Helix3, chord_tol: f64) -> Vec<bc_math.Vec3> {
+    let tol = std.f64.max(chord_tol, 1.0e-7)
+    let z_end = h.turns * h.pitch
+    let r_end = h.radius + z_end * std.f64.tan(h.taper_rad)
+    let r_max = std.f64.max(std.f64.abs(h.radius), std.f64.abs(r_end))
+    let total_angle = std.f64.abs(h.turns) * std.f64.TAU
+    let segs: u64 = if r_max <= tol || total_angle <= bc_math.EPS {
+        8
+    } else {
+        let ratio = bc_math.clamp_f64(1.0 - tol / r_max, -1.0, 1.0)
+        let dtheta = 2.0 * std.f64.acos(ratio)
+        let n_f = if dtheta > 1.0e-6 { std.f64.ceil(total_angle / dtheta) } else { 8192.0 }
+        bc_math.clamp_f64(n_f, 8.0, 8192.0).to_u64()
+    }
+    let pts = Vec.with_capacity<bc_math.Vec3>(segs + 1)
+    for i in 0..=segs {
+        pts.push(h.eval(i.to_f64() / segs.to_f64()))
+    }
+    pts
+}
+
+pub fn Helix3.transform(h: Helix3, m: bc_math.Mat4) -> Helix3 {
+    let (pl, sc, _) = transform_plane_info(h.plane, m)
+    let z_scale = m.transform_vector(h.plane.normal).len()
+    Helix3 {
+        plane: pl
+        radius: h.radius * sc
+        pitch: h.pitch * z_scale
+        turns: h.turns
+        taper_rad: h.taper_rad
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3D Rational NURBS Curve
+// ---------------------------------------------------------------------------
+
+/// 3D rational B-spline (NURBS) curve.
+pub struct NurbsCurve3 {
+    pub degree: u64
+    pub knots: Vec<f64>
+    pub ctrl: Vec<bc_math.Vec3>
+    pub weights: Vec<f64>
+}
+
+/// Generates a clamped uniform knot vector in `[0.0, 1.0]`.
+pub fn NurbsCurve3.clamped_uniform_knots(n_ctrl: u64, degree: u64) -> Vec<f64> {
+    nurbs_clamped_uniform_knots(n_ctrl, degree)
+}
+
+/// Builds an exact 9-control-point rational quadratic NURBS circle in 3D.
+pub fn NurbsCurve3.circle(plane: bc_math.Plane, radius: f64) -> NurbsCurve3 {
+    NurbsCurve3.ellipse(plane, radius, radius)
+}
+
+/// Builds an exact 9-control-point rational quadratic NURBS ellipse in 3D.
+pub fn NurbsCurve3.ellipse(plane: bc_math.Plane, rx: f64, ry: f64) -> NurbsCurve3 {
+    let w = std.f64.sqrt(0.5)
+    let o = plane.origin
+    let ex = plane.x_axis.scale(rx)
+    let ey = plane.y_axis.scale(ry)
+    NurbsCurve3 {
+        degree: 2
+        knots: [0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0]
+        ctrl: [
+            o.add(ex),
+            o.add(ex).add(ey),
+            o.add(ey),
+            o.sub(ex).add(ey),
+            o.sub(ex),
+            o.sub(ex).sub(ey),
+            o.sub(ey),
+            o.add(ex).sub(ey),
+            o.add(ex),
+        ]
+        weights: [1.0, w, 1.0, w, 1.0, w, 1.0, w, 1.0]
+    }
+}
+
+/// Global B-spline interpolation through `pts` (Piegl & Tiller Section 9.2.1).
+pub fn NurbsCurve3.from_points_fit(pts: [bc_math.Vec3], degree: u64) -> NurbsCurve3 fails { GeomError } {
+    let n = pts.len()
+    if n < 2 {
+        fail GeomError { message: "NurbsCurve3.from_points_fit requires at least 2 points" }
+    }
+    let p = if degree == 0 {
+        fail GeomError { message: "NurbsCurve3.from_points_fit degree must be >= 1" }
+    } else if degree >= n {
+        n - 1
+    } else {
+        degree
+    }
+
+    // Chord-length parameterization
+    let params = Vec.filled<f64>(n, 0.0)
+    let total_len: f64 = 0.0
+    for i in 1..n {
+        total_len += pts[i].dist(pts[i - 1])
+        params[i] = total_len
+    }
+    if total_len <= bc_math.EPS {
+        for i in 0..n {
+            params[i] = i.to_f64() / (n - 1).to_f64()
+        }
+    } else {
+        for i in 1..(n - 1) {
+            params[i] = params[i] / total_len
+        }
+        params[n - 1] = 1.0
+    }
+
+    // Knot vector by averaging (eq. 9.8)
+    let m = n + p + 1
+    let knots = Vec.filled<f64>(m, 0.0)
+    for i in 0..=p { knots[i] = 0.0 }
+    for i in n..m { knots[i] = 1.0 }
+    if n > p + 1 {
+        let interior = n - p - 1
+        for j in 1..=interior {
+            let sum: f64 = 0.0
+            for i in j..(j + p) {
+                sum += params[i]
+            }
+            knots[j + p] = sum / p.to_f64()
+        }
+    }
+
+    // Assemble collocation matrix A[k, i] = N_{i,p}(params[k])
+    let mat = bc_math.DenseMat.zeros(n, n)
+    let rhs_x = Vec.with_capacity<f64>(n)
+    let rhs_y = Vec.with_capacity<f64>(n)
+    let rhs_z = Vec.with_capacity<f64>(n)
+    for k in 0..n {
+        let u = params[k]
+        let span = nurbs_find_span(n, p, u, knots.view_of())
+        let basis = nurbs_basis_funs(span, u, p, knots.view_of())
+        for j in 0..=p {
+            let col = span - p + j
+            mat.set(k, col, basis[j])
+        }
+        rhs_x.push(pts[k].x)
+        rhs_y.push(pts[k].y)
+        rhs_z.push(pts[k].z)
+    }
+
+    let cx = try { bc_math.solve_lu(mat, rhs_x.view_of())? } catch {
+        bc_math.LinearError { message } => fail GeomError { message: message.clone() }
+    }
+    let cy = try { bc_math.solve_lu(mat, rhs_y.view_of())? } catch {
+        bc_math.LinearError { message } => fail GeomError { message: message.clone() }
+    }
+    let cz = try { bc_math.solve_lu(mat, rhs_z.view_of())? } catch {
+        bc_math.LinearError { message } => fail GeomError { message: message.clone() }
+    }
+
+    let ctrl = Vec.with_capacity<bc_math.Vec3>(n)
+    for i in 0..n {
+        ctrl.push(bc_math.Vec3.new(cx[i], cy[i], cz[i]))
+    }
+    let weights = Vec.filled<f64>(n, 1.0)
+    NurbsCurve3 { degree: p, knots, ctrl, weights }
+}
+
+pub fn NurbsCurve3.domain(c: NurbsCurve3) -> (f64, f64) {
+    nurbs_domain(c.ctrl.len(), c.degree, c.knots.view_of())
+}
+
+pub fn NurbsCurve3.find_span(c: NurbsCurve3, u: f64) -> u64 {
+    nurbs_find_span(c.ctrl.len(), c.degree, u, c.knots.view_of())
+}
+
+pub fn NurbsCurve3.basis_funs(c: NurbsCurve3, span: u64, u: f64) -> Vec<f64> {
+    nurbs_basis_funs(span, u, c.degree, c.knots.view_of())
+}
+
+pub fn NurbsCurve3.ders_basis_funs(c: NurbsCurve3, span: u64, u: f64, n_ders: u64) -> Vec<Vec<f64>> {
+    nurbs_ders_basis_funs(span, u, c.degree, n_ders, c.knots.view_of())
+}
+
+priv fn nurbs3_eval_ders(c: NurbsCurve3, t: f64, order: u64) -> (bc_math.Vec3, bc_math.Vec3, bc_math.Vec3) {
+    let n_ctrl = c.ctrl.len()
+    if n_ctrl == 0 || c.knots.len() < n_ctrl + c.degree + 1 {
+        return (bc_math.Vec3.zero(), bc_math.Vec3.zero(), bc_math.Vec3.zero())
+    }
+    let (u_min, u_max) = c.domain()
+    let u = bc_math.clamp_f64(t, u_min, u_max)
+    let span = nurbs_find_span(n_ctrl, c.degree, u, c.knots.view_of())
+    let ders = nurbs_ders_basis_funs(span, u, c.degree, order, c.knots.view_of())
+
+    let ax0: f64 = 0.0
+    let ay0: f64 = 0.0
+    let az0: f64 = 0.0
+    let w0: f64 = 0.0
+    let ax1: f64 = 0.0
+    let ay1: f64 = 0.0
+    let az1: f64 = 0.0
+    let w1: f64 = 0.0
+    let ax2: f64 = 0.0
+    let ay2: f64 = 0.0
+    let az2: f64 = 0.0
+    let w2: f64 = 0.0
+
+    for j in 0..=c.degree {
+        let idx = span - c.degree + j
+        let pt = c.ctrl[idx]
+        let wt = if idx < c.weights.len() { c.weights[idx] } else { 1.0 }
+        let b0 = ders[0][j] * wt
+        ax0 += b0 * pt.x
+        ay0 += b0 * pt.y
+        az0 += b0 * pt.z
+        w0 += b0
+        if order >= 1 {
+            let b1 = ders[1][j] * wt
+            ax1 += b1 * pt.x
+            ay1 += b1 * pt.y
+            az1 += b1 * pt.z
+            w1 += b1
+        }
+        if order >= 2 {
+            let b2 = ders[2][j] * wt
+            ax2 += b2 * pt.x
+            ay2 += b2 * pt.y
+            az2 += b2 * pt.z
+            w2 += b2
+        }
+    }
+
+    if std.f64.abs(w0) <= bc_math.EPS {
+        return (bc_math.Vec3.zero(), bc_math.Vec3.zero(), bc_math.Vec3.zero())
+    }
+    let inv_w = 1.0 / w0
+    let p = bc_math.Vec3.new(ax0 * inv_w, ay0 * inv_w, az0 * inv_w)
+    let d1 = if order >= 1 {
+        bc_math.Vec3.new(
+            (ax1 - w1 * p.x) * inv_w,
+            (ay1 - w1 * p.y) * inv_w,
+            (az1 - w1 * p.z) * inv_w,
+        )
+    } else {
+        bc_math.Vec3.zero()
+    }
+    let d2 = if order >= 2 {
+        bc_math.Vec3.new(
+            (ax2 - 2.0 * w1 * d1.x - w2 * p.x) * inv_w,
+            (ay2 - 2.0 * w1 * d1.y - w2 * p.y) * inv_w,
+            (az2 - 2.0 * w1 * d1.z - w2 * p.z) * inv_w,
+        )
+    } else {
+        bc_math.Vec3.zero()
+    }
+    (p, d1, d2)
+}
+
+pub fn NurbsCurve3.eval(c: NurbsCurve3, t: f64) -> bc_math.Vec3 {
+    let (p, _, _) = nurbs3_eval_ders(c, t, 0)
+    p
+}
+
+pub fn NurbsCurve3.deriv1(c: NurbsCurve3, t: f64) -> bc_math.Vec3 {
+    let (_, d1, _) = nurbs3_eval_ders(c, t, 1)
+    d1
+}
+
+pub fn NurbsCurve3.deriv2(c: NurbsCurve3, t: f64) -> bc_math.Vec3 {
+    let (_, _, d2) = nurbs3_eval_ders(c, t, 2)
+    d2
+}
+
+pub fn NurbsCurve3.tangent(c: NurbsCurve3, t: f64) -> bc_math.Vec3 {
+    c.deriv1(t).normalize()
+}
+
+/// Principal normal of a 3D NURBS curve (falls back to an orthogonal vector when curvature is zero).
+pub fn NurbsCurve3.normal(c: NurbsCurve3, t: f64) -> bc_math.Vec3 {
+    let (_, d1, d2) = nurbs3_eval_ders(c, t, 2)
+    let tang = d1.try_normalize() ?? bc_math.Vec3.unit_x()
+    let n_raw = d2.sub(tang.scale(d2.dot(tang)))
+    match n_raw.try_normalize() {
+        .Some(n) => n
+        .None => {
+            let (u, _) = tang.orthogonal_basis()
+            u
+        }
+    }
+}
+
+/// Unsigned 3D curvature `||d1 x d2|| / ||d1||^3`.
+pub fn NurbsCurve3.curvature(c: NurbsCurve3, t: f64) -> f64 {
+    let (_, d1, d2) = nurbs3_eval_ders(c, t, 2)
+    let speed = d1.len()
+    if speed <= bc_math.EPS { return 0.0 }
+    d1.cross(d2).len() / (speed * speed * speed)
+}
+
+/// Computes arc length via composite 5-point Gauss-Legendre quadrature over `samples` segments.
+pub fn NurbsCurve3.arc_length(c: NurbsCurve3, samples: u64) -> f64 {
+    let (u_min, u_max) = c.domain()
+    if u_max <= u_min + bc_math.EPS { return 0.0 }
+    let segs = if samples == 0 { 16 } else { samples }
+    let nodes = gl5_nodes()
+    let weights = gl5_weights()
+    let h = (u_max - u_min) / segs.to_f64()
+    let total: f64 = 0.0
+    for i in 0..segs {
+        let mid = u_min + (i.to_f64() + 0.5) * h
+        let half = 0.5 * h
+        let seg_sum: f64 = 0.0
+        for k in 0..5u64 {
+            seg_sum += weights[k] * c.deriv1(mid + half * nodes[k]).len()
+        }
+        total += half * seg_sum
+    }
+    total
+}
+
+/// Finds closest parameter `t` on the 3D NURBS curve to `p`.
+pub fn NurbsCurve3.closest_param(c: NurbsCurve3, p: bc_math.Vec3) -> f64 {
+    let (u_min, u_max) = c.domain()
+    if u_max <= u_min + bc_math.EPS { return u_min }
+    let n_ctrl = c.ctrl.len()
+    let samples = if n_ctrl * 6 > 32 { n_ctrl * 6 } else { 32 }
+    let best_t = u_min
+    let best_d2 = p.dist_sq(c.eval(u_min))
+    for i in 1..=samples {
+        let t = u_min + (u_max - u_min) * (i.to_f64() / samples.to_f64())
+        let d2 = p.dist_sq(c.eval(t))
+        if d2 < best_d2 {
+            best_d2 = d2
+            best_t = t
+        }
+    }
+    let t = best_t
+    for _ in 0..24u64 {
+        let (q, d1, d2) = nurbs3_eval_ders(c, t, 2)
+        let diff = q.sub(p)
+        let f = diff.dot(d1)
+        let abs_f = std.f64.abs(f)
+        if abs_f <= 1.0e-13 { break }
+        let df_raw = d1.len_sq() + diff.dot(d2)
+        let df = if df_raw > 1.0e-12 { df_raw } else { std.f64.max(d1.len_sq(), 1.0e-12) }
+        let step = f / df
+        let alpha = 1.0
+        let improved = for _ in 0..6u64 {
+            let t_cand = bc_math.clamp_f64(t - alpha * step, u_min, u_max)
+            let (q_cand, d1_cand, _) = nurbs3_eval_ders(c, t_cand, 1)
+            let d2_cand = p.dist_sq(q_cand)
+            let f_cand = std.f64.abs(q_cand.sub(p).dot(d1_cand))
+            let slack = 1.0e-11 * (1.0 + best_d2)
+            if d2_cand < best_d2 || (d2_cand <= best_d2 + slack && f_cand < abs_f) {
+                best_d2 = std.f64.min(best_d2, d2_cand)
+                best_t = t_cand
+                t = t_cand
+                break true
+            }
+            alpha *= 0.5
+        } else {
+            false
+        }
+        if !improved || std.f64.abs(step) <= 1.0e-13 { break }
+    }
+    best_t
+}
+
+/// Boehm single knot insertion (Piegl & Tiller A5.1) preserving exact 3D curve geometry.
+pub fn NurbsCurve3.knot_insert(c: NurbsCurve3, u: f64) -> NurbsCurve3 {
+    let n_ctrl = c.ctrl.len()
+    let p = c.degree
+    if n_ctrl == 0 || c.knots.len() < n_ctrl + p + 1 {
+        return c.clone()
+    }
+    let (u_min, u_max) = c.domain()
+    if u < u_min || u > u_max {
+        return c.clone()
+    }
+    let k = nurbs_find_span(n_ctrl, p, u, c.knots.view_of())
+
+    let new_knots = Vec.with_capacity<f64>(c.knots.len() + 1)
+    for i in 0..=k { new_knots.push(c.knots[i]) }
+    new_knots.push(u)
+    for i in (k + 1)..c.knots.len() { new_knots.push(c.knots[i]) }
+
+    let new_ctrl = Vec.with_capacity<bc_math.Vec3>(n_ctrl + 1)
+    let new_weights = Vec.with_capacity<f64>(n_ctrl + 1)
+    for i in 0..=n_ctrl {
+        if i <= k - p {
+            new_ctrl.push(c.ctrl[i])
+            let w = if i < c.weights.len() { c.weights[i] } else { 1.0 }
+            new_weights.push(w)
+        } else if i <= k {
+            let denom = c.knots[i + p] - c.knots[i]
+            let alpha = if std.f64.abs(denom) > 1.0e-15 { (u - c.knots[i]) / denom } else { 0.0 }
+            let wi = if i < c.weights.len() { c.weights[i] } else { 1.0 }
+            let wp = if (i - 1) < c.weights.len() { c.weights[i - 1] } else { 1.0 }
+            let pi = c.ctrl[i]
+            let pp = c.ctrl[i - 1]
+            let hw = alpha * wi + (1.0 - alpha) * wp
+            let hx = alpha * wi * pi.x + (1.0 - alpha) * wp * pp.x
+            let hy = alpha * wi * pi.y + (1.0 - alpha) * wp * pp.y
+            let hz = alpha * wi * pi.z + (1.0 - alpha) * wp * pp.z
+            let inv = if std.f64.abs(hw) > bc_math.EPS { 1.0 / hw } else { 1.0 }
+            new_ctrl.push(bc_math.Vec3.new(hx * inv, hy * inv, hz * inv))
+            new_weights.push(hw)
+        } else {
+            new_ctrl.push(c.ctrl[i - 1])
+            let w = if (i - 1) < c.weights.len() { c.weights[i - 1] } else { 1.0 }
+            new_weights.push(w)
+        }
+    }
+    NurbsCurve3 { degree: p, knots: new_knots, ctrl: new_ctrl, weights: new_weights }
+}
+
+/// Adaptive chord-tolerance tessellation of a 3D NURBS curve.
+pub fn NurbsCurve3.tessellate(c: NurbsCurve3, chord_tol: f64) -> Vec<bc_math.Vec3> {
+    let (u_min, u_max) = c.domain()
+    let tol = std.f64.max(chord_tol, 1.0e-7)
+    let out: Vec<bc_math.Vec3> = []
+    if c.ctrl.is_empty() { return out }
+    if u_max <= u_min + bc_math.EPS {
+        out.push(c.eval(u_min))
+        return out
+    }
+    let breaks: Vec<f64> = []
+    breaks.push(u_min)
+    for i in 0..c.knots.len() {
+        let k = c.knots[i]
+        if k > u_min + 1.0e-12 && k < u_max - 1.0e-12 {
+            if k > breaks[breaks.len() - 1] + 1.0e-12 {
+                breaks.push(k)
+            }
+        }
+    }
+    breaks.push(u_max)
+
+    let init_segs: Vec<(f64, f64)> = []
+    let sub: u64 = if c.degree >= 2 { 2 } else { 1 }
+    for b in 0..(breaks.len() - 1) {
+        let a0 = breaks[b]
+        let a1 = breaks[b + 1]
+        for s in 0..sub {
+            let t0 = a0 + (a1 - a0) * (s.to_f64() / sub.to_f64())
+            let t1 = a0 + (a1 - a0) * ((s + 1).to_f64() / sub.to_f64())
+            init_segs.push((t0, t1))
+        }
+    }
+
+    out.push(c.eval(u_min))
+    let stack: Vec<(f64, f64, u64)> = []
+    let idx = init_segs.len()
+    while idx > 0 {
+        idx -= 1
+        let (t0, t1) = init_segs[idx]
+        stack.push((t0, t1, 0))
+    }
+    while !stack.is_empty() {
+        let last = stack.len() - 1
+        let (t0, t1, depth) = stack[last]
+        stack.truncate(last)
+        let tm = 0.5 * (t0 + t1)
+        let p0 = c.eval(t0)
+        let pm = c.eval(tm)
+        let p1 = c.eval(t1)
+        let (err, _) = bc_math.point_segment_dist_3d(pm, p0, p1)
+        if err > tol && depth < 14 {
+            stack.push((tm, t1, depth + 1))
+            stack.push((t0, tm, depth + 1))
+        } else {
+            out.push(p1)
+        }
+    }
+    out
+}
+
+pub fn NurbsCurve3.aabb(c: NurbsCurve3) -> bc_math.Aabb3 {
+    let pts = c.tessellate(1.0e-3)
+    let box3 = bc_math.Aabb3.empty()
+    for i in 0..pts.len() {
+        box3 = box3.include_point(pts[i])
+    }
+    box3
+}
+
+pub fn NurbsCurve3.transform(c: NurbsCurve3, m: bc_math.Mat4) -> NurbsCurve3 {
+    let ctrl = Vec.with_capacity<bc_math.Vec3>(c.ctrl.len())
+    let weights = Vec.with_capacity<f64>(c.ctrl.len())
+    for i in 0..c.ctrl.len() {
+        let wi = if i < c.weights.len() { c.weights[i] } else { 1.0 }
+        let p = c.ctrl[i]
+        let hv = m.transform_vec4(bc_math.Vec4.new(p.x * wi, p.y * wi, p.z * wi, wi))
+        if std.f64.abs(hv.w) > bc_math.EPS {
+            ctrl.push(bc_math.Vec3.new(hv.x / hv.w, hv.y / hv.w, hv.z / hv.w))
+            weights.push(hv.w)
+        } else {
+            ctrl.push(m.transform_point(p))
+            weights.push(wi)
+        }
+    }
+    NurbsCurve3 { degree: c.degree, knots: c.knots.clone(), ctrl, weights }
+}
+
+// ---------------------------------------------------------------------------
+// Unified Curve3D Enum & Bishop Parallel-Transport Frames
+// ---------------------------------------------------------------------------
+
+/// Unified 3D curve representation.
+pub enum Curve3D {
+    Line(Line3)
+    Circle(Circle3)
+    Arc(Arc3)
+    Helix(Helix3)
+    Nurbs(NurbsCurve3)
+}
+
+pub fn Curve3D.domain(c: Curve3D) -> (f64, f64) {
+    match c {
+        .Line(_) => (0.0, 1.0)
+        .Circle(_) => (0.0, 1.0)
+        .Arc(_) => (0.0, 1.0)
+        .Helix(_) => (0.0, 1.0)
+        .Nurbs(n) => n.domain()
+    }
+}
+
+pub fn Curve3D.eval(c: Curve3D, t: f64) -> bc_math.Vec3 {
+    match c {
+        .Line(l) => l.eval(t)
+        .Circle(ci) => ci.eval(t)
+        .Arc(a) => a.eval(t)
+        .Helix(h) => h.eval(t)
+        .Nurbs(n) => n.eval(t)
+    }
+}
+
+pub fn Curve3D.deriv(c: Curve3D, t: f64) -> bc_math.Vec3 {
+    match c {
+        .Line(l) => l.deriv(t)
+        .Circle(ci) => ci.deriv(t)
+        .Arc(a) => a.deriv(t)
+        .Helix(h) => h.deriv(t)
+        .Nurbs(n) => n.deriv1(t)
+    }
+}
+
+pub fn Curve3D.tangent(c: Curve3D, t: f64) -> bc_math.Vec3 {
+    match c {
+        .Line(l) => l.tangent(t)
+        .Circle(ci) => ci.tangent(t)
+        .Arc(a) => a.tangent(t)
+        .Helix(h) => h.tangent(t)
+        .Nurbs(n) => n.tangent(t)
+    }
+}
+
+pub fn Curve3D.length(c: Curve3D) -> f64 {
+    match c {
+        .Line(l) => l.length()
+        .Circle(ci) => ci.length()
+        .Arc(a) => a.length()
+        .Helix(h) => h.length()
+        .Nurbs(n) => n.arc_length(32)
+    }
+}
+
+pub fn Curve3D.aabb(c: Curve3D) -> bc_math.Aabb3 {
+    match c {
+        .Line(l) => l.aabb()
+        .Circle(ci) => ci.aabb()
+        .Arc(a) => a.aabb()
+        .Helix(h) => h.aabb()
+        .Nurbs(n) => n.aabb()
+    }
+}
+
+pub fn Curve3D.tessellate(c: Curve3D, chord_tol: f64) -> Vec<bc_math.Vec3> {
+    match c {
+        .Line(l) => l.tessellate(chord_tol)
+        .Circle(ci) => ci.tessellate(chord_tol)
+        .Arc(a) => a.tessellate(chord_tol)
+        .Helix(h) => h.tessellate(chord_tol)
+        .Nurbs(n) => n.tessellate(chord_tol)
+    }
+}
+
+pub fn Curve3D.closest_point(c: Curve3D, p: bc_math.Vec3) -> (f64, bc_math.Vec3, f64) {
+    match c {
+        .Line(l) => l.closest_point(p)
+        .Circle(ci) => ci.closest_point(p)
+        .Arc(a) => a.closest_point(p)
+        .Helix(h) => h.closest_point(p)
+        .Nurbs(n) => {
+            let t = n.closest_param(p)
+            let q = n.eval(t)
+            (t, q, p.dist(q))
+        }
+    }
+}
+
+pub fn Curve3D.transform(c: Curve3D, m: bc_math.Mat4) -> Curve3D {
+    match c {
+        .Line(l) => .Line(l.transform(m))
+        .Circle(ci) => {
+            let (_, _, is_uni) = transform_plane_info(ci.plane, m)
+            if is_uni {
+                .Circle(ci.transform(m))
+            } else {
+                .Nurbs(NurbsCurve3.circle(ci.plane, ci.radius).transform(m))
+            }
+        }
+        .Arc(a) => .Arc(a.transform(m))
+        .Helix(h) => .Helix(h.transform(m))
+        .Nurbs(n) => .Nurbs(n.transform(m))
+    }
+}
+
+/// Computes rotation-minimizing parallel-transport (Bishop) frames along any `Curve3D`.
+/// Each returned `Plane` has `origin = c.eval(t_i)`, `normal = tangent(t_i)`, and smoothly
+/// transported right-handed orthonormal `(x_axis, y_axis)` axes.
+pub fn compute_frames(c: Curve3D, samples: u64) -> Vec<bc_math.Plane> {
+    let out: Vec<bc_math.Plane> = []
+    if samples == 0 { return out }
+    let (t_min, t_max) = c.domain()
+    let t0 = t_min
+    let p0 = c.eval(t0)
+    let tang0 = c.tangent(t0).try_normalize() ?? bc_math.Vec3.unit_z()
+    let (x0, y0) = tang0.orthogonal_basis()
+    out.push(bc_math.Plane { origin: p0, normal: tang0, x_axis: x0, y_axis: y0 })
+    if samples == 1 { return out }
+
+    let prev_t = tang0
+    let prev_x = x0
+    let denom = (samples - 1).to_f64()
+    for i in 1..samples {
+        let ti = t_min + (t_max - t_min) * (i.to_f64() / denom)
+        let pi = c.eval(ti)
+        let tang_i = c.tangent(ti).try_normalize() ?? prev_t
+        let q = bc_math.Quat.from_rotation_arc(prev_t, tang_i)
+        let rot_x = q.rotate_vec3(prev_x)
+        let orth_x = rot_x.sub(tang_i.scale(rot_x.dot(tang_i))).try_normalize()
+        let x_i = match orth_x {
+            .Some(v) => v
+            .None => {
+                let (fallback_x, _) = tang_i.orthogonal_basis()
+                fallback_x
+            }
+        }
+        let y_i = tang_i.cross(x_i).normalize()
+        out.push(bc_math.Plane { origin: pi, normal: tang_i, x_axis: x_i, y_axis: y_i })
+        prev_t = tang_i
+        prev_x = x_i
+    }
+    out
+}

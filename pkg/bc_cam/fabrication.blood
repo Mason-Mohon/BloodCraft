@@ -1,0 +1,121 @@
+namespace bc_cam
+
+/// Describes FDM 3D-printer geometry and manufacturability thresholds.
+@derive(Copy, Eq, Show)
+pub struct PrintSettings {
+    pub layer_height_mm: f64,
+    pub nozzle_mm: f64,
+    pub overhang_deg: f64,
+    pub min_wall_mm: f64,
+    pub build_x_mm: f64,
+    pub build_y_mm: f64,
+    pub build_z_mm: f64,
+}
+
+/// Holds design-for-manufacturability results for a 3D-printed part.
+pub struct DfmReport {
+    pub fits_build_volume: bool,
+    pub overhang_face_count: u64,
+    pub thin_wall_warnings: u64,
+    pub est_filament_grams: f64,
+    pub est_print_minutes: f64,
+    pub notes: Vec<str>,
+}
+
+priv const PLA_DENSITY_G_PER_MM3: f64 = 0.00124
+priv const NOMINAL_PRINT_SPEED_MM_SEC: f64 = 50.0
+priv const LAYER_OVERHEAD_SEC: f64 = 1.5
+
+/// Evaluates build volume fit, overhangs, thin walls, mass, and print duration.
+pub fn analyze_printability(
+    bbox_x: f64,
+    bbox_y: f64,
+    bbox_z: f64,
+    volume_mm3: f64,
+    face_normals_z: [f64],
+    min_wall_mm: f64,
+    settings: PrintSettings,
+) -> DfmReport {
+    let notes = Vec.with_capacity<str>(6)
+
+    let valid_dims = bbox_x >= 0.0 && bbox_y >= 0.0 && bbox_z >= 0.0
+    let fits_x = bbox_x <= settings.build_x_mm
+    let fits_y = bbox_y <= settings.build_y_mm
+    let fits_z = bbox_z <= settings.build_z_mm
+    let fits_build_volume = valid_dims && fits_x && fits_y && fits_z
+
+    if !fits_build_volume {
+        if !valid_dims {
+            notes.push("Bounding box dimensions must be non-negative.")
+        } else {
+            if !fits_x {
+                notes.push("Part X extent exceeds build volume.")
+            }
+            if !fits_y {
+                notes.push("Part Y extent exceeds build volume.")
+            }
+            if !fits_z {
+                notes.push("Part Z height exceeds build volume.")
+            }
+        }
+    }
+
+    let clamped_deg = std.f64.clamp(settings.overhang_deg, 0.0, 90.0)
+    let threshold = -std.f64.sin(clamped_deg * std.f64.PI / 180.0)
+    let overhang_face_count: u64 = 0
+    for i in 0..face_normals_z.len() {
+        let nz = face_normals_z[i]
+        if nz < threshold - 1.0e-9 {
+            overhang_face_count += 1
+        }
+    }
+    if overhang_face_count > 0 {
+        notes.push("Part contains unsupported overhang faces; enable supports or reorient.")
+    }
+
+    let thin_wall_warnings: u64 = 0
+    if settings.min_wall_mm > 0.0 && min_wall_mm < settings.min_wall_mm {
+        thin_wall_warnings += 1
+        notes.push("Minimum wall thickness is below the configured threshold.")
+    }
+    if settings.nozzle_mm > 0.0 && min_wall_mm < settings.nozzle_mm {
+        thin_wall_warnings += 1
+        notes.push("Minimum wall thickness is narrower than the nozzle diameter.")
+    }
+    if settings.nozzle_mm > 0.0 && settings.layer_height_mm > 0.8 * settings.nozzle_mm {
+        notes.push("Layer height exceeds 80 percent of the nozzle diameter.")
+    }
+
+    let safe_vol = std.f64.max(volume_mm3, 0.0)
+    let est_filament_grams = safe_vol * PLA_DENSITY_G_PER_MM3
+
+    let est_print_minutes = if safe_vol <= 0.0 {
+        0.0
+    } else {
+        let eff_nozzle = std.f64.max(settings.nozzle_mm, 0.2)
+        let eff_layer = std.f64.max(settings.layer_height_mm, 0.05)
+        let flow_mm3_sec = eff_nozzle * eff_layer * NOMINAL_PRINT_SPEED_MM_SEC
+        let extrude_sec = safe_vol / flow_mm3_sec
+        let layers = if bbox_z > 0.0 { std.f64.ceil(bbox_z / eff_layer) } else { 0.0 }
+        (extrude_sec + layers * LAYER_OVERHEAD_SEC) / 60.0
+    }
+
+    DfmReport {
+        fits_build_volume,
+        overhang_face_count,
+        thin_wall_warnings,
+        est_filament_grams,
+        est_print_minutes,
+        notes,
+    }
+}
+
+/// Returns standard desktop slicer preset names and CLI invocation templates.
+pub fn slicer_presets() -> Vec<(str, str)> {
+    let presets = Vec.with_capacity<(str, str)>(4)
+    presets.push(("PrusaSlicer", "prusa-slicer --export-gcode --layer-height 0.2"))
+    presets.push(("OrcaSlicer", "orca-slicer --slice 0 --export-3mf"))
+    presets.push(("Bambu Studio", "bambu-studio --slice 0 --export-3mf"))
+    presets.push(("Cura", "CuraEngine slice -l model.stl -o out.gcode"))
+    presets
+}

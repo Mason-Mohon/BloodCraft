@@ -1,0 +1,441 @@
+namespace bc_math
+
+/// Linear solver failure.
+pub struct LinearError {
+    pub message: str
+}
+
+/// Row-major dense matrix of `f64`.
+pub struct DenseMat {
+    pub rows: u64
+    pub cols: u64
+    pub data: Vec<f64>
+}
+
+pub fn DenseMat.zeros(rows: u64, cols: u64) -> DenseMat {
+    DenseMat { rows, cols, data: Vec.filled<f64>(rows * cols, 0.0) }
+}
+
+pub fn DenseMat.identity(n: u64) -> DenseMat {
+    let m = DenseMat.zeros(n, n)
+    for i in 0..n {
+        m.set(i, i, 1.0)
+    }
+    m
+}
+
+pub fn DenseMat.get(m: DenseMat, r: u64, c: u64) -> f64 {
+    m.data[r * m.cols + c]
+}
+
+pub fn DenseMat.set(mut m: DenseMat, r: u64, c: u64, v: f64) {
+    m.data[r * m.cols + c] = v
+}
+
+pub fn DenseMat.transpose(m: DenseMat) -> DenseMat {
+    let out = DenseMat.zeros(m.cols, m.rows)
+    for r in 0..m.rows {
+        for c in 0..m.cols {
+            out.set(c, r, m.get(r, c))
+        }
+    }
+    out
+}
+
+pub fn DenseMat.mul_vec(m: DenseMat, x: [f64]) -> Vec<f64> {
+    let out = Vec.filled<f64>(m.rows, 0.0)
+    for r in 0..m.rows {
+        let sum: f64 = 0.0
+        for c in 0..m.cols {
+            sum += m.data[r * m.cols + c] * x[c]
+        }
+        out[r] = sum
+    }
+    out
+}
+
+pub fn DenseMat.mul(a: DenseMat, b: DenseMat) -> DenseMat fails { LinearError } {
+    if a.cols != b.rows { fail LinearError { message: "matrix dimension mismatch in mul" } }
+    let out = DenseMat.zeros(a.rows, b.cols)
+    for r in 0..a.rows {
+        for k in 0..a.cols {
+            let aik = a.data[r * a.cols + k]
+            if aik != 0.0 {
+                for c in 0..b.cols {
+                    let idx = r * b.cols + c
+                    out.data[idx] = out.data[idx] + aik * b.data[k * b.cols + c]
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn DenseMat.frobenius_norm(m: DenseMat) -> f64 {
+    let s: f64 = 0.0
+    for i in 0..m.data.len() {
+        let v = m.data[i]
+        s += v * v
+    }
+    std.f64.sqrt(s)
+}
+
+/// Solves `A * x = b` via Gaussian elimination with partial pivoting.
+pub fn solve_lu(a: DenseMat, b: [f64]) -> Vec<f64> fails { LinearError } {
+    let n = a.rows
+    if n == 0 || a.cols != n || b.len() != n {
+        fail LinearError { message: "invalid dimensions for solve_lu" }
+    }
+    let u = a.data.clone()
+    let rhs = Vec.with_capacity<f64>(n)
+    for i in 0..n { rhs.push(b[i]) }
+
+    for k in 0..n {
+        let pivot_row = k
+        let pivot_val = std.f64.abs(u[k * n + k])
+        for r in (k + 1)..n {
+            let v = std.f64.abs(u[r * n + k])
+            if v > pivot_val {
+                pivot_val = v
+                pivot_row = r
+            }
+        }
+        if pivot_val <= 1.0e-14 {
+            fail LinearError { message: "singular matrix in solve_lu" }
+        }
+        if pivot_row != k {
+            for c in k..n {
+                let tmp = u[k * n + c]
+                u[k * n + c] = u[pivot_row * n + c]
+                u[pivot_row * n + c] = tmp
+            }
+            let tmp_b = rhs[k]
+            rhs[k] = rhs[pivot_row]
+            rhs[pivot_row] = tmp_b
+        }
+        let diag = u[k * n + k]
+        for r in (k + 1)..n {
+            let factor = u[r * n + k] / diag
+            u[r * n + k] = 0.0
+            for c in (k + 1)..n {
+                u[r * n + c] = u[r * n + c] - factor * u[k * n + c]
+            }
+            rhs[r] = rhs[r] - factor * rhs[k]
+        }
+    }
+
+    let x = Vec.filled<f64>(n, 0.0)
+    loop (step: u64 = 0) {
+        if step >= n { break }
+        let i = n - 1 - step
+        let sum = rhs[i]
+        for c in (i + 1)..n {
+            sum -= u[i * n + c] * x[c]
+        }
+        x[i] = sum / u[i * n + i]
+        continue(step + 1)
+    }
+    x
+}
+
+/// Solves SPD system `A * x = b` via Cholesky `L * L^T = A`.
+pub fn solve_cholesky(a: DenseMat, b: [f64]) -> Vec<f64> fails { LinearError } {
+    let n = a.rows
+    if n == 0 || a.cols != n || b.len() != n {
+        fail LinearError { message: "invalid dimensions for solve_cholesky" }
+    }
+    let l = Vec.filled<f64>(n * n, 0.0)
+    for i in 0..n {
+        for j in 0..=i {
+            let sum = a.data[i * n + j]
+            for k in 0..j {
+                sum -= l[i * n + k] * l[j * n + k]
+            }
+            if i == j {
+                if sum <= 1.0e-15 {
+                    fail LinearError { message: "matrix is not positive definite" }
+                }
+                l[i * n + j] = std.f64.sqrt(sum)
+            } else {
+                l[i * n + j] = sum / l[j * n + j]
+            }
+        }
+    }
+    // Forward substitution L * y = b
+    let y = Vec.filled<f64>(n, 0.0)
+    for i in 0..n {
+        let sum = b[i]
+        for k in 0..i { sum -= l[i * n + k] * y[k] }
+        y[i] = sum / l[i * n + i]
+    }
+    // Back substitution L^T * x = y
+    let x = Vec.filled<f64>(n, 0.0)
+    loop (step: u64 = 0) {
+        if step >= n { break }
+        let i = n - 1 - step
+        let sum = y[i]
+        for k in (i + 1)..n { sum -= l[k * n + i] * x[k] }
+        x[i] = sum / l[i * n + i]
+        continue(step + 1)
+    }
+    x
+}
+
+/// Result of rank-revealing Householder QR factorization.
+pub struct QrResult {
+    pub rank: u64
+    pub r_diag: Vec<f64>
+    pub r: DenseMat
+}
+
+/// Rank-revealing Householder QR with column pivoting (for CAD sketch DOF analysis).
+pub fn qr_rank(a: DenseMat, tol: f64) -> QrResult {
+    let m = a.rows
+    let n = a.cols
+    let r = DenseMat { rows: m, cols: n, data: a.data.clone() }
+    let col_norms = Vec.filled<f64>(n, 0.0)
+    for c in 0..n {
+        let s: f64 = 0.0
+        for row in 0..m {
+            let v = r.data[row * n + c]
+            s += v * v
+        }
+        col_norms[c] = s
+    }
+    let kmax = if m < n { m } else { n }
+    let r_diag: Vec<f64> = []
+    let rank: u64 = 0
+    let max_diag: f64 = 0.0
+
+    for k in 0..kmax {
+        // Pick column with largest remaining norm
+        let piv = k
+        let best = col_norms[k]
+        for c in (k + 1)..n {
+            if col_norms[c] > best {
+                best = col_norms[c]
+                piv = c
+            }
+        }
+        if piv != k {
+            for row in 0..m {
+                let tmp = r.data[row * n + k]
+                r.data[row * n + k] = r.data[row * n + piv]
+                r.data[row * n + piv] = tmp
+            }
+            let tn = col_norms[k]
+            col_norms[k] = col_norms[piv]
+            col_norms[piv] = tn
+        }
+
+        // Compute Householder vector for column k, rows k..m
+        let norm_sq: f64 = 0.0
+        for row in k..m {
+            let v = r.data[row * n + k]
+            norm_sq += v * v
+        }
+        let norm = std.f64.sqrt(norm_sq)
+        if k == 0 { max_diag = norm }
+        if norm <= tol * std.f64.max(1.0, max_diag) {
+            r_diag.push(0.0)
+            continue
+        }
+        rank += 1
+        let x0 = r.data[k * n + k]
+        let alpha = if x0 >= 0.0 { -norm } else { norm }
+        r_diag.push(alpha)
+        let v_len = m - k
+        let v = Vec.filled<f64>(v_len, 0.0)
+        v[0] = x0 - alpha
+        for row in (k + 1)..m { v[row - k] = r.data[row * n + k] }
+        let v_norm_sq: f64 = 0.0
+        for idx in 0..v_len { v_norm_sq += v[idx] * v[idx] }
+        if v_norm_sq > EPS * EPS {
+            let beta = 2.0 / v_norm_sq
+            r.data[k * n + k] = alpha
+            for row in (k + 1)..m { r.data[row * n + k] = 0.0 }
+            for c in (k + 1)..n {
+                let dot: f64 = 0.0
+                for idx in 0..v_len {
+                    dot += v[idx] * r.data[(k + idx) * n + c]
+                }
+                let scale = beta * dot
+                for idx in 0..v_len {
+                    let ri = (k + idx) * n + c
+                    r.data[ri] = r.data[ri] - scale * v[idx]
+                }
+                // Recompute remaining column norm accurately
+                let rem: f64 = 0.0
+                for row in (k + 1)..m {
+                    let rv = r.data[row * n + c]
+                    rem += rv * rv
+                }
+                col_norms[c] = rem
+            }
+        }
+    }
+    QrResult { rank, r_diag, r }
+}
+
+/// Damped least-squares solver: minimizes `||A*x - b||^2 + damping * ||x||^2`
+/// via `(A^T A + damping * I) x = A^T b`. Core step for Levenberg-Marquardt solvers.
+pub fn solve_least_squares(a: DenseMat, b: [f64], damping: f64) -> Vec<f64> fails { LinearError } {
+    if a.rows != b.len() {
+        fail LinearError { message: "row count mismatch in solve_least_squares" }
+    }
+    let n = a.cols
+    if n == 0 { return [] }
+    let ata = DenseMat.zeros(n, n)
+    let atb = Vec.filled<f64>(n, 0.0)
+    for r in 0..a.rows {
+        let br = b[r]
+        for i in 0..n {
+            let ari = a.data[r * n + i]
+            if ari != 0.0 {
+                atb[i] = atb[i] + ari * br
+                for j in i..n {
+                    let arj = a.data[r * n + j]
+                    if arj != 0.0 {
+                        let idx = i * n + j
+                        ata.data[idx] = ata.data[idx] + ari * arj
+                    }
+                }
+            }
+        }
+    }
+    let lam = std.f64.max(damping, 1.0e-12)
+    for i in 0..n {
+        ata.data[i * n + i] = ata.data[i * n + i] + lam
+        for j in 0..i {
+            ata.data[i * n + j] = ata.data[j * n + i]
+        }
+    }
+    try { solve_cholesky(ata, atb.view_of())? } catch {
+        LinearError { .. } => solve_lu(ata, atb.view_of())?
+    }
+}
+
+/// Conjugate Gradient solver for symmetric positive-definite linear systems.
+pub fn solve_cg(a: DenseMat, b: [f64], max_iter: u64, tol: f64) -> Vec<f64> {
+    let n = a.rows
+    let x = Vec.filled<f64>(n, 0.0)
+    let r = Vec.with_capacity<f64>(n)
+    let p = Vec.with_capacity<f64>(n)
+    let rs_old: f64 = 0.0
+    for i in 0..n {
+        r.push(b[i])
+        p.push(b[i])
+        rs_old += b[i] * b[i]
+    }
+    if std.f64.sqrt(rs_old) <= tol { return x }
+    for _ in 0..max_iter {
+        let ap = a.mul_vec(p.view_of())
+        let pap: f64 = 0.0
+        for i in 0..n { pap += p[i] * ap[i] }
+        if std.f64.abs(pap) <= EPS * EPS { break }
+        let alpha = rs_old / pap
+        let rs_new: f64 = 0.0
+        for i in 0..n {
+            x[i] = x[i] + alpha * p[i]
+            r[i] = r[i] - alpha * ap[i]
+            rs_new += r[i] * r[i]
+        }
+        if std.f64.sqrt(rs_new) <= tol { break }
+        let beta = rs_new / rs_old
+        for i in 0..n {
+            p[i] = r[i] + beta * p[i]
+        }
+        rs_old = rs_new
+    }
+    x
+}
+
+/// Symmetric 3x3 Jacobi eigensolver returning `(eigenvalues, eigenvector_columns)`.
+pub fn eigen_sym_3x3(m: Mat3) -> (Vec3, Mat3) {
+    let a: [f64; 9] = [
+        m.m00, m.m01, m.m02,
+        m.m10, m.m11, m.m12,
+        m.m20, m.m21, m.m22,
+    ]
+    let v: [f64; 9] = [
+        1.0, 0.0, 0.0,
+        0.0, 1.0, 0.0,
+        0.0, 0.0, 1.0,
+    ]
+    for _ in 0..32u64 {
+        // Find largest off-diagonal among (0,1), (0,2), (1,2)
+        let a01 = std.f64.abs(a[1])
+        let a02 = std.f64.abs(a[2])
+        let a12 = std.f64.abs(a[5])
+        let (p, q) = if a01 >= a02 && a01 >= a12 { (0u64, 1u64) }
+        else if a02 >= a12 { (0u64, 2u64) }
+        else { (1u64, 2u64) }
+        let apq = a[p * 3 + q]
+        if std.f64.abs(apq) <= 1.0e-14 { break }
+        let app = a[p * 3 + p]
+        let aqq = a[q * 3 + q]
+        let tau = (aqq - app) / (2.0 * apq)
+        let t = if tau >= 0.0 {
+            1.0 / (tau + std.f64.sqrt(1.0 + tau * tau))
+        } else {
+            -1.0 / (-tau + std.f64.sqrt(1.0 + tau * tau))
+        }
+        let c = 1.0 / std.f64.sqrt(1.0 + t * t)
+        let s = t * c
+        a[p * 3 + p] = app - t * apq
+        a[q * 3 + q] = aqq + t * apq
+        a[p * 3 + q] = 0.0
+        a[q * 3 + p] = 0.0
+        for r in 0..3u64 {
+            if r != p && r != q {
+                let arp = a[r * 3 + p]
+                let arq = a[r * 3 + q]
+                let np = c * arp - s * arq
+                let nq = s * arp + c * arq
+                a[r * 3 + p] = np
+                a[p * 3 + r] = np
+                a[r * 3 + q] = nq
+                a[q * 3 + r] = nq
+            }
+            let vrp = v[r * 3 + p]
+            let vrq = v[r * 3 + q]
+            v[r * 3 + p] = c * vrp - s * vrq
+            v[r * 3 + q] = s * vrp + c * vrq
+        }
+    }
+    let vals = Vec3.new(a[0], a[4], a[8])
+    let vecs = Mat3 {
+        m00: v[0], m01: v[1], m02: v[2]
+        m10: v[3], m11: v[4], m12: v[5]
+        m20: v[6], m21: v[7], m22: v[8]
+    }
+    (vals, vecs)
+}
+
+/// Deterministic SplitMix64 PRNG for path tracing and property tests.
+@derive(Copy, Eq)
+pub struct Rng {
+    pub state: u64
+}
+
+pub fn Rng.new(seed: u64) -> Rng {
+    Rng { state: seed }
+}
+
+@overflow(wrap)
+pub fn Rng.next_u64(mut r: Rng) -> u64 {
+    r.state += 0x9e37_79b9_7f4a_7c15
+    let z = r.state
+    z = (z ^ (z >> 30)) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11eb
+    z ^ (z >> 31)
+}
+
+pub fn Rng.next_f64(mut r: Rng) -> f64 {
+    let bits = r.next_u64() >> 11
+    bits.to_f64() * (1.0 / 9007199254740992.0)
+}
+
+pub fn Rng.range_f64(mut r: Rng, lo: f64, hi: f64) -> f64 {
+    lo + r.next_f64() * (hi - lo)
+}

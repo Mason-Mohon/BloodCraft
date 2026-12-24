@@ -1,0 +1,1305 @@
+/// Sandboxed WebAssembly stack-machine interpreter.
+///
+/// One instance owns linear memory, globals, the value stack, and the host buffers.
+/// Fuel, memory, call depth, and command emission are hard ceilings. Host imports
+/// are only `host_log` and `host_emit_command`.
+namespace bc_plugin
+
+priv const WASM_PAGE: u64 = 65_536
+priv const MAX_VALUE_STACK: u64 = 65_536
+priv const MAX_PAGES: u64 = 65_536
+
+/// Runtime value on the Wasm stack. Floats compare by IEEE bits in `Eq`.
+@derive(Copy, Show)
+pub enum WasmVal {
+    I32(i32)
+    I64(i64)
+    F32(f32)
+    F64(f64)
+}
+
+impl std.Eq for WasmVal {
+    fn eq(a: WasmVal, b: WasmVal) -> bool {
+        if a is .I32(x) {
+            if b is .I32(y) { return x == y }
+            return false
+        }
+        if a is .I64(x) {
+            if b is .I64(y) { return x == y }
+            return false
+        }
+        if a is .F32(x) {
+            if b is .F32(y) {
+                return x.to_bits() == y.to_bits()
+            }
+            return false
+        }
+        if a is .F64(x) {
+            if b is .F64(y) {
+                return x.to_bits() == y.to_bits()
+            }
+            return false
+        }
+        false
+    }
+}
+
+priv struct RtFunc {
+    host: u8
+    ty: FuncType
+    extra_locals: Vec<ValType>
+    code: Vec<WasmInstr>
+}
+
+priv struct Frame {
+    func: u32
+    ip: u32
+    locals: Vec<WasmVal>
+    stack_base: u64
+    label_base: u64
+}
+
+@derive(Copy, Eq)
+priv struct Label {
+    is_loop: bool
+    arity: u32
+    stack_height: u64
+    target: u32
+}
+
+@derive(Copy)
+priv struct GlobalSlot {
+    mutable: bool
+    value: WasmVal
+}
+
+/// Live plugin instance: memory, stacks, fuel, and host side-channels.
+pub struct WasmInstance {
+    priv funcs: Vec<RtFunc>
+    priv memory: Vec<u8>
+    priv mem_max_pages: Option<u32>
+    priv globals: Vec<GlobalSlot>
+    priv stack: Vec<WasmVal>
+    priv frames: Vec<Frame>
+    priv labels: Vec<Label>
+    priv exports: Map<str, u32>
+    priv logs: Vec<str>
+    priv commands: Vec<str>
+    priv fuel_left: u64
+    priv fuel_limit: u64
+    priv command_count: u64
+    priv limits: ResourceLimits
+}
+
+priv fn trap(message: str) -> PluginError {
+    plugin_err("trap", message, "fix the plugin wasm or raise the matching resource limit")
+}
+
+priv fn oob() -> PluginError {
+    plugin_err("memory_oob", "linear memory access is out of bounds", "keep loads and stores inside the memory and the host ceiling")
+}
+
+priv fn fuel_out() -> PluginError {
+    plugin_err("fuel_exhausted", "plugin fuel is exhausted", "raise max_fuel or reduce work in the plugin")
+}
+
+priv fn zero_val(t: ValType) -> WasmVal {
+    if t is .I32 { return .I32(0) }
+    if t is .I64 { return .I64(0) }
+    if t is .F32 { return .F32(0.0f32) }
+    .F64(0.0)
+}
+
+priv fn bits_to_val(b: WasmValBits) -> WasmVal {
+    if b is .I32(x) { return .I32(x) }
+    if b is .I64(x) { return .I64(x) }
+    if b is .F32(x) { return .F32(std.f32.from_bits(x)) }
+    if b is .F64(x) { return .F64(std.f64.from_bits(x)) }
+    .I32(0)
+}
+
+priv fn is_net_import(module: str, name: str) -> bool {
+    module.contains("wasi") || module.contains("http") || module.contains("net") || module.contains("node") || name.contains("socket") || name.contains("fetch") || name.contains("http") || name.contains("net")
+}
+
+priv fn is_host_log(module: str, name: str) -> bool {
+    (module == "env" || module == "host") && (name == "host_log" || name == "log")
+}
+
+priv fn is_host_emit(module: str, name: str) -> bool {
+    (module == "env" || module == "host") && (name == "host_emit_command" || name == "emit_command")
+}
+
+priv fn expect_host_sig(ty: FuncType, name: str) fails { PluginError } {
+    if ty.params.len() != 2 || ty.results.len() != 0 {
+        fail plugin_err("bad_import", "host function '${name}' must have type (i32 i32) -> ()", "pass a pointer and a length")
+    }
+    if !(ty.params[0] is .I32) || !(ty.params[1] is .I32) {
+        fail plugin_err("bad_import", "host function '${name}' must take two i32 operands", "pass a pointer and a length")
+    }
+}
+
+priv fn lookup_type(types: Vec<FuncType>, idx: u32) -> FuncType fails { PluginError } {
+    let i: u64 = idx.to_u64()
+    if i >= types.len() {
+        fail plugin_err("invalid_wasm", "type index is out of range", "point imports and functions at declared types")
+    }
+    types[i].clone()
+}
+
+priv fn block_arity(ty: BlockType) -> u32 {
+    if ty is .Val(_) { 1u32 } else { 0u32 }
+}
+
+priv fn burn(mut inst: WasmInstance) fails { PluginError } {
+    if inst.fuel_left == 0 {
+        fail fuel_out()
+    }
+    inst.fuel_left -= 1
+}
+
+priv fn push(mut inst: WasmInstance, v: WasmVal) fails { PluginError } {
+    if inst.stack.len() >= MAX_VALUE_STACK {
+        fail trap("value stack overflow")
+    }
+    inst.stack.push(v)
+}
+
+priv fn pop_val(mut inst: WasmInstance) -> WasmVal fails { PluginError } {
+    try {
+        inst.stack.pop()?
+    } catch {
+        std.NotFound {} => fail trap("value stack underflow")
+    }
+}
+
+priv fn pop_i32(mut inst: WasmInstance) -> i32 fails { PluginError } {
+    let v = pop_val(mut inst)?
+    if v is .I32(x) { return x }
+    fail trap("expected i32")
+}
+
+priv fn pop_i64(mut inst: WasmInstance) -> i64 fails { PluginError } {
+    let v = pop_val(mut inst)?
+    if v is .I64(x) { return x }
+    fail trap("expected i64")
+}
+
+priv fn pop_f32(mut inst: WasmInstance) -> f32 fails { PluginError } {
+    let v = pop_val(mut inst)?
+    if v is .F32(x) { return x }
+    fail trap("expected f32")
+}
+
+priv fn pop_f64(mut inst: WasmInstance) -> f64 fails { PluginError } {
+    let v = pop_val(mut inst)?
+    if v is .F64(x) { return x }
+    fail trap("expected f64")
+}
+
+priv fn i32_bin(a: i32, b: i32, op: IBinOp) -> i32 fails { PluginError } {
+    if op is .Add { return a.wrapping_add(b) }
+    if op is .Sub { return a.wrapping_sub(b) }
+    if op is .Mul { return a.wrapping_mul(b) }
+    if op is .DivS {
+        if b == 0 { fail trap("integer divide by zero") }
+        if a == std.i32.MIN && b == -1i32 { fail trap("integer overflow") }
+        return a / b
+    }
+    if op is .DivU {
+        let ub: u32 = b.to_u32()
+        if ub == 0 { fail trap("integer divide by zero") }
+        return (a.to_u32() / ub).to_i32()
+    }
+    if op is .RemS {
+        if b == 0 { fail trap("integer divide by zero") }
+        if a == std.i32.MIN && b == -1i32 { return 0 }
+        return a % b
+    }
+    if op is .RemU {
+        let ub: u32 = b.to_u32()
+        if ub == 0 { fail trap("integer divide by zero") }
+        return (a.to_u32() % ub).to_i32()
+    }
+    if op is .And { return a & b }
+    if op is .Or { return a | b }
+    if op is .Xor { return a ^ b }
+    if op is .Shl { return (a.to_u32() << (b.to_u32() & 31u32)).to_i32() }
+    if op is .ShrS { return a >> (b.to_u32() & 31u32).to_i32() }
+    if op is .ShrU { return (a.to_u32() >> (b.to_u32() & 31u32)).to_i32() }
+    fail trap("unknown i32 binary op")
+}
+
+priv fn i64_bin(a: i64, b: i64, op: IBinOp) -> i64 fails { PluginError } {
+    if op is .Add { return a.wrapping_add(b) }
+    if op is .Sub { return a.wrapping_sub(b) }
+    if op is .Mul { return a.wrapping_mul(b) }
+    if op is .DivS {
+        if b == 0 { fail trap("integer divide by zero") }
+        if a == std.i64.MIN && b == -1i64 { fail trap("integer overflow") }
+        return a / b
+    }
+    if op is .DivU {
+        let ub: u64 = b.to_u64()
+        if ub == 0 { fail trap("integer divide by zero") }
+        return (a.to_u64() / ub).to_i64()
+    }
+    if op is .RemS {
+        if b == 0 { fail trap("integer divide by zero") }
+        if a == std.i64.MIN && b == -1i64 { return 0 }
+        return a % b
+    }
+    if op is .RemU {
+        let ub: u64 = b.to_u64()
+        if ub == 0 { fail trap("integer divide by zero") }
+        return (a.to_u64() % ub).to_i64()
+    }
+    if op is .And { return a & b }
+    if op is .Or { return a | b }
+    if op is .Xor { return a ^ b }
+    if op is .Shl { return (a.to_u64() << (b.to_u64() & 63u64)).to_i64() }
+    if op is .ShrS { return a >> (b.to_u64() & 63u64).to_i64() }
+    if op is .ShrU { return (a.to_u64() >> (b.to_u64() & 63u64)).to_i64() }
+    fail trap("unknown i64 binary op")
+}
+
+priv fn i_rel32(a: i32, b: i32, op: IRelOp) -> i32 {
+    let r: bool = if op is .Eq {
+        a == b
+    } else if op is .Ne {
+        a != b
+    } else if op is .LtS {
+        a < b
+    } else if op is .LtU {
+        a.to_u32() < b.to_u32()
+    } else if op is .GtS {
+        a > b
+    } else if op is .GtU {
+        a.to_u32() > b.to_u32()
+    } else if op is .LeS {
+        a <= b
+    } else if op is .LeU {
+        a.to_u32() <= b.to_u32()
+    } else if op is .GeS {
+        a >= b
+    } else {
+        a.to_u32() >= b.to_u32()
+    }
+    if r { 1i32 } else { 0i32 }
+}
+
+priv fn i_rel64(a: i64, b: i64, op: IRelOp) -> i32 {
+    let r: bool = if op is .Eq {
+        a == b
+    } else if op is .Ne {
+        a != b
+    } else if op is .LtS {
+        a < b
+    } else if op is .LtU {
+        a.to_u64() < b.to_u64()
+    } else if op is .GtS {
+        a > b
+    } else if op is .GtU {
+        a.to_u64() > b.to_u64()
+    } else if op is .LeS {
+        a <= b
+    } else if op is .LeU {
+        a.to_u64() <= b.to_u64()
+    } else if op is .GeS {
+        a >= b
+    } else {
+        a.to_u64() >= b.to_u64()
+    }
+    if r { 1i32 } else { 0i32 }
+}
+
+priv fn f_rel32(a: f32, b: f32, op: FRelOp) -> i32 {
+    let r: bool = if op is .Eq {
+        a == b
+    } else if op is .Ne {
+        a != b
+    } else if op is .Lt {
+        a < b
+    } else if op is .Gt {
+        a > b
+    } else if op is .Le {
+        a <= b
+    } else {
+        a >= b
+    }
+    if r { 1i32 } else { 0i32 }
+}
+
+priv fn f_rel64(a: f64, b: f64, op: FRelOp) -> i32 {
+    let r: bool = if op is .Eq {
+        a == b
+    } else if op is .Ne {
+        a != b
+    } else if op is .Lt {
+        a < b
+    } else if op is .Gt {
+        a > b
+    } else if op is .Le {
+        a <= b
+    } else {
+        a >= b
+    }
+    if r { 1i32 } else { 0i32 }
+}
+
+priv fn f32_bin(a: f32, b: f32, op: FBinOp) -> f32 {
+    if op is .Add { return a + b }
+    if op is .Sub { return a - b }
+    if op is .Mul { return a * b }
+    a / b
+}
+
+priv fn f64_bin(a: f64, b: f64, op: FBinOp) -> f64 {
+    if op is .Add { return a + b }
+    if op is .Sub { return a - b }
+    if op is .Mul { return a * b }
+    a / b
+}
+
+priv fn f32_un(x: f32, op: FUnOp) -> f32 {
+    if op is .Neg { return -x }
+    if op is .Abs { return x.abs() }
+    x.sqrt()
+}
+
+priv fn f64_un(x: f64, op: FUnOp) -> f64 {
+    if op is .Neg { return -x }
+    if op is .Abs { return x.abs() }
+    x.sqrt()
+}
+
+priv fn trunc_f32_s(x: f32) -> i32 fails { PluginError } {
+    if !x.is_finite() { fail trap("invalid conversion to integer") }
+    if x >= 2147483648.0f32 || x < -2147483648.0f32 { fail trap("integer overflow") }
+    x.trunc().to_i32()
+}
+
+priv fn trunc_f32_u(x: f32) -> i32 fails { PluginError } {
+    if !x.is_finite() { fail trap("invalid conversion to integer") }
+    if x >= 4294967296.0f32 || x < 0.0f32 { fail trap("integer overflow") }
+    x.trunc().to_u32().to_i32()
+}
+
+priv fn trunc_f64_s(x: f64) -> i32 fails { PluginError } {
+    if !x.is_finite() { fail trap("invalid conversion to integer") }
+    if x >= 2147483648.0 || x < -2147483648.0 { fail trap("integer overflow") }
+    x.trunc().to_i32()
+}
+
+priv fn trunc_f64_u(x: f64) -> i32 fails { PluginError } {
+    if !x.is_finite() { fail trap("invalid conversion to integer") }
+    if x >= 4294967296.0 || x < 0.0 { fail trap("integer overflow") }
+    x.trunc().to_u32().to_i32()
+}
+
+priv fn trunc_f32_s64(x: f32) -> i64 fails { PluginError } {
+    if !x.is_finite() { fail trap("invalid conversion to integer") }
+    if x >= 9223372036854775808.0f32 || x < -9223372036854775808.0f32 { fail trap("integer overflow") }
+    x.trunc().to_i64()
+}
+
+priv fn trunc_f32_u64(x: f32) -> i64 fails { PluginError } {
+    if !x.is_finite() { fail trap("invalid conversion to integer") }
+    if x >= 18446744073709551616.0f32 || x < 0.0f32 { fail trap("integer overflow") }
+    x.trunc().to_u64().to_i64()
+}
+
+priv fn trunc_f64_s64(x: f64) -> i64 fails { PluginError } {
+    if !x.is_finite() { fail trap("invalid conversion to integer") }
+    if x >= 9223372036854775808.0 || x < -9223372036854775808.0 { fail trap("integer overflow") }
+    x.trunc().to_i64()
+}
+
+priv fn trunc_f64_u64(x: f64) -> i64 fails { PluginError } {
+    if !x.is_finite() { fail trap("invalid conversion to integer") }
+    if x >= 18446744073709551616.0 || x < 0.0 { fail trap("integer overflow") }
+    x.trunc().to_u64().to_i64()
+}
+
+priv fn exec_convert(mut inst: WasmInstance, op: CvtOp) fails { PluginError } {
+    if op is .I32WrapI64 {
+        let x = pop_i64(mut inst)?
+        push(mut inst, .I32(x.to_i32()))?
+        return
+    }
+    if op is .I64ExtendI32S {
+        let x = pop_i32(mut inst)?
+        push(mut inst, .I64(x.to_i64()))?
+        return
+    }
+    if op is .I64ExtendI32U {
+        let x = pop_i32(mut inst)?
+        push(mut inst, .I64(x.to_u32().to_u64().to_i64()))?
+        return
+    }
+    if op is .I32TruncF32S {
+        push(mut inst, .I32(trunc_f32_s(pop_f32(mut inst)?)?))?
+        return
+    }
+    if op is .I32TruncF32U {
+        push(mut inst, .I32(trunc_f32_u(pop_f32(mut inst)?)?))?
+        return
+    }
+    if op is .I32TruncF64S {
+        push(mut inst, .I32(trunc_f64_s(pop_f64(mut inst)?)?))?
+        return
+    }
+    if op is .I32TruncF64U {
+        push(mut inst, .I32(trunc_f64_u(pop_f64(mut inst)?)?))?
+        return
+    }
+    if op is .I64TruncF32S {
+        push(mut inst, .I64(trunc_f32_s64(pop_f32(mut inst)?)?))?
+        return
+    }
+    if op is .I64TruncF32U {
+        push(mut inst, .I64(trunc_f32_u64(pop_f32(mut inst)?)?))?
+        return
+    }
+    if op is .I64TruncF64S {
+        push(mut inst, .I64(trunc_f64_s64(pop_f64(mut inst)?)?))?
+        return
+    }
+    if op is .I64TruncF64U {
+        push(mut inst, .I64(trunc_f64_u64(pop_f64(mut inst)?)?))?
+        return
+    }
+    if op is .F32ConvertI32S {
+        push(mut inst, .F32(pop_i32(mut inst)?.to_f32()))?
+        return
+    }
+    if op is .F32ConvertI32U {
+        push(mut inst, .F32(pop_i32(mut inst)?.to_u32().to_f32()))?
+        return
+    }
+    if op is .F32ConvertI64S {
+        push(mut inst, .F32(pop_i64(mut inst)?.to_f32()))?
+        return
+    }
+    if op is .F32ConvertI64U {
+        push(mut inst, .F32(pop_i64(mut inst)?.to_u64().to_f32()))?
+        return
+    }
+    if op is .F32DemoteF64 {
+        push(mut inst, .F32(pop_f64(mut inst)?.to_f32()))?
+        return
+    }
+    if op is .F64ConvertI32S {
+        push(mut inst, .F64(pop_i32(mut inst)?.to_f64()))?
+        return
+    }
+    if op is .F64ConvertI32U {
+        push(mut inst, .F64(pop_i32(mut inst)?.to_u32().to_f64()))?
+        return
+    }
+    if op is .F64ConvertI64S {
+        push(mut inst, .F64(pop_i64(mut inst)?.to_f64()))?
+        return
+    }
+    if op is .F64ConvertI64U {
+        push(mut inst, .F64(pop_i64(mut inst)?.to_u64().to_f64()))?
+        return
+    }
+    if op is .F64PromoteF32 {
+        push(mut inst, .F64(pop_f32(mut inst)?.to_f64()))?
+        return
+    }
+    if op is .I32ReinterpretF32 {
+        push(mut inst, .I32(pop_f32(mut inst)?.to_bits().to_i32()))?
+        return
+    }
+    if op is .I64ReinterpretF64 {
+        push(mut inst, .I64(pop_f64(mut inst)?.to_bits().to_i64()))?
+        return
+    }
+    if op is .F32ReinterpretI32 {
+        push(mut inst, .F32(std.f32.from_bits(pop_i32(mut inst)?.to_u32())))?
+        return
+    }
+    push(mut inst, .F64(std.f64.from_bits(pop_i64(mut inst)?.to_u64())))?
+}
+
+priv fn mem_len(kind: MemSize) -> u64 {
+    if kind is .I32 || kind is .F32 || kind is .I64_32S || kind is .I64_32U { return 4 }
+    if kind is .I64 || kind is .F64 { return 8 }
+    if kind is .I32_16S || kind is .I32_16U || kind is .I64_16S || kind is .I64_16U { return 2 }
+    1
+}
+
+priv fn effective_addr(mut inst: WasmInstance, offset: u32, size: u64) -> u64 fails { PluginError } {
+    let base: u64 = pop_i32(mut inst)?.to_u32().to_u64()
+    let off: u64 = offset.to_u64()
+    if off > std.u64.MAX - base {
+        fail oob()
+    }
+    let addr: u64 = base + off
+    let n: u64 = inst.memory.len()
+    if addr > n || size > n - addr {
+        fail oob()
+    }
+    addr
+}
+
+priv fn exec_load(mut inst: WasmInstance, kind: MemSize, offset: u32) fails { PluginError } {
+    let size = mem_len(kind)
+    let addr = effective_addr(mut inst, offset, size)?
+    if kind is .I32 {
+        push(mut inst, .I32(std.bytes.load_u32_le(inst.memory.view_of(), addr).to_i32()))?
+        return
+    }
+    if kind is .I64 {
+        push(mut inst, .I64(std.bytes.load_u64_le(inst.memory.view_of(), addr).to_i64()))?
+        return
+    }
+    if kind is .F32 {
+        push(mut inst, .F32(std.f32.from_bits(std.bytes.load_u32_le(inst.memory.view_of(), addr))))?
+        return
+    }
+    if kind is .F64 {
+        push(mut inst, .F64(std.f64.from_bits(std.bytes.load_u64_le(inst.memory.view_of(), addr))))?
+        return
+    }
+    if kind is .I32_8U {
+        push(mut inst, .I32(inst.memory[addr].to_i32()))?
+        return
+    }
+    if kind is .I32_8S {
+        push(mut inst, .I32(inst.memory[addr].to_i8().to_i32()))?
+        return
+    }
+    if kind is .I32_16U {
+        push(mut inst, .I32(std.bytes.load_u16_le(inst.memory.view_of(), addr).to_i32()))?
+        return
+    }
+    if kind is .I32_16S {
+        push(mut inst, .I32(std.bytes.load_u16_le(inst.memory.view_of(), addr).to_i16().to_i32()))?
+        return
+    }
+    if kind is .I64_8U {
+        push(mut inst, .I64(inst.memory[addr].to_u64().to_i64()))?
+        return
+    }
+    if kind is .I64_8S {
+        push(mut inst, .I64(inst.memory[addr].to_i8().to_i64()))?
+        return
+    }
+    if kind is .I64_16U {
+        push(mut inst, .I64(std.bytes.load_u16_le(inst.memory.view_of(), addr).to_u64().to_i64()))?
+        return
+    }
+    if kind is .I64_16S {
+        push(mut inst, .I64(std.bytes.load_u16_le(inst.memory.view_of(), addr).to_i16().to_i64()))?
+        return
+    }
+    if kind is .I64_32U {
+        push(mut inst, .I64(std.bytes.load_u32_le(inst.memory.view_of(), addr).to_u64().to_i64()))?
+        return
+    }
+    push(mut inst, .I64(std.bytes.load_u32_le(inst.memory.view_of(), addr).to_i32().to_i64()))?
+}
+
+priv fn poke_u8(mut inst: WasmInstance, addr: u64, b: u8) fails { PluginError } {
+    try {
+        inst.memory.set(addr, b)?
+    } catch {
+        std.NotFound {} => fail oob()
+    }
+}
+
+priv fn poke_u16(mut inst: WasmInstance, addr: u64, v: u16) fails { PluginError } {
+    poke_u8(mut inst, addr, (v & 0xffu16).to_u8())?
+    poke_u8(mut inst, addr + 1, ((v >> 8u16) & 0xffu16).to_u8())?
+}
+
+priv fn poke_u32(mut inst: WasmInstance, addr: u64, v: u32) fails { PluginError } {
+    poke_u8(mut inst, addr, (v & 0xffu32).to_u8())?
+    poke_u8(mut inst, addr + 1, ((v >> 8u32) & 0xffu32).to_u8())?
+    poke_u8(mut inst, addr + 2, ((v >> 16u32) & 0xffu32).to_u8())?
+    poke_u8(mut inst, addr + 3, ((v >> 24u32) & 0xffu32).to_u8())?
+}
+
+priv fn poke_u64(mut inst: WasmInstance, addr: u64, v: u64) fails { PluginError } {
+    poke_u32(mut inst, addr, v.to_u32())?
+    poke_u32(mut inst, addr + 4, (v >> 32u64).to_u32())?
+}
+
+priv fn exec_store(mut inst: WasmInstance, kind: MemSize, offset: u32) fails { PluginError } {
+    let size = mem_len(kind)
+    let val = pop_val(mut inst)?
+    let addr = effective_addr(mut inst, offset, size)?
+    if kind is .I32 {
+        let .I32(x) = val else { fail trap("expected i32 for store") }
+        poke_u32(mut inst, addr, x.to_u32())?
+        return
+    }
+    if kind is .I64 {
+        let .I64(x) = val else { fail trap("expected i64 for store") }
+        poke_u64(mut inst, addr, x.to_u64())?
+        return
+    }
+    if kind is .F32 {
+        let .F32(x) = val else { fail trap("expected f32 for store") }
+        poke_u32(mut inst, addr, x.to_bits())?
+        return
+    }
+    if kind is .F64 {
+        let .F64(x) = val else { fail trap("expected f64 for store") }
+        poke_u64(mut inst, addr, x.to_bits())?
+        return
+    }
+    if kind is .I32_8U || kind is .I32_8S {
+        let .I32(x) = val else { fail trap("expected i32 for store") }
+        poke_u8(mut inst, addr, x.to_u8())?
+        return
+    }
+    if kind is .I32_16U || kind is .I32_16S {
+        let .I32(x) = val else { fail trap("expected i32 for store") }
+        poke_u16(mut inst, addr, x.to_u16())?
+        return
+    }
+    if kind is .I64_8U || kind is .I64_8S {
+        let .I64(x) = val else { fail trap("expected i64 for store") }
+        poke_u8(mut inst, addr, x.to_u8())?
+        return
+    }
+    if kind is .I64_16U || kind is .I64_16S {
+        let .I64(x) = val else { fail trap("expected i64 for store") }
+        poke_u16(mut inst, addr, x.to_u16())?
+        return
+    }
+    let .I64(x) = val else { fail trap("expected i64 for store") }
+    poke_u32(mut inst, addr, x.to_u32())?
+}
+
+priv fn grow_memory(mut inst: WasmInstance, delta: u32) -> i32 {
+    let old_pages: u64 = inst.memory.len() / WASM_PAGE
+    let add: u64 = delta.to_u64()
+    if add > MAX_PAGES {
+        return -1i32
+    }
+    let new_pages: u64 = old_pages + add
+    if new_pages > MAX_PAGES {
+        return -1i32
+    }
+    if inst.mem_max_pages is .Some(mx) {
+        if new_pages > mx.to_u64() {
+            return -1i32
+        }
+    }
+    let new_bytes: u64 = new_pages * WASM_PAGE
+    if new_bytes > inst.limits.max_memory_bytes {
+        return -1i32
+    }
+    if add > 0 {
+        let extra = Vec.filled<u8>(add * WASM_PAGE, 0u8)
+        inst.memory.append_copy(extra)
+    }
+    old_pages.to_i32()
+}
+
+priv fn read_guest_str(inst: WasmInstance, ptr: i32, len: i32) -> str fails { PluginError } {
+    if len < 0 { fail trap("negative host string length") }
+    let addr: u64 = ptr.to_u32().to_u64()
+    let n: u64 = len.to_u32().to_u64()
+    let mem = inst.memory.view_of()
+    if addr > mem.len() || n > mem.len() - addr {
+        fail oob()
+    }
+    try {
+        std.text.from_utf8_slice(mem[addr..addr + n])?
+    } catch {
+        std.Malformed { .. } => fail trap("host string is not UTF-8")
+    }
+}
+
+priv fn host_from_args(mut inst: WasmInstance, host: u8, args: Vec<WasmVal>) fails { PluginError } {
+    if args.len() != 2 {
+        fail trap("host function expects two i32 arguments")
+    }
+    let ptr = if args[0] is .I32(x) { x } else { fail trap("host pointer must be i32") }
+    let len = if args[1] is .I32(x) { x } else { fail trap("host length must be i32") }
+    let s = read_guest_str(inst, ptr, len)?
+    if host == 1 {
+        inst.logs.push(s)
+        return
+    }
+    if inst.command_count >= inst.limits.max_commands {
+        fail plugin_err("command_limit", "plugin emitted too many CAD commands", "raise max_commands or emit fewer commands")
+    }
+    inst.command_count += 1
+    inst.commands.push(s)
+}
+
+priv fn push_label(mut inst: WasmInstance, is_loop: bool, arity: u32, stack_height: u64, target: u32) {
+    inst.labels.push(Label { is_loop: is_loop, arity: arity, stack_height: stack_height, target: target })
+}
+
+priv fn do_br(mut inst: WasmInstance, label: u32) fails { PluginError } {
+    if inst.frames.len() == 0 {
+        fail trap("branch with no frame")
+    }
+    let f: u64 = inst.frames.len() - 1
+    let base: u64 = inst.frames[f].label_base
+    if inst.labels.len() < base {
+        fail trap("label stack underflow")
+    }
+    let available: u64 = inst.labels.len() - base
+    if label.to_u64() >= available {
+        fail trap("invalid branch label")
+    }
+    let target_idx: u64 = inst.labels.len() - 1 - label.to_u64()
+    let lab = inst.labels[target_idx]
+    let arity: u64 = lab.arity.to_u64()
+    if inst.stack.len() < arity {
+        fail trap("stack underflow on branch")
+    }
+    let results: Vec<WasmVal> = []
+    for _i in 0..arity {
+        results.push(pop_val(mut inst)?)
+    }
+    if inst.stack.len() < lab.stack_height {
+        fail trap("stack underflow on branch unwind")
+    }
+    inst.stack.truncate(lab.stack_height)
+    let i: u64 = results.len()
+    while i > 0 {
+        i -= 1
+        inst.stack.push(results[i])
+    }
+    inst.labels.truncate(target_idx + 1)
+    inst.frames[f].ip = lab.target
+}
+
+priv fn do_return(mut inst: WasmInstance) fails { PluginError } {
+    if inst.frames.len() == 0 {
+        fail trap("return with no frame")
+    }
+    let frame = try {
+        inst.frames.pop()?
+    } catch {
+        std.NotFound {} => fail trap("return with no frame")
+    }
+    let nres: u64 = inst.funcs[frame.func.to_u64()].ty.results.len()
+    if inst.stack.len() < nres {
+        fail trap("stack underflow on return")
+    }
+    let results: Vec<WasmVal> = []
+    for _i in 0..nres {
+        results.push(pop_val(mut inst)?)
+    }
+    inst.labels.truncate(frame.label_base)
+    if inst.stack.len() < frame.stack_base {
+        fail trap("stack underflow on return unwind")
+    }
+    inst.stack.truncate(frame.stack_base)
+    let i: u64 = results.len()
+    while i > 0 {
+        i -= 1
+        inst.stack.push(results[i])
+    }
+}
+
+priv fn enter_func(mut inst: WasmInstance, func_idx: u32, args: Vec<WasmVal>) fails { PluginError } {
+    if inst.frames.len() >= inst.limits.max_call_depth {
+        fail plugin_err("call_depth", "plugin exceeded max_call_depth", "raise max_call_depth or reduce recursion")
+    }
+    let fi: u64 = func_idx.to_u64()
+    if fi >= inst.funcs.len() {
+        fail trap("call to unknown function")
+    }
+    let host: u8 = inst.funcs[fi].host
+    if host != 0 {
+        host_from_args(mut inst, host, args)?
+        return
+    }
+    let nparams: u64 = inst.funcs[fi].ty.params.len()
+    if args.len() != nparams {
+        fail trap("call argument count mismatch")
+    }
+    let locals: Vec<WasmVal> = []
+    for i in 0..nparams {
+        locals.push(args[i])
+    }
+    let nextra: u64 = inst.funcs[fi].extra_locals.len()
+    for j in 0..nextra {
+        locals.push(zero_val(inst.funcs[fi].extra_locals[j]))
+    }
+    let ncode: u64 = inst.funcs[fi].code.len()
+    if ncode == 0 {
+        fail trap("function has no body")
+    }
+    let nres: u32 = inst.funcs[fi].ty.results.len().to_u32()
+    let stack_base: u64 = inst.stack.len()
+    let label_base: u64 = inst.labels.len()
+    inst.frames.push(Frame { func: func_idx, ip: 0, locals: move locals, stack_base: stack_base, label_base: label_base })
+    push_label(mut inst, false, nres, stack_base, ncode.to_u32() - 1)
+}
+
+priv fn call_idx(mut inst: WasmInstance, func_idx: u32) fails { PluginError } {
+    let fi: u64 = func_idx.to_u64()
+    if fi >= inst.funcs.len() {
+        fail trap("call to unknown function")
+    }
+    let nparams: u64 = inst.funcs[fi].ty.params.len()
+    if inst.stack.len() < nparams {
+        fail trap("stack underflow on call")
+    }
+    let args: Vec<WasmVal> = []
+    for _i in 0..nparams {
+        args.push(pop_val(mut inst)?)
+    }
+    let i: u64 = args.len()
+    let ordered: Vec<WasmVal> = []
+    while i > 0 {
+        i -= 1
+        ordered.push(args[i])
+    }
+    enter_func(mut inst, func_idx, ordered)?
+}
+
+priv fn local_get(mut inst: WasmInstance, idx: u32) fails { PluginError } {
+    let f: u64 = inst.frames.len() - 1
+    let li: u64 = idx.to_u64()
+    if li >= inst.frames[f].locals.len() {
+        fail trap("local index out of range")
+    }
+    push(mut inst, inst.frames[f].locals[li])?
+}
+
+priv fn local_set(mut inst: WasmInstance, idx: u32) fails { PluginError } {
+    let v = pop_val(mut inst)?
+    let f: u64 = inst.frames.len() - 1
+    let li: u64 = idx.to_u64()
+    try {
+        inst.frames[f].locals.set(li, v)?
+    } catch {
+        std.NotFound {} => fail trap("local index out of range")
+    }
+}
+
+priv fn global_get(mut inst: WasmInstance, idx: u32) fails { PluginError } {
+    let i: u64 = idx.to_u64()
+    if i >= inst.globals.len() {
+        fail trap("global index out of range")
+    }
+    push(mut inst, inst.globals[i].value)?
+}
+
+priv fn global_set(mut inst: WasmInstance, idx: u32) fails { PluginError } {
+    let v = pop_val(mut inst)?
+    let i: u64 = idx.to_u64()
+    if i >= inst.globals.len() {
+        fail trap("global index out of range")
+    }
+    if !inst.globals[i].mutable {
+        fail trap("write to immutable global")
+    }
+    inst.globals[i].value = v
+}
+
+priv fn step(mut inst: WasmInstance) fails { PluginError } {
+    if inst.frames.len() == 0 {
+        return
+    }
+    let f: u64 = inst.frames.len() - 1
+    let fi: u64 = inst.frames[f].func.to_u64()
+    let ip: u32 = inst.frames[f].ip
+    let ipu: u64 = ip.to_u64()
+    if ipu >= inst.funcs[fi].code.len() {
+        do_return(mut inst)?
+        return
+    }
+    let instr: WasmInstr = inst.funcs[fi].code[ipu]
+    inst.frames[f].ip = ip + 1
+    if instr is .Unreachable {
+        fail trap("unreachable")
+    }
+    if instr is .Nop {
+        return
+    }
+    if instr is .Block { ty, end } {
+        push_label(mut inst, false, block_arity(ty), inst.stack.len(), end)
+        return
+    }
+    if instr is .Loop { ty: _, start, end: _ } {
+        push_label(mut inst, true, 0, inst.stack.len(), start)
+        return
+    }
+    if instr is .If { ty, else_pc, end } {
+        let c = pop_i32(mut inst)?
+        push_label(mut inst, false, block_arity(ty), inst.stack.len(), end)
+        if c == 0 {
+            inst.frames[f].ip = else_pc
+        }
+        return
+    }
+    if instr is .Else { end } {
+        inst.frames[f].ip = end
+        return
+    }
+    if instr is .End {
+        if inst.labels.len() <= inst.frames[f].label_base {
+            do_return(mut inst)?
+            return
+        }
+        let _lab = try {
+            inst.labels.pop()?
+        } catch {
+            std.NotFound {} => fail trap("label stack underflow")
+        }
+        if inst.labels.len() <= inst.frames[f].label_base {
+            do_return(mut inst)?
+        }
+        return
+    }
+    if instr is .Br { label } {
+        do_br(mut inst, label)?
+        return
+    }
+    if instr is .BrIf { label } {
+        let c = pop_i32(mut inst)?
+        if c != 0 {
+            do_br(mut inst, label)?
+        }
+        return
+    }
+    if instr is .Return {
+        do_return(mut inst)?
+        return
+    }
+    if instr is .Call { func } {
+        call_idx(mut inst, func)?
+        return
+    }
+    if instr is .Drop {
+        let _ = pop_val(mut inst)?
+        return
+    }
+    if instr is .Select {
+        let c = pop_i32(mut inst)?
+        let b = pop_val(mut inst)?
+        let a = pop_val(mut inst)?
+        if c != 0 {
+            push(mut inst, a)?
+        } else {
+            push(mut inst, b)?
+        }
+        return
+    }
+    if instr is .LocalGet { idx } {
+        local_get(mut inst, idx)?
+        return
+    }
+    if instr is .LocalSet { idx } {
+        local_set(mut inst, idx)?
+        return
+    }
+    if instr is .LocalTee { idx } {
+        let v = pop_val(mut inst)?
+        push(mut inst, v)?
+        let ftee: u64 = inst.frames.len() - 1
+        try {
+            inst.frames[ftee].locals.set(idx.to_u64(), v)?
+        } catch {
+            std.NotFound {} => fail trap("local index out of range")
+        }
+        return
+    }
+    if instr is .GlobalGet { idx } {
+        global_get(mut inst, idx)?
+        return
+    }
+    if instr is .GlobalSet { idx } {
+        global_set(mut inst, idx)?
+        return
+    }
+    if instr is .Load { kind, align: _, offset } {
+        exec_load(mut inst, kind, offset)?
+        return
+    }
+    if instr is .Store { kind, align: _, offset } {
+        exec_store(mut inst, kind, offset)?
+        return
+    }
+    if instr is .MemorySize {
+        push(mut inst, .I32((inst.memory.len() / WASM_PAGE).to_i32()))?
+        return
+    }
+    if instr is .MemoryGrow {
+        let d = pop_i32(mut inst)?.to_u32()
+        push(mut inst, .I32(grow_memory(mut inst, d)))?
+        return
+    }
+    if instr is .I32Const { value } {
+        push(mut inst, .I32(value))?
+        return
+    }
+    if instr is .I64Const { value } {
+        push(mut inst, .I64(value))?
+        return
+    }
+    if instr is .F32Const { bits } {
+        push(mut inst, .F32(std.f32.from_bits(bits)))?
+        return
+    }
+    if instr is .F64Const { bits } {
+        push(mut inst, .F64(std.f64.from_bits(bits)))?
+        return
+    }
+    if instr is .I32Eqz {
+        let x = pop_i32(mut inst)?
+        push(mut inst, .I32(if x == 0 { 1i32 } else { 0i32 }))?
+        return
+    }
+    if instr is .I64Eqz {
+        let x = pop_i64(mut inst)?
+        push(mut inst, .I32(if x == 0 { 1i32 } else { 0i32 }))?
+        return
+    }
+    if instr is .IRel { width, op } {
+        if width is .I32 {
+            let b = pop_i32(mut inst)?
+            let a = pop_i32(mut inst)?
+            push(mut inst, .I32(i_rel32(a, b, op)))?
+        } else {
+            let b = pop_i64(mut inst)?
+            let a = pop_i64(mut inst)?
+            push(mut inst, .I32(i_rel64(a, b, op)))?
+        }
+        return
+    }
+    if instr is .FRel { width, op } {
+        if width is .F32 {
+            let b = pop_f32(mut inst)?
+            let a = pop_f32(mut inst)?
+            push(mut inst, .I32(f_rel32(a, b, op)))?
+        } else {
+            let b = pop_f64(mut inst)?
+            let a = pop_f64(mut inst)?
+            push(mut inst, .I32(f_rel64(a, b, op)))?
+        }
+        return
+    }
+    if instr is .IBin { width, op } {
+        if width is .I32 {
+            let b = pop_i32(mut inst)?
+            let a = pop_i32(mut inst)?
+            push(mut inst, .I32(i32_bin(a, b, op)?))?
+        } else {
+            let b = pop_i64(mut inst)?
+            let a = pop_i64(mut inst)?
+            push(mut inst, .I64(i64_bin(a, b, op)?))?
+        }
+        return
+    }
+    if instr is .FBin { width, op } {
+        if width is .F32 {
+            let b = pop_f32(mut inst)?
+            let a = pop_f32(mut inst)?
+            push(mut inst, .F32(f32_bin(a, b, op)))?
+        } else {
+            let b = pop_f64(mut inst)?
+            let a = pop_f64(mut inst)?
+            push(mut inst, .F64(f64_bin(a, b, op)))?
+        }
+        return
+    }
+    if instr is .FUn { width, op } {
+        if width is .F32 {
+            let x = pop_f32(mut inst)?
+            push(mut inst, .F32(f32_un(x, op)))?
+        } else {
+            let x = pop_f64(mut inst)?
+            push(mut inst, .F64(f64_un(x, op)))?
+        }
+        return
+    }
+    if instr is .Convert { op } {
+        exec_convert(mut inst, op)?
+        return
+    }
+    fail trap("unimplemented instruction")
+}
+
+priv fn run(mut inst: WasmInstance) fails { PluginError } {
+    while inst.frames.len() > 0 {
+        burn(mut inst)?
+        step(mut inst)?
+    }
+}
+
+priv fn alloc_memory(min_pages: u32, max_pages: Option<u32>, limits: ResourceLimits) -> (Vec<u8>, Option<u32>) fails { PluginError } {
+    let minb: u64 = min_pages.to_u64() * WASM_PAGE
+    if minb > limits.max_memory_bytes {
+        fail plugin_err("memory_ceiling", "plugin memory min exceeds max_memory_bytes", "raise max_memory_bytes or lower the memory min")
+    }
+    let mem = Vec.filled<u8>(minb, 0u8)
+    (mem, max_pages)
+}
+
+/// Instantiates `module` under `limits`. Applies data segments. Does not run a start function.
+pub fn WasmInstance.instantiate(module: WasmModule, limits: ResourceLimits) -> WasmInstance fails { PluginError } {
+    if limits.max_fuel == 0 || limits.max_call_depth == 0 {
+        fail plugin_err("invalid_limits", "max_fuel and max_call_depth must be positive", "pass ResourceLimits.standard() or positive ceilings")
+    }
+    for tab in module.tables {
+        if tab.min.to_u64() > limits.max_table_elems {
+            fail plugin_err("table_ceiling", "table min exceeds max_table_elems", "raise max_table_elems")
+        }
+    }
+    let funcs: Vec<RtFunc> = []
+    let mem_from_import: Option<(u32, Option<u32>)> = .None
+    for im in module.imports {
+        if is_net_import(im.module, im.name) {
+            fail plugin_err("forbidden_import", "import '${im.module}.${im.name}' looks like net access", "plugins cannot import net, wasi, http, fetch, or sockets")
+        }
+        if im.kind is .Func { type_idx } {
+            let ty = lookup_type(module.types, type_idx)?
+            if is_host_log(im.module, im.name) {
+                expect_host_sig(ty, im.name)?
+                funcs.push(RtFunc { host: 1, ty: move ty, extra_locals: [], code: [] })
+            } else if is_host_emit(im.module, im.name) {
+                expect_host_sig(ty, im.name)?
+                funcs.push(RtFunc { host: 2, ty: move ty, extra_locals: [], code: [] })
+            } else {
+                fail plugin_err("unsupported_import", "unsupported host import '${im.module}.${im.name}'", "import env.host_log or env.host_emit_command only")
+            }
+        } else if im.kind is .Memory { min, max } {
+            mem_from_import = .Some((min, max))
+        } else if im.kind is .Table { min, max: _ } {
+            if min.to_u64() > limits.max_table_elems {
+                fail plugin_err("table_ceiling", "imported table exceeds max_table_elems", "raise max_table_elems")
+            }
+        } else {
+            fail plugin_err("unsupported_import", "imported globals are not served", "declare globals inside the module")
+        }
+    }
+    for fnc in module.funcs {
+        let ty = lookup_type(module.types, fnc.type_idx)?
+        funcs.push(RtFunc { host: 0, ty: move ty, extra_locals: fnc.locals.clone(), code: fnc.code.clone() })
+    }
+    let min_pages: u32 = 0
+    let max_pages: Option<u32> = .None
+    if mem_from_import is .Some((min, max)) {
+        min_pages = min
+        max_pages = max
+    } else if module.memories.len() > 0 {
+        min_pages = module.memories[0].min
+        max_pages = module.memories[0].max
+    }
+    let (memory, mem_max_pages) = alloc_memory(min_pages, max_pages, limits)?
+    let globals: Vec<GlobalSlot> = []
+    for g in module.globals {
+        globals.push(GlobalSlot { mutable: g.mutable, value: bits_to_val(g.init) })
+    }
+    let inst = WasmInstance {
+        funcs: move funcs,
+        memory: move memory,
+        mem_max_pages: mem_max_pages,
+        globals: move globals,
+        stack: [],
+        frames: [],
+        labels: [],
+        exports: Map.new(),
+        logs: [],
+        commands: [],
+        fuel_left: limits.max_fuel,
+        fuel_limit: limits.max_fuel,
+        command_count: 0,
+        limits: limits,
+    }
+    for d in module.data {
+        let off: u64 = d.offset.to_u64()
+        let n: u64 = d.bytes.len()
+        if off > inst.memory.len() || n > inst.memory.len() - off {
+            fail oob()
+        }
+        let i: u64 = 0
+        while i < n {
+            try {
+                inst.memory.set(off + i, d.bytes[i])?
+            } catch {
+                std.NotFound {} => fail oob()
+            }
+            i += 1
+        }
+    }
+    for ex in module.exports {
+        if ex.kind is .Func {
+            inst.exports.insert(ex.name.clone(), ex.idx)
+        }
+    }
+    inst
+}
+
+/// Calls exported function `export_name` with `args`. Fuel and host buffers persist on `inst`.
+pub fn WasmInstance.call(mut inst: WasmInstance, export_name: str, args: Vec<WasmVal>) -> Vec<WasmVal> fails { PluginError } {
+    let .Some(idx) = inst.exports.get_cloned(export_name) else {
+        fail plugin_err("missing_export", "export '${export_name}' is not a function", "export the command entry from the wasm module")
+    }
+    inst.stack.clear()
+    inst.frames.clear()
+    inst.labels.clear()
+    enter_func(mut inst, idx, args)?
+    run(mut inst)?
+    let out: Vec<WasmVal> = []
+    for i in 0..inst.stack.len() {
+        out.push(inst.stack[i])
+    }
+    out
+}
+
+/// Copies `len` bytes from linear memory at `addr`.
+pub fn WasmInstance.read_memory(inst: WasmInstance, addr: u32, len: u32) -> Vec<u8> fails { PluginError } {
+    let a: u64 = addr.to_u64()
+    let n: u64 = len.to_u64()
+    if a > inst.memory.len() || n > inst.memory.len() - a {
+        fail oob()
+    }
+    let out: Vec<u8> = []
+    out.push_bytes(inst.memory.view_of()[a..a + n])
+    out
+}
+
+/// Writes `data` into linear memory at `addr`.
+pub fn WasmInstance.write_memory(mut inst: WasmInstance, addr: u32, data: [u8]) fails { PluginError } {
+    let a: u64 = addr.to_u64()
+    let n: u64 = data.len()
+    if a > inst.memory.len() || n > inst.memory.len() - a {
+        fail oob()
+    }
+    let i: u64 = 0
+    while i < n {
+        try {
+            inst.memory.set(a + i, data[i])?
+        } catch {
+            std.NotFound {} => fail oob()
+        }
+        i += 1
+    }
+}
+
+/// Fuel units consumed since instantiate or the last reset.
+pub fn WasmInstance.fuel_consumed(inst: WasmInstance) -> u64 {
+    inst.fuel_limit - inst.fuel_left
+}
+
+/// JSON command strings the guest passed to `host_emit_command`.
+pub fn WasmInstance.emitted_commands(inst: WasmInstance) -> Vec<str> {
+    inst.commands.clone()
+}
+
+/// UTF-8 lines the guest passed to `host_log`.
+pub fn WasmInstance.logs(inst: WasmInstance) -> Vec<str> {
+    inst.logs.clone()
+}
+
+/// True when `name` is an exported function of this instance.
+pub fn WasmInstance.has_export(inst: WasmInstance, name: str) -> bool {
+    inst.exports.contains(name)
+}

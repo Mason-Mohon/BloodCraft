@@ -1,0 +1,15 @@
+.blood/
+target/
+build/
+dist/
+*.o
+*.a
+*.so
+*.dylib
+*.wasm
+*.profraw
+*.profdata
+/bloodcraft
+/bloodcraft-cli
+/bloodcraft-bench
+.DS_Store

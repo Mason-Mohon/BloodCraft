@@ -1,0 +1,4 @@
+Package {
+    name: "bc_plugin"
+    caps: []
+}

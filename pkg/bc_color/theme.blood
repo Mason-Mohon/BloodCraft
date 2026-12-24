@@ -1,0 +1,100 @@
+namespace bc_color
+
+/// Built-in SolidCraft palette families.
+@derive(Copy, Eq, Show)
+pub enum ThemeKind { Dark, Light }
+
+/// A value snapshot of sRGB tokens shared by the chrome and viewport.
+/// Borrow the snapshot in render loops to avoid copying all 32 tokens.
+/// Renderers working in linear light convert with to_linear at their boundary.
+@derive(Copy)
+pub struct CadTheme {
+    pub kind: ThemeKind,
+    pub bg_window: Rgba,
+    pub bg_panel: Rgba,
+    pub bg_ribbon: Rgba,
+    pub bg_elevated: Rgba,
+    pub bg_input: Rgba,
+    pub border: Rgba,
+    pub border_focus: Rgba,
+    pub text_primary: Rgba,
+    pub text_secondary: Rgba,
+    pub text_muted: Rgba,
+    pub accent: Rgba,
+    pub accent_hover: Rgba,
+    pub accent_pressed: Rgba,
+    pub danger: Rgba,
+    pub warning: Rgba,
+    pub success: Rgba,
+    pub vp_bg_top: Rgba,
+    pub vp_bg_bottom: Rgba,
+    pub vp_grid_major: Rgba,
+    pub vp_grid_minor: Rgba,
+    pub axis_x: Rgba,
+    pub axis_y: Rgba,
+    pub axis_z: Rgba,
+    pub selection: Rgba,
+    pub pre_highlight: Rgba,
+    pub sketch_constrained: Rgba,
+    pub sketch_underconstrained: Rgba,
+    pub sketch_construction: Rgba,
+    pub sketch_error: Rgba,
+    pub edge_visible: Rgba,
+    pub edge_hidden: Rgba,
+    pub section_cap: Rgba,
+}
+
+/// Dark chrome and the uniform dark viewport.
+pub fn CadTheme.dark() -> CadTheme {
+    CadTheme.for_kind(.Dark)
+}
+
+/// Light chrome and the light gradient viewport.
+pub fn CadTheme.light() -> CadTheme {
+    CadTheme.for_kind(.Light)
+}
+
+/// Resolve all tokens together. Axes, selection and section colors keep
+/// their meaning across palette switches.
+pub fn CadTheme.for_kind(k: ThemeKind) -> CadTheme {
+    let dark = k == .Dark
+    let accent = if dark { from_u8(58, 136, 238) } else { from_u8(38, 120, 218) }
+    let error = if dark { from_u8(240, 100, 96) } else { from_u8(214, 54, 54) }
+    // SolidCraft theme/src/palettes.rs maps window to file_background,
+    // ribbon to toolbar, elevated to dialog_body and input to control_fill.
+    CadTheme {
+        kind: k,
+        bg_window: if dark { from_u8(31, 35, 43) } else { from_u8(247, 249, 251) },
+        bg_panel: if dark { from_u8(39, 43, 52) } else { from_u8(250, 251, 252) },
+        bg_ribbon: if dark { from_u8(39, 43, 52) } else { from_u8(246, 247, 249) },
+        bg_elevated: if dark { from_u8(39, 43, 52) } else { from_u8(255, 255, 255) },
+        bg_input: if dark { from_u8(28, 31, 38) } else { from_u8(255, 255, 255) },
+        border: if dark { from_u8(63, 69, 82) } else { from_u8(208, 212, 220) },
+        border_focus: accent,
+        text_primary: if dark { from_u8(222, 226, 232) } else { from_u8(38, 42, 50) },
+        text_secondary: if dark { from_u8(180, 187, 200) } else { from_u8(74, 88, 104) },
+        text_muted: if dark { from_u8(148, 155, 168) } else { from_u8(110, 116, 128) },
+        accent,
+        accent_hover: if dark { from_u8(92, 160, 255) } else { from_u8(50, 139, 211) },
+        accent_pressed: if dark { from_u8(46, 99, 149) } else { from_u8(35, 110, 173) },
+        danger: error,
+        warning: if dark { from_u8(236, 170, 70) } else { from_u8(222, 150, 30) },
+        success: if dark { from_u8(143, 219, 154) } else { from_u8(39, 107, 44) },
+        vp_bg_top: if dark { from_u8(46, 52, 64) } else { from_u8(240, 243, 247) },
+        vp_bg_bottom: if dark { from_u8(46, 52, 64) } else { from_u8(203, 210, 221) },
+        vp_grid_major: if dark { from_u8(73, 79, 90) } else { from_u8(170, 178, 190) },
+        vp_grid_minor: if dark { from_u8(59, 65, 76) } else { from_u8(196, 202, 212) },
+        axis_x: from_u8(220, 60, 60),
+        axis_y: from_u8(60, 170, 60),
+        axis_z: from_u8(60, 100, 230),
+        selection: from_u8(0, 127, 255),
+        pre_highlight: from_u8(255, 128, 0),
+        sketch_constrained: if dark { from_u8(232, 234, 238) } else { from_u8(20, 20, 20) },
+        sketch_underconstrained: if dark { from_u8(64, 130, 255) } else { from_u8(30, 90, 200) },
+        sketch_construction: if dark { from_u8(167, 93, 0) } else { from_u8(156, 86, 0) },
+        sketch_error: error,
+        edge_visible: if dark { from_u8(16, 16, 18) } else { from_u8(40, 44, 52) },
+        edge_hidden: if dark { from_u8(84, 86, 90) } else { from_u8(108, 115, 125) },
+        section_cap: from_u8(214, 128, 72),
+    }
+}

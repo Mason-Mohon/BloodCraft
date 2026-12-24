@@ -1,0 +1,66 @@
+/// BloodCraft Layer 0 Parametric Expression Engine & Dimensional Unit Algebra (`bc_expr`).
+///
+/// Provides canonical CAD dimensional algebra (mm, rad, mm^2, mm^3, g, s, N, MPa),
+/// a flat-arena recursive-descent expression parser, a deterministic finite-checked evaluator,
+/// and a DAG-tracked parametric table with atomic batch updates, cycle detection, and rename propagation.
+namespace bc_expr
+
+/// Maximum accepted expression length in bytes.
+pub const MAX_EXPR_LEN: u64 = 4096
+
+/// Maximum allowed nesting depth for expressions (parentheses, unary chains, calls, ternary).
+pub const MAX_EXPR_DEPTH: u64 = 64
+
+/// Maximum number of arguments accepted in a single function call.
+pub const MAX_CALL_ARGS: u64 = 64
+
+/// Returns `true` if `name` is a built-in expression constant (`PI`, `pi`, `TAU`, `tau`, `E`, `e`, `true`, `false`).
+pub fn is_builtin_constant(name: str) -> bool {
+    match name {
+        "PI" | "pi" | "TAU" | "tau" | "E" | "e" | "true" | "false" => true
+        _ => false
+    }
+}
+
+/// Returns `true` if `name` is a built-in expression function.
+pub fn is_builtin_function(name: str) -> bool {
+    match name {
+        "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "atan2" => true
+        "sinh" | "cosh" | "tanh" | "asinh" | "acosh" | "atanh" => true
+        "sqrt" | "cbrt" | "abs" | "sign" => true
+        "min" | "max" | "clamp" => true
+        "floor" | "ceil" | "round" | "trunc" => true
+        "pow" | "exp" | "ln" | "log" | "log2" | "log10" | "hypot" => true
+        "deg" | "rad" | "if" | "mod" => true
+        "lt" | "le" | "gt" | "ge" | "eq" | "ne" => true
+        _ => false
+    }
+}
+
+/// Validates that `name` is a legal parameter identifier and does not collide with built-in constants.
+pub fn validate_param_name(name: str) fails { ExprError } {
+    if name.is_empty() {
+        fail ExprError { message: "parameter name cannot be empty", offset: 0 }
+    }
+    let first: u8 = name.byte(0)
+    if !is_ident_start_ascii(first) {
+        fail ExprError { message: "invalid parameter name `$name`: must start with a letter or `_`", offset: 0 }
+    }
+    for i in 1..name.len() {
+        let b: u8 = name.byte(i)
+        if !is_ident_continue_ascii(b) {
+            fail ExprError { message: "invalid parameter name `$name`: contains unsupported character", offset: i }
+        }
+    }
+    if is_builtin_constant(name) {
+        fail ExprError { message: "parameter name `$name` is a reserved constant", offset: 0 }
+    }
+}
+
+priv fn is_ident_start_ascii(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn is_ident_continue_ascii(b: u8) -> bool {
+    is_ident_start_ascii(b) || (b >= '0' && b <= '9')
+}

@@ -1,0 +1,747 @@
+namespace bc_math
+
+/// 3x3 row-major matrix of `f64`.
+@derive(Copy, Eq)
+pub struct Mat3 {
+    pub m00: f64, pub m01: f64, pub m02: f64
+    pub m10: f64, pub m11: f64, pub m12: f64
+    pub m20: f64, pub m21: f64, pub m22: f64
+}
+
+pub fn Mat3.identity() -> Mat3 {
+    Mat3 {
+        m00: 1.0, m01: 0.0, m02: 0.0
+        m10: 0.0, m11: 1.0, m12: 0.0
+        m20: 0.0, m21: 0.0, m22: 1.0
+    }
+}
+
+pub fn Mat3.zero() -> Mat3 {
+    Mat3 {
+        m00: 0.0, m01: 0.0, m02: 0.0
+        m10: 0.0, m11: 0.0, m12: 0.0
+        m20: 0.0, m21: 0.0, m22: 0.0
+    }
+}
+
+pub fn Mat3.from_cols(c0: Vec3, c1: Vec3, c2: Vec3) -> Mat3 {
+    Mat3 {
+        m00: c0.x, m01: c1.x, m02: c2.x
+        m10: c0.y, m11: c1.y, m12: c2.y
+        m20: c0.z, m21: c1.z, m22: c2.z
+    }
+}
+
+pub fn Mat3.from_rows(r0: Vec3, r1: Vec3, r2: Vec3) -> Mat3 {
+    Mat3 {
+        m00: r0.x, m01: r0.y, m02: r0.z
+        m10: r1.x, m11: r1.y, m12: r1.z
+        m20: r2.x, m21: r2.y, m22: r2.z
+    }
+}
+
+pub fn Mat3.mul_vec(m: Mat3, v: Vec3) -> Vec3 {
+    Vec3 {
+        x: m.m00 * v.x + m.m01 * v.y + m.m02 * v.z
+        y: m.m10 * v.x + m.m11 * v.y + m.m12 * v.z
+        z: m.m20 * v.x + m.m21 * v.y + m.m22 * v.z
+    }
+}
+
+pub fn Mat3.mul(a: Mat3, b: Mat3) -> Mat3 {
+    Mat3 {
+        m00: a.m00 * b.m00 + a.m01 * b.m10 + a.m02 * b.m20
+        m01: a.m00 * b.m01 + a.m01 * b.m11 + a.m02 * b.m21
+        m02: a.m00 * b.m02 + a.m01 * b.m12 + a.m02 * b.m22
+        m10: a.m10 * b.m00 + a.m11 * b.m10 + a.m12 * b.m20
+        m11: a.m10 * b.m01 + a.m11 * b.m11 + a.m12 * b.m21
+        m12: a.m10 * b.m02 + a.m11 * b.m12 + a.m12 * b.m22
+        m20: a.m20 * b.m00 + a.m21 * b.m10 + a.m22 * b.m20
+        m21: a.m20 * b.m01 + a.m21 * b.m11 + a.m22 * b.m21
+        m22: a.m20 * b.m02 + a.m21 * b.m12 + a.m22 * b.m22
+    }
+}
+
+pub fn Mat3.transpose(m: Mat3) -> Mat3 {
+    Mat3 {
+        m00: m.m00, m01: m.m10, m02: m.m20
+        m10: m.m01, m11: m.m11, m12: m.m21
+        m20: m.m02, m21: m.m12, m22: m.m22
+    }
+}
+
+pub fn Mat3.det(m: Mat3) -> f64 {
+    m.m00 * (m.m11 * m.m22 - m.m12 * m.m21)
+        - m.m01 * (m.m10 * m.m22 - m.m12 * m.m20)
+        + m.m02 * (m.m10 * m.m21 - m.m11 * m.m20)
+}
+
+pub fn Mat3.trace(m: Mat3) -> f64 {
+    m.m00 + m.m11 + m.m22
+}
+
+pub fn Mat3.frobenius_norm(m: Mat3) -> f64 {
+    std.f64.sqrt(
+        m.m00 * m.m00 + m.m01 * m.m01 + m.m02 * m.m02
+            + m.m10 * m.m10 + m.m11 * m.m11 + m.m12 * m.m12
+            + m.m20 * m.m20 + m.m21 * m.m21 + m.m22 * m.m22
+    )
+}
+
+pub fn Mat3.try_inverse(m: Mat3) -> Option<Mat3> {
+    let d = m.det()
+    if !std.f64.is_finite(d) || std.f64.abs(d) <= EPS * EPS { return .None }
+    let inv = 1.0 / d
+    .Some(Mat3 {
+        m00: (m.m11 * m.m22 - m.m12 * m.m21) * inv
+        m01: (m.m02 * m.m21 - m.m01 * m.m22) * inv
+        m02: (m.m01 * m.m12 - m.m02 * m.m11) * inv
+        m10: (m.m12 * m.m20 - m.m10 * m.m22) * inv
+        m11: (m.m00 * m.m22 - m.m02 * m.m20) * inv
+        m12: (m.m02 * m.m10 - m.m00 * m.m12) * inv
+        m20: (m.m10 * m.m21 - m.m11 * m.m20) * inv
+        m21: (m.m01 * m.m20 - m.m00 * m.m21) * inv
+        m22: (m.m00 * m.m11 - m.m01 * m.m10) * inv
+    })
+}
+
+pub fn Mat3.solve_3x3(m: Mat3, b: Vec3) -> Option<Vec3> {
+    let inv = m.try_inverse()?
+    .Some(inv.mul_vec(b))
+}
+
+pub fn Mat3.rotation_x(rad: f64) -> Mat3 {
+    let (s, c) = std.f64.sin_cos(rad)
+    Mat3 {
+        m00: 1.0, m01: 0.0, m02: 0.0
+        m10: 0.0, m11: c,   m12: -s
+        m20: 0.0, m21: s,   m22: c
+    }
+}
+
+pub fn Mat3.rotation_y(rad: f64) -> Mat3 {
+    let (s, c) = std.f64.sin_cos(rad)
+    Mat3 {
+        m00: c,   m01: 0.0, m02: s
+        m10: 0.0, m11: 1.0, m12: 0.0
+        m20: -s,  m21: 0.0, m22: c
+    }
+}
+
+pub fn Mat3.rotation_z(rad: f64) -> Mat3 {
+    let (s, c) = std.f64.sin_cos(rad)
+    Mat3 {
+        m00: c,   m01: -s,  m02: 0.0
+        m10: s,   m11: c,   m12: 0.0
+        m20: 0.0, m21: 0.0, m22: 1.0
+    }
+}
+
+pub fn Mat3.rotation_axis_angle(axis: Vec3, rad: f64) -> Mat3 {
+    let a = axis.try_normalize() ?? Vec3.unit_z()
+    let (s, c) = std.f64.sin_cos(rad)
+    let omc = 1.0 - c
+    Mat3 {
+        m00: c + a.x * a.x * omc,        m01: a.x * a.y * omc - a.z * s, m02: a.x * a.z * omc + a.y * s
+        m10: a.y * a.x * omc + a.z * s,  m11: c + a.y * a.y * omc,       m12: a.y * a.z * omc - a.x * s
+        m20: a.z * a.x * omc - a.y * s,  m21: a.z * a.y * omc + a.x * s, m22: c + a.z * a.z * omc
+    }
+}
+
+/// 4x4 row-major matrix of `f64` for affine and projective transforms.
+@derive(Copy, Eq)
+pub struct Mat4 {
+    pub m: [f64; 16]
+}
+
+pub fn Mat4.identity() -> Mat4 {
+    Mat4 {
+        m: [
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ]
+    }
+}
+
+pub fn Mat4.zero() -> Mat4 {
+    Mat4 { m: [0.0; 16] }
+}
+
+pub fn Mat4.at(mat: Mat4, r: u64, c: u64) -> f64 {
+    mat.m[r * 4 + c]
+}
+
+pub fn Mat4.translation(t: Vec3) -> Mat4 {
+    Mat4 {
+        m: [
+            1.0, 0.0, 0.0, t.x,
+            0.0, 1.0, 0.0, t.y,
+            0.0, 0.0, 1.0, t.z,
+            0.0, 0.0, 0.0, 1.0,
+        ]
+    }
+}
+
+pub fn Mat4.scale(s: Vec3) -> Mat4 {
+    Mat4 {
+        m: [
+            s.x, 0.0, 0.0, 0.0,
+            0.0, s.y, 0.0, 0.0,
+            0.0, 0.0, s.z, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ]
+    }
+}
+
+pub fn Mat4.from_mat3_translation(r: Mat3, t: Vec3) -> Mat4 {
+    Mat4 {
+        m: [
+            r.m00, r.m01, r.m02, t.x,
+            r.m10, r.m11, r.m12, t.y,
+            r.m20, r.m21, r.m22, t.z,
+            0.0,   0.0,   0.0,   1.0,
+        ]
+    }
+}
+
+pub fn Mat4.rotation_x(rad: f64) -> Mat4 { Mat4.from_mat3_translation(Mat3.rotation_x(rad), Vec3.zero()) }
+pub fn Mat4.rotation_y(rad: f64) -> Mat4 { Mat4.from_mat3_translation(Mat3.rotation_y(rad), Vec3.zero()) }
+pub fn Mat4.rotation_z(rad: f64) -> Mat4 { Mat4.from_mat3_translation(Mat3.rotation_z(rad), Vec3.zero()) }
+pub fn Mat4.rotation_axis_angle(axis: Vec3, rad: f64) -> Mat4 {
+    Mat4.from_mat3_translation(Mat3.rotation_axis_angle(axis, rad), Vec3.zero())
+}
+
+pub fn Mat4.mul(a: Mat4, b: Mat4) -> Mat4 {
+    let out: [f64; 16] = [0.0; 16]
+    for r in 0..4u64 {
+        for c in 0..4u64 {
+            out[r * 4 + c] =
+                a.m[r * 4 + 0] * b.m[0 * 4 + c]
+                + a.m[r * 4 + 1] * b.m[1 * 4 + c]
+                + a.m[r * 4 + 2] * b.m[2 * 4 + c]
+                + a.m[r * 4 + 3] * b.m[3 * 4 + c]
+        }
+    }
+    Mat4 { m: out }
+}
+
+pub fn Mat4.transform_vec4(a: Mat4, v: Vec4) -> Vec4 {
+    Vec4 {
+        x: a.m[0] * v.x + a.m[1] * v.y + a.m[2] * v.z + a.m[3] * v.w
+        y: a.m[4] * v.x + a.m[5] * v.y + a.m[6] * v.z + a.m[7] * v.w
+        z: a.m[8] * v.x + a.m[9] * v.y + a.m[10] * v.z + a.m[11] * v.w
+        w: a.m[12] * v.x + a.m[13] * v.y + a.m[14] * v.z + a.m[15] * v.w
+    }
+}
+
+pub fn Mat4.transform_point(a: Mat4, p: Vec3) -> Vec3 {
+    let w = a.m[12] * p.x + a.m[13] * p.y + a.m[14] * p.z + a.m[15]
+    let inv_w = if std.f64.abs(w) > EPS { 1.0 / w } else { 1.0 }
+    Vec3 {
+        x: (a.m[0] * p.x + a.m[1] * p.y + a.m[2] * p.z + a.m[3]) * inv_w
+        y: (a.m[4] * p.x + a.m[5] * p.y + a.m[6] * p.z + a.m[7]) * inv_w
+        z: (a.m[8] * p.x + a.m[9] * p.y + a.m[10] * p.z + a.m[11]) * inv_w
+    }
+}
+
+pub fn Mat4.transform_vector(a: Mat4, v: Vec3) -> Vec3 {
+    Vec3 {
+        x: a.m[0] * v.x + a.m[1] * v.y + a.m[2] * v.z
+        y: a.m[4] * v.x + a.m[5] * v.y + a.m[6] * v.z
+        z: a.m[8] * v.x + a.m[9] * v.y + a.m[10] * v.z
+    }
+}
+
+pub fn Mat4.upper_mat3(a: Mat4) -> Mat3 {
+    Mat3 {
+        m00: a.m[0], m01: a.m[1], m02: a.m[2]
+        m10: a.m[4], m11: a.m[5], m12: a.m[6]
+        m20: a.m[8], m21: a.m[9], m22: a.m[10]
+    }
+}
+
+pub fn Mat4.transform_normal(a: Mat4, n: Vec3) -> Vec3 {
+    let lin = a.upper_mat3()
+    match lin.try_inverse() {
+        .Some(inv) => inv.transpose().mul_vec(n).normalize()
+        .None => lin.mul_vec(n).normalize()
+    }
+}
+
+pub fn Mat4.transpose(a: Mat4) -> Mat4 {
+    let out: [f64; 16] = [0.0; 16]
+    for r in 0..4u64 {
+        for c in 0..4u64 {
+            out[c * 4 + r] = a.m[r * 4 + c]
+        }
+    }
+    Mat4 { m: out }
+}
+
+pub fn Mat4.try_inverse(a: Mat4) -> Option<Mat4> {
+    let m = a.m
+    let inv: [f64; 16] = [0.0; 16]
+    inv[0] = m[5] * m[10] * m[15] - m[5] * m[11] * m[14] - m[9] * m[6] * m[15]
+        + m[9] * m[7] * m[14] + m[13] * m[6] * m[11] - m[13] * m[7] * m[10]
+    inv[4] = -m[4] * m[10] * m[15] + m[4] * m[11] * m[14] + m[8] * m[6] * m[15]
+        - m[8] * m[7] * m[14] - m[12] * m[6] * m[11] + m[12] * m[7] * m[10]
+    inv[8] = m[4] * m[9] * m[15] - m[4] * m[11] * m[13] - m[8] * m[5] * m[15]
+        + m[8] * m[7] * m[13] + m[12] * m[5] * m[11] - m[12] * m[7] * m[9]
+    inv[12] = -m[4] * m[9] * m[14] + m[4] * m[10] * m[13] + m[8] * m[5] * m[14]
+        - m[8] * m[6] * m[13] - m[12] * m[5] * m[10] + m[12] * m[6] * m[9]
+    inv[1] = -m[1] * m[10] * m[15] + m[1] * m[11] * m[14] + m[9] * m[2] * m[15]
+        - m[9] * m[3] * m[14] - m[13] * m[2] * m[11] + m[13] * m[3] * m[10]
+    inv[5] = m[0] * m[10] * m[15] - m[0] * m[11] * m[14] - m[8] * m[2] * m[15]
+        + m[8] * m[3] * m[14] + m[12] * m[2] * m[11] - m[12] * m[3] * m[10]
+    inv[9] = -m[0] * m[9] * m[15] + m[0] * m[11] * m[13] + m[8] * m[1] * m[15]
+        - m[8] * m[3] * m[13] - m[12] * m[1] * m[11] + m[12] * m[3] * m[9]
+    inv[13] = m[0] * m[9] * m[14] - m[0] * m[10] * m[13] - m[8] * m[1] * m[14]
+        + m[8] * m[2] * m[13] + m[12] * m[1] * m[10] - m[12] * m[2] * m[9]
+    inv[2] = m[1] * m[6] * m[15] - m[1] * m[7] * m[14] - m[5] * m[2] * m[15]
+        + m[5] * m[3] * m[14] + m[13] * m[2] * m[7] - m[13] * m[3] * m[6]
+    inv[6] = -m[0] * m[6] * m[15] + m[0] * m[7] * m[14] + m[4] * m[2] * m[15]
+        - m[4] * m[3] * m[14] - m[12] * m[2] * m[7] + m[12] * m[3] * m[6]
+    inv[10] = m[0] * m[5] * m[15] - m[0] * m[7] * m[13] - m[4] * m[1] * m[15]
+        + m[4] * m[3] * m[13] + m[12] * m[1] * m[7] - m[12] * m[3] * m[5]
+    inv[14] = -m[0] * m[5] * m[14] + m[0] * m[6] * m[13] + m[4] * m[1] * m[14]
+        - m[4] * m[2] * m[13] - m[12] * m[1] * m[6] + m[12] * m[2] * m[5]
+    inv[3] = -m[1] * m[6] * m[11] + m[1] * m[7] * m[10] + m[5] * m[2] * m[11]
+        - m[5] * m[3] * m[10] - m[9] * m[2] * m[7] + m[9] * m[3] * m[6]
+    inv[7] = m[0] * m[6] * m[11] - m[0] * m[7] * m[10] - m[4] * m[2] * m[11]
+        + m[4] * m[3] * m[10] + m[8] * m[2] * m[7] - m[8] * m[3] * m[6]
+    inv[11] = -m[0] * m[5] * m[11] + m[0] * m[7] * m[9] + m[4] * m[1] * m[11]
+        - m[4] * m[3] * m[9] - m[8] * m[1] * m[7] + m[8] * m[3] * m[5]
+    inv[15] = m[0] * m[5] * m[10] - m[0] * m[6] * m[9] - m[4] * m[1] * m[10]
+        + m[4] * m[2] * m[9] + m[8] * m[1] * m[6] - m[8] * m[2] * m[5]
+    let det = m[0] * inv[0] + m[1] * inv[4] + m[2] * inv[8] + m[3] * inv[12]
+    if !std.f64.is_finite(det) || std.f64.abs(det) <= EPS * EPS { return .None }
+    let s = 1.0 / det
+    for i in 0..16u64 { inv[i] = inv[i] * s }
+    .Some(Mat4 { m: inv })
+}
+
+pub fn Mat4.det(a: Mat4) -> f64 {
+    let m = a.m
+    let c0 = m[5] * m[10] * m[15] - m[5] * m[11] * m[14] - m[9] * m[6] * m[15]
+        + m[9] * m[7] * m[14] + m[13] * m[6] * m[11] - m[13] * m[7] * m[10]
+    let c4 = -m[4] * m[10] * m[15] + m[4] * m[11] * m[14] + m[8] * m[6] * m[15]
+        - m[8] * m[7] * m[14] - m[12] * m[6] * m[11] + m[12] * m[7] * m[10]
+    let c8 = m[4] * m[9] * m[15] - m[4] * m[11] * m[13] - m[8] * m[5] * m[15]
+        + m[8] * m[7] * m[13] + m[12] * m[5] * m[11] - m[12] * m[7] * m[9]
+    let c12 = -m[4] * m[9] * m[14] + m[4] * m[10] * m[13] + m[8] * m[5] * m[14]
+        - m[8] * m[6] * m[13] - m[12] * m[5] * m[10] + m[12] * m[6] * m[9]
+    m[0] * c0 + m[1] * c4 + m[2] * c8 + m[3] * c12
+}
+
+pub fn Mat4.look_at(eye: Vec3, target: Vec3, up: Vec3) -> Mat4 {
+    let f = target.sub(eye).normalize()
+    let s = f.cross(up).normalize()
+    let u = s.cross(f)
+    Mat4 {
+        m: [
+            s.x,  s.y,  s.z, -s.dot(eye),
+            u.x,  u.y,  u.z, -u.dot(eye),
+            -f.x, -f.y, -f.z, f.dot(eye),
+            0.0,  0.0,  0.0, 1.0,
+        ]
+    }
+}
+
+pub fn Mat4.perspective(fov_y_rad: f64, aspect: f64, near: f64, far: f64) -> Mat4 {
+    let f = 1.0 / std.f64.tan(fov_y_rad * 0.5)
+    let nf = 1.0 / (near - far)
+    Mat4 {
+        m: [
+            f / aspect, 0.0, 0.0, 0.0,
+            0.0,        f,   0.0, 0.0,
+            0.0,        0.0, (far + near) * nf, 2.0 * far * near * nf,
+            0.0,        0.0, -1.0, 0.0,
+        ]
+    }
+}
+
+pub fn Mat4.orthographic(left: f64, right: f64, bottom: f64, top: f64, near: f64, far: f64) -> Mat4 {
+    let rl = 1.0 / (right - left)
+    let tb = 1.0 / (top - bottom)
+    let fn_inv = 1.0 / (far - near)
+    Mat4 {
+        m: [
+            2.0 * rl, 0.0,      0.0,          -(right + left) * rl,
+            0.0,      2.0 * tb, 0.0,          -(top + bottom) * tb,
+            0.0,      0.0,      -2.0 * fn_inv, -(far + near) * fn_inv,
+            0.0,      0.0,      0.0,          1.0,
+        ]
+    }
+}
+
+pub fn Mat4.approx_eq(a: Mat4, b: Mat4, tol: f64) -> bool {
+    for i in 0..16u64 {
+        if std.f64.abs(a.m[i] - b.m[i]) > tol { return false }
+    }
+    true
+}
+
+/// Hamilton quaternion `(x, y, z, w)`.
+@derive(Copy, Eq, Show)
+pub struct Quat {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub w: f64
+}
+
+pub fn Quat.identity() -> Quat { Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 } }
+
+pub fn Quat.from_axis_angle(axis: Vec3, rad: f64) -> Quat {
+    let a = axis.try_normalize() ?? Vec3.unit_z()
+    let (s, c) = std.f64.sin_cos(rad * 0.5)
+    Quat { x: a.x * s, y: a.y * s, z: a.z * s, w: c }
+}
+
+pub fn Quat.from_euler_xyz(rx: f64, ry: f64, rz: f64) -> Quat {
+    let qx = Quat.from_axis_angle(Vec3.unit_x(), rx)
+    let qy = Quat.from_axis_angle(Vec3.unit_y(), ry)
+    let qz = Quat.from_axis_angle(Vec3.unit_z(), rz)
+    qz.mul(qy).mul(qx)
+}
+
+pub fn Quat.from_rotation_arc(from: Vec3, to: Vec3) -> Quat {
+    let a = from.normalize()
+    let b = to.normalize()
+    let d = a.dot(b)
+    if d >= 1.0 - EPS { return Quat.identity() }
+    if d <= -1.0 + EPS {
+        let (orth, _) = a.orthogonal_basis()
+        return Quat.from_axis_angle(orth, std.f64.PI)
+    }
+    let c = a.cross(b)
+    let s = std.f64.sqrt((1.0 + d) * 2.0)
+    Quat { x: c.x / s, y: c.y / s, z: c.z / s, w: s * 0.5 }.normalize()
+}
+
+pub fn Quat.mul(a: Quat, b: Quat) -> Quat {
+    Quat {
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z
+    }
+}
+
+pub fn Quat.conjugate(q: Quat) -> Quat { Quat { x: -q.x, y: -q.y, z: -q.z, w: q.w } }
+
+pub fn Quat.normalize(q: Quat) -> Quat {
+    let l = std.f64.sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w)
+    if !std.f64.is_finite(l) || l <= EPS { Quat.identity() }
+    else { Quat { x: q.x / l, y: q.y / l, z: q.z / l, w: q.w / l } }
+}
+
+pub fn Quat.rotate_vec3(q: Quat, v: Vec3) -> Vec3 {
+    let qv = Vec3.new(q.x, q.y, q.z)
+    let t = qv.cross(v).scale(2.0)
+    v.add(t.scale(q.w)).add(qv.cross(t))
+}
+
+pub fn Quat.to_mat3(q: Quat) -> Mat3 {
+    let n = q.normalize()
+    let xx = n.x * n.x
+    let yy = n.y * n.y
+    let zz = n.z * n.z
+    let xy = n.x * n.y
+    let xz = n.x * n.z
+    let yz = n.y * n.z
+    let wx = n.w * n.x
+    let wy = n.w * n.y
+    let wz = n.w * n.z
+    Mat3 {
+        m00: 1.0 - 2.0 * (yy + zz), m01: 2.0 * (xy - wz),       m02: 2.0 * (xz + wy)
+        m10: 2.0 * (xy + wz),       m11: 1.0 - 2.0 * (xx + zz), m12: 2.0 * (yz - wx)
+        m20: 2.0 * (xz - wy),       m21: 2.0 * (yz + wx),       m22: 1.0 - 2.0 * (xx + yy)
+    }
+}
+
+pub fn Quat.to_mat4(q: Quat) -> Mat4 {
+    Mat4.from_mat3_translation(q.to_mat3(), Vec3.zero())
+}
+
+pub fn Quat.slerp(a: Quat, b: Quat, t: f64) -> Quat {
+    let dot_raw = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w
+    let (bx, by, bz, bw, dot) = if dot_raw < 0.0 {
+        (-b.x, -b.y, -b.z, -b.w, -dot_raw)
+    } else {
+        (b.x, b.y, b.z, b.w, dot_raw)
+    }
+    if dot > 0.9995 {
+        return Quat {
+            x: a.x + (bx - a.x) * t
+            y: a.y + (by - a.y) * t
+            z: a.z + (bz - a.z) * t
+            w: a.w + (bw - a.w) * t
+        }.normalize()
+    }
+    let theta = std.f64.acos(clamp_f64(dot, -1.0, 1.0))
+    let sin_t = std.f64.sin(theta)
+    let w0 = std.f64.sin((1.0 - t) * theta) / sin_t
+    let w1 = std.f64.sin(t * theta) / sin_t
+    Quat {
+        x: a.x * w0 + bx * w1
+        y: a.y * w0 + by * w1
+        z: a.z * w0 + bz * w1
+        w: a.w * w0 + bw * w1
+    }.normalize()
+}
+
+/// Oriented 3D plane with right-handed local axes `(x_axis, y_axis, normal)`.
+@derive(Copy, Eq)
+pub struct Plane {
+    pub origin: Vec3
+    pub normal: Vec3
+    pub x_axis: Vec3
+    pub y_axis: Vec3
+}
+
+pub fn Plane.xy() -> Plane {
+    Plane { origin: Vec3.zero(), normal: Vec3.unit_z(), x_axis: Vec3.unit_x(), y_axis: Vec3.unit_y() }
+}
+
+pub fn Plane.xz() -> Plane {
+    Plane { origin: Vec3.zero(), normal: Vec3.new(0.0, -1.0, 0.0), x_axis: Vec3.unit_x(), y_axis: Vec3.unit_z() }
+}
+
+pub fn Plane.yz() -> Plane {
+    Plane { origin: Vec3.zero(), normal: Vec3.unit_x(), x_axis: Vec3.unit_y(), y_axis: Vec3.unit_z() }
+}
+
+pub fn Plane.from_origin_normal(origin: Vec3, normal: Vec3) -> Plane {
+    let n = normal.try_normalize() ?? Vec3.unit_z()
+    let (u, v) = n.orthogonal_basis()
+    Plane { origin, normal: n, x_axis: u, y_axis: v }
+}
+
+pub fn Plane.from_three_points(a: Vec3, b: Vec3, c: Vec3) -> Option<Plane> {
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let n = ab.cross(ac).try_normalize()?
+    let x = ab.try_normalize()?
+    let y = n.cross(x).normalize()
+    .Some(Plane { origin: a, normal: n, x_axis: x, y_axis: y })
+}
+
+pub fn Plane.signed_distance(pl: Plane, p: Vec3) -> f64 {
+    p.sub(pl.origin).dot(pl.normal)
+}
+
+pub fn Plane.project_point(pl: Plane, p: Vec3) -> Vec3 {
+    let d = pl.signed_distance(p)
+    p.sub(pl.normal.scale(d))
+}
+
+pub fn Plane.project_to_2d(pl: Plane, p: Vec3) -> Vec2 {
+    let rel = p.sub(pl.origin)
+    Vec2.new(rel.dot(pl.x_axis), rel.dot(pl.y_axis))
+}
+
+pub fn Plane.unproject_2d(pl: Plane, p2: Vec2) -> Vec3 {
+    pl.origin.add(pl.x_axis.scale(p2.x)).add(pl.y_axis.scale(p2.y))
+}
+
+pub fn Plane.offset(pl: Plane, dist: f64) -> Plane {
+    Plane { origin: pl.origin.add(pl.normal.scale(dist)), ..pl }
+}
+
+pub fn Plane.flip(pl: Plane) -> Plane {
+    Plane { origin: pl.origin, normal: pl.normal.neg(), x_axis: pl.x_axis, y_axis: pl.y_axis.neg() }
+}
+
+/// 2D ray.
+@derive(Copy, Eq)
+pub struct Ray2 {
+    pub origin: Vec2
+    pub dir: Vec2
+}
+
+pub fn Ray2.new(origin: Vec2, dir: Vec2) -> Ray2 { Ray2 { origin, dir: dir.normalize() } }
+pub fn Ray2.at(r: Ray2, t: f64) -> Vec2 { r.origin.add(r.dir.scale(t)) }
+
+/// 3D ray.
+@derive(Copy, Eq)
+pub struct Ray3 {
+    pub origin: Vec3
+    pub dir: Vec3
+}
+
+pub fn Ray3.new(origin: Vec3, dir: Vec3) -> Ray3 { Ray3 { origin, dir: dir.normalize() } }
+pub fn Ray3.at(r: Ray3, t: f64) -> Vec3 { r.origin.add(r.dir.scale(t)) }
+
+pub fn Plane.intersect_ray(pl: Plane, ray: Ray3) -> Option<f64> {
+    let denom = pl.normal.dot(ray.dir)
+    if std.f64.abs(denom) <= EPS { return .None }
+    let t = pl.origin.sub(ray.origin).dot(pl.normal) / denom
+    .Some(t)
+}
+
+pub fn Plane.intersect_plane(a: Plane, b: Plane) -> Option<Ray3> {
+    let dir = a.normal.cross(b.normal)
+    let len_sq = dir.len_sq()
+    if len_sq <= EPS * EPS { return .None }
+    let da = a.normal.dot(a.origin)
+    let db = b.normal.dot(b.origin)
+    let p = b.normal.scale(da).sub(a.normal.scale(db)).cross(dir).scale(1.0 / len_sq)
+    .Some(Ray3 { origin: p, dir: dir.normalize() })
+}
+
+pub fn Ray3.closest_point_to_point(r: Ray3, p: Vec3) -> (f64, Vec3) {
+    let t = p.sub(r.origin).dot(r.dir)
+    (t, r.at(t))
+}
+
+pub fn Ray3.distance_to_point(r: Ray3, p: Vec3) -> f64 {
+    let (_, cp) = r.closest_point_to_point(p)
+    cp.dist(p)
+}
+
+/// 2D axis-aligned bounding box.
+@derive(Copy, Eq)
+pub struct Aabb2 {
+    pub min: Vec2
+    pub max: Vec2
+}
+
+pub fn Aabb2.empty() -> Aabb2 {
+    Aabb2 {
+        min: Vec2.new(std.f64.INFINITY, std.f64.INFINITY)
+        max: Vec2.new(std.f64.NEG_INFINITY, std.f64.NEG_INFINITY)
+    }
+}
+
+pub fn Aabb2.from_point(p: Vec2) -> Aabb2 { Aabb2 { min: p, max: p } }
+pub fn Aabb2.is_empty(b: Aabb2) -> bool { b.min.x > b.max.x || b.min.y > b.max.y }
+pub fn Aabb2.include_point(b: Aabb2, p: Vec2) -> Aabb2 { Aabb2 { min: b.min.min_elem(p), max: b.max.max_elem(p) } }
+pub fn Aabb2.union(a: Aabb2, b: Aabb2) -> Aabb2 { Aabb2 { min: a.min.min_elem(b.min), max: a.max.max_elem(b.max) } }
+pub fn Aabb2.size(b: Aabb2) -> Vec2 { if b.is_empty() { Vec2.zero() } else { b.max.sub(b.min) } }
+pub fn Aabb2.center(b: Aabb2) -> Vec2 { b.min.add(b.max).scale(0.5) }
+pub fn Aabb2.intersects(a: Aabb2, b: Aabb2) -> bool {
+    !a.is_empty() && !b.is_empty()
+        && a.min.x <= b.max.x && a.max.x >= b.min.x
+        && a.min.y <= b.max.y && a.max.y >= b.min.y
+}
+
+/// 3D axis-aligned bounding box.
+@derive(Copy, Eq)
+pub struct Aabb3 {
+    pub min: Vec3
+    pub max: Vec3
+}
+
+pub fn Aabb3.empty() -> Aabb3 {
+    Aabb3 {
+        min: Vec3.new(std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY)
+        max: Vec3.new(std.f64.NEG_INFINITY, std.f64.NEG_INFINITY, std.f64.NEG_INFINITY)
+    }
+}
+
+pub fn Aabb3.from_point(p: Vec3) -> Aabb3 { Aabb3 { min: p, max: p } }
+pub fn Aabb3.from_min_max(min: Vec3, max: Vec3) -> Aabb3 { Aabb3 { min, max } }
+pub fn Aabb3.is_empty(b: Aabb3) -> bool { b.min.x > b.max.x || b.min.y > b.max.y || b.min.z > b.max.z }
+pub fn Aabb3.include_point(b: Aabb3, p: Vec3) -> Aabb3 { Aabb3 { min: b.min.min_elem(p), max: b.max.max_elem(p) } }
+pub fn Aabb3.union(a: Aabb3, b: Aabb3) -> Aabb3 { Aabb3 { min: a.min.min_elem(b.min), max: a.max.max_elem(b.max) } }
+
+pub fn Aabb3.intersects(a: Aabb3, b: Aabb3) -> bool {
+    !a.is_empty() && !b.is_empty()
+        && a.min.x <= b.max.x && a.max.x >= b.min.x
+        && a.min.y <= b.max.y && a.max.y >= b.min.y
+        && a.min.z <= b.max.z && a.max.z >= b.min.z
+}
+
+pub fn Aabb3.contains_point(b: Aabb3, p: Vec3) -> bool {
+    !b.is_empty()
+        && p.x >= b.min.x && p.x <= b.max.x
+        && p.y >= b.min.y && p.y <= b.max.y
+        && p.z >= b.min.z && p.z <= b.max.z
+}
+
+pub fn Aabb3.size(b: Aabb3) -> Vec3 { if b.is_empty() { Vec3.zero() } else { b.max.sub(b.min) } }
+pub fn Aabb3.center(b: Aabb3) -> Vec3 { b.min.add(b.max).scale(0.5) }
+pub fn Aabb3.expand(b: Aabb3, margin: f64) -> Aabb3 {
+    let m = Vec3.new(margin, margin, margin)
+    Aabb3 { min: b.min.sub(m), max: b.max.add(m) }
+}
+
+pub fn Aabb3.surface_area(b: Aabb3) -> f64 {
+    let s = b.size()
+    2.0 * (s.x * s.y + s.y * s.z + s.z * s.x)
+}
+
+pub fn Aabb3.volume(b: Aabb3) -> f64 {
+    let s = b.size()
+    s.x * s.y * s.z
+}
+
+pub fn Aabb3.intersect_ray(b: Aabb3, ray: Ray3) -> Option<(f64, f64)> {
+    if b.is_empty() { return .None }
+    let tmin: f64 = 0.0
+    let tmax: f64 = std.f64.INFINITY
+    // X slab
+    if std.f64.abs(ray.dir.x) <= EPS {
+        if ray.origin.x < b.min.x || ray.origin.x > b.max.x { return .None }
+    } else {
+        let inv = 1.0 / ray.dir.x
+        let t1 = (b.min.x - ray.origin.x) * inv
+        let t2 = (b.max.x - ray.origin.x) * inv
+        tmin = std.f64.max(tmin, std.f64.min(t1, t2))
+        tmax = std.f64.min(tmax, std.f64.max(t1, t2))
+    }
+    // Y slab
+    if std.f64.abs(ray.dir.y) <= EPS {
+        if ray.origin.y < b.min.y || ray.origin.y > b.max.y { return .None }
+    } else {
+        let inv = 1.0 / ray.dir.y
+        let t1 = (b.min.y - ray.origin.y) * inv
+        let t2 = (b.max.y - ray.origin.y) * inv
+        tmin = std.f64.max(tmin, std.f64.min(t1, t2))
+        tmax = std.f64.min(tmax, std.f64.max(t1, t2))
+    }
+    // Z slab
+    if std.f64.abs(ray.dir.z) <= EPS {
+        if ray.origin.z < b.min.z || ray.origin.z > b.max.z { return .None }
+    } else {
+        let inv = 1.0 / ray.dir.z
+        let t1 = (b.min.z - ray.origin.z) * inv
+        let t2 = (b.max.z - ray.origin.z) * inv
+        tmin = std.f64.max(tmin, std.f64.min(t1, t2))
+        tmax = std.f64.min(tmax, std.f64.max(t1, t2))
+    }
+    if tmax >= tmin { .Some((tmin, tmax)) } else { .None }
+}
+
+/// Closed real interval `[lo, hi]` for interval arithmetic.
+@derive(Copy, Eq)
+pub struct Interval {
+    pub lo: f64
+    pub hi: f64
+}
+
+pub fn Interval.new(lo: f64, hi: f64) -> Interval {
+    if lo <= hi { Interval { lo, hi } } else { Interval { lo: hi, hi: lo } }
+}
+pub fn Interval.point(v: f64) -> Interval { Interval { lo: v, hi: v } }
+pub fn Interval.width(iv: Interval) -> f64 { iv.hi - iv.lo }
+pub fn Interval.mid(iv: Interval) -> f64 { (iv.lo + iv.hi) * 0.5 }
+pub fn Interval.contains(iv: Interval, v: f64) -> bool { v >= iv.lo && v <= iv.hi }
+pub fn Interval.overlaps(a: Interval, b: Interval) -> bool { a.lo <= b.hi && a.hi >= b.lo }
+pub fn Interval.add(a: Interval, b: Interval) -> Interval { Interval { lo: a.lo + b.lo, hi: a.hi + b.hi } }
+pub fn Interval.sub(a: Interval, b: Interval) -> Interval { Interval { lo: a.lo - b.hi, hi: a.hi - b.lo } }
+pub fn Interval.union(a: Interval, b: Interval) -> Interval {
+    Interval { lo: std.f64.min(a.lo, b.lo), hi: std.f64.max(a.hi, b.hi) }
+}
+pub fn Interval.mul(a: Interval, b: Interval) -> Interval {
+    let p0 = a.lo * b.lo
+    let p1 = a.lo * b.hi
+    let p2 = a.hi * b.lo
+    let p3 = a.hi * b.hi
+    let lo = std.f64.min(std.f64.min(p0, p1), std.f64.min(p2, p3))
+    let hi = std.f64.max(std.f64.max(p0, p1), std.f64.max(p2, p3))
+    Interval { lo, hi }
+}

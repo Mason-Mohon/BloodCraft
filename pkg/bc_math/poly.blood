@@ -1,0 +1,231 @@
+namespace bc_math
+
+/// Evaluates polynomial `coeffs[0] + coeffs[1]*x + ... + coeffs[n]*x^n` via Horner's method.
+pub fn eval_poly(coeffs: [f64], x: f64) -> f64 {
+    let n = coeffs.len()
+    if n == 0 { return 0.0 }
+    let acc = coeffs[n - 1]
+    loop (i: u64 = n - 1, val: f64 = acc) {
+        if i == 0 { break val }
+        let prev = i - 1
+        continue(prev, val * x + coeffs[prev])
+    }
+}
+
+/// Evaluates the derivative of polynomial `coeffs` at `x`.
+pub fn eval_poly_deriv(coeffs: [f64], x: f64) -> f64 {
+    let n = coeffs.len()
+    if n <= 1 { return 0.0 }
+    let acc = coeffs[n - 1] * (n - 1).to_f64()
+    loop (i: u64 = n - 1, val: f64 = acc) {
+        if i <= 1 { break val }
+        let prev = i - 1
+        continue(prev, val * x + coeffs[prev] * prev.to_f64())
+    }
+}
+
+/// Solves `a*x + b = 0`.
+pub fn solve_linear(a: f64, b: f64) -> Vec<f64> {
+    if std.f64.abs(a) <= EPS { [] }
+    else { [-b / a] }
+}
+
+/// Solves `a*x^2 + b*x + c = 0`, returning real roots in ascending order.
+pub fn solve_quadratic(a: f64, b: f64, c: f64) -> Vec<f64> {
+    if std.f64.abs(a) <= EPS { return solve_linear(b, c) }
+    let disc = b * b - 4.0 * a * c
+    if disc < -EPS { return [] }
+    if disc <= EPS {
+        return [-b / (2.0 * a)]
+    }
+    let sd = std.f64.sqrt(disc)
+    let r1 = (-b - sd) / (2.0 * a)
+    let r2 = (-b + sd) / (2.0 * a)
+    if r1 <= r2 { [r1, r2] } else { [r2, r1] }
+}
+
+/// Solves `a*x^3 + b*x^2 + c*x + d = 0`, returning real roots in ascending order.
+pub fn solve_cubic(a: f64, b: f64, c: f64, d: f64) -> Vec<f64> {
+    if std.f64.abs(a) <= EPS { return solve_quadratic(b, c, d) }
+    let b1 = b / a
+    let c1 = c / a
+    let d1 = d / a
+    let q = (3.0 * c1 - b1 * b1) / 9.0
+    let r = (9.0 * b1 * c1 - 27.0 * d1 - 2.0 * b1 * b1 * b1) / 54.0
+    let disc = q * q * q + r * r
+    let shift = b1 / 3.0
+    let roots: Vec<f64> = []
+    if disc > EPS {
+        let sd = std.f64.sqrt(disc)
+        let s = std.f64.cbrt(r + sd)
+        let t = std.f64.cbrt(r - sd)
+        roots.push(s + t - shift)
+    } else if std.f64.abs(disc) <= EPS {
+        let s = std.f64.cbrt(r)
+        roots.push(2.0 * s - shift)
+        let r2 = -s - shift
+        if std.f64.abs(r2 - roots[0]) > 1.0e-9 { roots.push(r2) }
+    } else {
+        let rho = std.f64.sqrt(-q * q * q)
+        let theta = std.f64.acos(clamp_f64(r / rho, -1.0, 1.0))
+        let k = 2.0 * std.f64.sqrt(-q)
+        roots.push(k * std.f64.cos(theta / 3.0) - shift)
+        roots.push(k * std.f64.cos((theta + std.f64.TAU) / 3.0) - shift)
+        roots.push(k * std.f64.cos((theta + 2.0 * std.f64.TAU) / 3.0) - shift)
+    }
+    sort_roots(mut roots)
+    roots
+}
+
+/// Solves `a*x^4 + b*x^3 + c*x^2 + d*x + e = 0`, returning real roots in ascending order.
+pub fn solve_quartic(a: f64, b: f64, c: f64, d: f64, e: f64) -> Vec<f64> {
+    if std.f64.abs(a) <= EPS { return solve_cubic(b, c, d, e) }
+    let b1 = b / a
+    let c1 = c / a
+    let d1 = d / a
+    let e1 = e / a
+    let b2 = b1 * b1
+    let p = c1 - 0.375 * b2
+    let q = b2 * b1 * 0.125 - 0.5 * b1 * c1 + d1
+    let r = -0.01171875 * b2 * b2 + 0.0625 * b2 * c1 - 0.25 * b1 * d1 + e1
+    let shift = b1 * 0.25
+    let out: Vec<f64> = []
+    if std.f64.abs(q) <= 1.0e-11 {
+        let z_roots = solve_quadratic(1.0, p, r)
+        for z in z_roots {
+            if z >= -EPS {
+                let sz = std.f64.sqrt(std.f64.max(z, 0.0))
+                out.push(sz - shift)
+                if sz > 1.0e-11 { out.push(-sz - shift) }
+            }
+        }
+        sort_roots(mut out)
+        return out
+    }
+    // Resolvent cubic: y^3 - (p/2)*y^2 - r*y + (4*p*r - q^2)/8 = 0
+    let y_roots = solve_cubic(1.0, -0.5 * p, -r, 0.5 * p * r - 0.125 * q * q)
+    if y_roots.is_empty() { return out }
+    let y = y_roots[y_roots.len() - 1]
+    let u_sq = 2.0 * y - p
+    if u_sq < -EPS { return out }
+    let u = std.f64.sqrt(std.f64.max(u_sq, 0.0))
+    if u <= 1.0e-11 { return out }
+    let q1 = solve_quadratic(1.0, u, y - q / (2.0 * u))
+    let q2 = solve_quadratic(1.0, -u, y + q / (2.0 * u))
+    for x in q1 { out.push(x - shift) }
+    for x in q2 { out.push(x - shift) }
+    sort_roots(mut out)
+    out
+}
+
+priv fn sort_roots(mut xs: Vec<f64>) {
+    let n = xs.len()
+    for i in 1..n {
+        let key = xs[i]
+        let j = i
+        while j > 0 && xs[j - 1] > key {
+            xs[j] = xs[j - 1]
+            j -= 1
+        }
+        xs[j] = key
+    }
+}
+
+/// Bisection root finder for a bracketed sign change on `[lo, hi]`.
+pub fn bisect_root(lo: f64, hi: f64, tol: f64, max_iter: u64, f: f64 -> f64) -> Option<f64> {
+    let a = lo
+    let b = hi
+    let fa = f(a)
+    let fb = f(b)
+    if std.f64.abs(fa) <= tol { return .Some(a) }
+    if std.f64.abs(fb) <= tol { return .Some(b) }
+    if (fa > 0.0 && fb > 0.0) || (fa < 0.0 && fb < 0.0) { return .None }
+    for _ in 0..max_iter {
+        let m = 0.5 * (a + b)
+        let fm = f(m)
+        if std.f64.abs(fm) <= tol || std.f64.abs(b - a) <= tol { return .Some(m) }
+        if (fa < 0.0 && fm < 0.0) || (fa > 0.0 && fm > 0.0) {
+            a = m
+            fa = fm
+        } else {
+            b = m
+        }
+    }
+    .Some(0.5 * (a + b))
+}
+
+/// Brent's method root finder for a bracketed root on `[lo, hi]`.
+pub fn brent_root(lo: f64, hi: f64, tol: f64, max_iter: u64, f: f64 -> f64) -> Option<f64> {
+    let a = lo
+    let b = hi
+    let fa = f(a)
+    let fb = f(b)
+    if std.f64.abs(fa) <= tol { return .Some(a) }
+    if std.f64.abs(fb) <= tol { return .Some(b) }
+    if (fa > 0.0 && fb > 0.0) || (fa < 0.0 && fb < 0.0) { return .None }
+    let c = a
+    let fc = fa
+    let d = b - a
+    let e = d
+    for _ in 0..max_iter {
+        if (fb > 0.0 && fc > 0.0) || (fb < 0.0 && fc < 0.0) {
+            c = a
+            fc = fa
+            d = b - a
+            e = d
+        }
+        if std.f64.abs(fc) < std.f64.abs(fb) {
+            a = b
+            b = c
+            c = a
+            fa = fb
+            fb = fc
+            fc = fa
+        }
+        let m = 0.5 * (c - b)
+        if std.f64.abs(m) <= tol || std.f64.abs(fb) <= tol { return .Some(b) }
+        if std.f64.abs(e) >= tol && std.f64.abs(fa) > std.f64.abs(fb) {
+            let s = fb / fa
+            let (p, q) = if a == c {
+                (2.0 * m * s, 1.0 - s)
+            } else {
+                let q0 = fa / fc
+                let r = fb / fc
+                (s * (2.0 * m * q0 * (q0 - r) - (b - a) * (r - 1.0)), (q0 - 1.0) * (r - 1.0) * (s - 1.0))
+            }
+            let (p2, q2) = if p > 0.0 { (p, -q) } else { (-p, q) }
+            if 2.0 * p2 < std.f64.min(3.0 * m * q2 - std.f64.abs(tol * q2), std.f64.abs(e * q2)) {
+                e = d
+                d = p2 / q2
+            } else {
+                d = m
+                e = m
+            }
+        } else {
+            d = m
+            e = m
+        }
+        a = b
+        fa = fb
+        if std.f64.abs(d) > tol { b += d }
+        else if m > 0.0 { b += tol }
+        else { b -= tol }
+        fb = f(b)
+    }
+    .Some(b)
+}
+
+/// Safeguarded Newton-Raphson root finder.
+pub fn newton_root(x0: f64, tol: f64, max_iter: u64, f: f64 -> f64, df: f64 -> f64) -> Option<f64> {
+    let x = x0
+    for _ in 0..max_iter {
+        let fx = f(x)
+        if std.f64.abs(fx) <= tol { return .Some(x) }
+        let dfx = df(x)
+        if std.f64.abs(dfx) <= EPS { return .None }
+        let dx = fx / dfx
+        x -= dx
+        if std.f64.abs(dx) <= tol { return .Some(x) }
+    }
+    if std.f64.abs(f(x)) <= tol * 100.0 { .Some(x) } else { .None }
+}

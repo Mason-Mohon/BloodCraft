@@ -1,0 +1,1185 @@
+/// Pure-Blood WebAssembly 1.0 MVP binary decoder.
+///
+/// The decoder accepts the official magic and version, LEB128 immediates, and the
+/// MVP sections needed to instantiate a sandboxed plugin. Unknown or net-facing
+/// imports stay in the module; the VM refuses them at instantiate time.
+namespace bc_plugin
+
+priv const WASM_MAGIC: u32 = 0x6d73_6100
+priv const WASM_VERSION: u32 = 1
+priv const MAX_MODULE_BYTES: u64 = 16_777_216
+priv const MAX_SECTION: u64 = 16_777_216
+priv const MAX_FUNCS: u64 = 4_096
+priv const MAX_TYPES: u64 = 1_024
+priv const MAX_LOCALS: u64 = 10_000
+priv const MAX_INSTRS: u64 = 1_000_000
+priv const MAX_BLOCK_DEPTH: u64 = 256
+priv const MAX_NAME: u64 = 1_024
+priv const MAX_DATA: u64 = 16_777_216
+
+/// Wasm value type in the MVP type index.
+@derive(Copy, Eq, Show)
+pub enum ValType {
+    I32
+    I64
+    F32
+    F64
+}
+
+/// Function signature: parameter types then result types (at most one result in MVP).
+@derive(Eq, Show)
+pub struct FuncType {
+    pub params: Vec<ValType>
+    pub results: Vec<ValType>
+}
+
+/// Block result type: empty or a single value.
+@derive(Copy, Eq, Show)
+pub enum BlockType {
+    Empty
+    Val(ValType)
+}
+
+/// Integer width for binary, unary, and relational ops.
+@derive(Copy, Eq, Show)
+pub enum Width {
+    I32
+    I64
+}
+
+/// Float width for binary, unary, and relational ops.
+@derive(Copy, Eq, Show)
+pub enum FWidth {
+    F32
+    F64
+}
+
+/// Integer binary operator (wrapping arithmetic and bitwise).
+@derive(Copy, Eq, Show)
+pub enum IBinOp {
+    Add
+    Sub
+    Mul
+    DivS
+    DivU
+    RemS
+    RemU
+    And
+    Or
+    Xor
+    Shl
+    ShrS
+    ShrU
+}
+
+/// Integer relational operator. Signed and unsigned forms are distinct.
+@derive(Copy, Eq, Show)
+pub enum IRelOp {
+    Eq
+    Ne
+    LtS
+    LtU
+    GtS
+    GtU
+    LeS
+    LeU
+    GeS
+    GeU
+}
+
+/// Float binary operator (IEEE-754).
+@derive(Copy, Eq, Show)
+pub enum FBinOp {
+    Add
+    Sub
+    Mul
+    Div
+}
+
+/// Float relational operator.
+@derive(Copy, Eq, Show)
+pub enum FRelOp {
+    Eq
+    Ne
+    Lt
+    Gt
+    Le
+    Ge
+}
+
+/// Float unary operator.
+@derive(Copy, Eq, Show)
+pub enum FUnOp {
+    Neg
+    Abs
+    Sqrt
+}
+
+/// Numeric convert / trunc / reinterpret / wrap / extend.
+@derive(Copy, Eq, Show)
+pub enum CvtOp {
+    I32WrapI64
+    I64ExtendI32S
+    I64ExtendI32U
+    I32TruncF32S
+    I32TruncF32U
+    I32TruncF64S
+    I32TruncF64U
+    I64TruncF32S
+    I64TruncF32U
+    I64TruncF64S
+    I64TruncF64U
+    F32ConvertI32S
+    F32ConvertI32U
+    F32ConvertI64S
+    F32ConvertI64U
+    F32DemoteF64
+    F64ConvertI32S
+    F64ConvertI32U
+    F64ConvertI64S
+    F64ConvertI64U
+    F64PromoteF32
+    I32ReinterpretF32
+    I64ReinterpretF64
+    F32ReinterpretI32
+    F64ReinterpretI64
+}
+
+/// Load or store size and sign extension.
+@derive(Copy, Eq, Show)
+pub enum MemSize {
+    I32
+    I64
+    F32
+    F64
+    I32_8S
+    I32_8U
+    I32_16S
+    I32_16U
+    I64_8S
+    I64_8U
+    I64_16S
+    I64_16U
+    I64_32S
+    I64_32U
+}
+
+/// One decoded instruction. Control ops carry patched jump targets as instruction indices.
+@derive(Copy, Eq, Show)
+pub enum WasmInstr {
+    Unreachable
+    Nop
+    Block { ty: BlockType, end: u32 }
+    Loop { ty: BlockType, start: u32, end: u32 }
+    If { ty: BlockType, else_pc: u32, end: u32 }
+    Else { end: u32 }
+    End
+    Br { label: u32 }
+    BrIf { label: u32 }
+    Return
+    Call { func: u32 }
+    Drop
+    Select
+    LocalGet { idx: u32 }
+    LocalSet { idx: u32 }
+    LocalTee { idx: u32 }
+    GlobalGet { idx: u32 }
+    GlobalSet { idx: u32 }
+    Load { kind: MemSize, align: u32, offset: u32 }
+    Store { kind: MemSize, align: u32, offset: u32 }
+    MemorySize
+    MemoryGrow
+    I32Const { value: i32 }
+    I64Const { value: i64 }
+    F32Const { bits: u32 }
+    F64Const { bits: u64 }
+    I32Eqz
+    I64Eqz
+    IRel { width: Width, op: IRelOp }
+    FRel { width: FWidth, op: FRelOp }
+    IBin { width: Width, op: IBinOp }
+    FBin { width: FWidth, op: FBinOp }
+    FUn { width: FWidth, op: FUnOp }
+    Convert { op: CvtOp }
+}
+
+/// Import kind in the Wasm import section.
+@derive(Copy, Eq, Show)
+pub enum ImportKind {
+    Func { type_idx: u32 }
+    Table { min: u32, max: Option<u32> }
+    Memory { min: u32, max: Option<u32> }
+    Global { ty: ValType, mutable: bool }
+}
+
+/// One import entry. The VM allows only the host log and command bridges.
+pub struct WasmImport {
+    pub module: str
+    pub name: str
+    pub kind: ImportKind
+}
+
+/// One local function body.
+pub struct WasmFunc {
+    pub type_idx: u32
+    pub locals: Vec<ValType>
+    pub code: Vec<WasmInstr>
+}
+
+/// Linear memory type (page counts).
+@derive(Copy, Eq, Show)
+pub struct WasmMemory {
+    pub min: u32
+    pub max: Option<u32>
+}
+
+/// Table type (funcref element counts).
+@derive(Copy, Eq, Show)
+pub struct WasmTable {
+    pub min: u32
+    pub max: Option<u32>
+}
+
+/// Global variable declaration and initializer.
+@derive(Copy, Eq, Show)
+pub struct WasmGlobal {
+    pub ty: ValType
+    pub mutable: bool
+    pub init: WasmValBits
+}
+
+/// Bit-exact constant used for global and data-offset init.
+@derive(Copy, Eq, Show)
+pub enum WasmValBits {
+    I32(i32)
+    I64(i64)
+    F32(u32)
+    F64(u64)
+}
+
+/// Export kind.
+@derive(Copy, Eq, Show)
+pub enum ExportKind {
+    Func
+    Table
+    Memory
+    Global
+}
+
+/// One export.
+pub struct WasmExport {
+    pub name: str
+    pub kind: ExportKind
+    pub idx: u32
+}
+
+/// Active data segment written into memory 0 at instantiate.
+pub struct WasmData {
+    pub offset: u32
+    pub bytes: Vec<u8>
+}
+
+/// Fully decoded MVP module. Fields are the sections the VM instantiates.
+pub struct WasmModule {
+    pub types: Vec<FuncType>
+    pub imports: Vec<WasmImport>
+    pub func_types: Vec<u32>
+    pub tables: Vec<WasmTable>
+    pub memories: Vec<WasmMemory>
+    pub globals: Vec<WasmGlobal>
+    pub exports: Vec<WasmExport>
+    pub start: Option<u32>
+    pub funcs: Vec<WasmFunc>
+    pub data: Vec<WasmData>
+}
+
+priv fn truncated() -> PluginError {
+    plugin_err("truncated", "unexpected end of wasm module", "the binary is truncated")
+}
+
+priv fn bad_wasm(message: str, fix_hint: str) -> PluginError {
+    plugin_err("invalid_wasm", message, fix_hint)
+}
+
+priv fn read_byte(bytes: [u8], mut pos: u64) -> u8 fails { PluginError } {
+    if pos >= bytes.len() {
+        fail truncated()
+    }
+    let b: u8 = bytes[pos]
+    pos += 1
+    b
+}
+
+priv fn read_exact(bytes: [u8], mut pos: u64, n: u64) -> [u8] fails { PluginError } {
+    if n > bytes.len() || pos > bytes.len() - n {
+        fail truncated()
+    }
+    let slice: [u8] = bytes[pos..pos + n]
+    pos += n
+    slice
+}
+
+/// Unsigned LEB128 that must fit in `u32` (at most 5 bytes).
+pub fn decode_uleb32(bytes: [u8], mut pos: u64) -> u32 fails { PluginError } {
+    let result: u32 = 0
+    let shift: u32 = 0
+    for _i in 0..5u64 {
+        let b: u8 = read_byte(bytes, mut pos)?
+        let bits: u32 = (b & 0x7fu8).to_u32()
+        if shift == 28 && (bits & 0xffff_fff0u32) != 0 {
+            fail bad_wasm("u32 LEB128 overflow", "use a u32 that fits in 5 LEB128 bytes")
+        }
+        result |= bits << shift
+        if (b & 0x80u8) == 0 {
+            return result
+        }
+        shift += 7
+    }
+    fail bad_wasm("u32 LEB128 too long", "stop a u32 LEB128 after 5 bytes")
+}
+
+/// Unsigned LEB128 that must fit in `u64` (at most 10 bytes).
+pub fn decode_uleb64(bytes: [u8], mut pos: u64) -> u64 fails { PluginError } {
+    let result: u64 = 0
+    let shift: u64 = 0
+    for _i in 0..10u64 {
+        let b: u8 = read_byte(bytes, mut pos)?
+        let bits: u64 = (b & 0x7fu8).to_u64()
+        if shift == 63 && bits > 1 {
+            fail bad_wasm("u64 LEB128 overflow", "use a u64 that fits in 10 LEB128 bytes")
+        }
+        result |= bits << shift
+        if (b & 0x80u8) == 0 {
+            return result
+        }
+        shift += 7
+    }
+    fail bad_wasm("u64 LEB128 too long", "stop a u64 LEB128 after 10 bytes")
+}
+
+/// Signed LEB128 `i32` (at most 5 bytes, sign-extended).
+pub fn decode_sleb32(bytes: [u8], mut pos: u64) -> i32 fails { PluginError } {
+    let result: u32 = 0
+    let shift: u32 = 0
+    let b: u8 = 0
+    for _i in 0..5u64 {
+        b = read_byte(bytes, mut pos)?
+        let bits: u32 = (b & 0x7fu8).to_u32()
+        if shift == 28 && (bits & 0xffff_fff0u32) != 0 && (bits & 0xffff_fff0u32) != 0x70 {
+            fail bad_wasm("i32 LEB128 overflow", "use an i32 that fits in 5 LEB128 bytes")
+        }
+        result |= bits << shift
+        shift += 7
+        if (b & 0x80u8) == 0 {
+            if shift < 32 && (b & 0x40u8) != 0 {
+                result |= (0xffff_ffffu32) << shift
+            }
+            return result.to_i32()
+        }
+    }
+    fail bad_wasm("i32 LEB128 too long", "stop an i32 LEB128 after 5 bytes")
+}
+
+/// Signed LEB128 `i64` (at most 10 bytes, sign-extended).
+pub fn decode_sleb64(bytes: [u8], mut pos: u64) -> i64 fails { PluginError } {
+    let result: u64 = 0
+    let shift: u64 = 0
+    let b: u8 = 0
+    for _i in 0..10u64 {
+        b = read_byte(bytes, mut pos)?
+        let bits: u64 = (b & 0x7fu8).to_u64()
+        if shift == 63 && bits != 0 && bits != 1 && bits != 0x7f {
+            fail bad_wasm("i64 LEB128 overflow", "use an i64 that fits in 10 LEB128 bytes")
+        }
+        result |= bits << shift
+        shift += 7
+        if (b & 0x80u8) == 0 {
+            if shift < 64 && (b & 0x40u8) != 0 {
+                result |= (0xffff_ffff_ffff_ffffu64) << shift
+            }
+            return result.to_i64()
+        }
+    }
+    fail bad_wasm("i64 LEB128 too long", "stop an i64 LEB128 after 10 bytes")
+}
+
+priv fn read_name(bytes: [u8], mut pos: u64) -> str fails { PluginError } {
+    let n: u64 = decode_uleb32(bytes, mut pos)?.to_u64()
+    if n > MAX_NAME {
+        fail bad_wasm("name is too long", "keep import and export names under 1024 bytes")
+    }
+    let slice = read_exact(bytes, mut pos, n)?
+    try {
+        std.text.from_utf8_slice(slice)?
+    } catch {
+        std.Malformed { .. } => fail bad_wasm("name is not UTF-8", "use UTF-8 import and export names")
+    }
+}
+
+priv fn read_valtype(bytes: [u8], mut pos: u64) -> ValType fails { PluginError } {
+    let b: u8 = read_byte(bytes, mut pos)?
+    if b == 0x7f { return .I32 }
+    if b == 0x7e { return .I64 }
+    if b == 0x7d { return .F32 }
+    if b == 0x7c { return .F64 }
+    fail bad_wasm("unknown value type 0x${b}", "use i32, i64, f32, or f64")
+}
+
+priv fn read_block_type(bytes: [u8], mut pos: u64) -> BlockType fails { PluginError } {
+    let b: u8 = read_byte(bytes, mut pos)?
+    if b == 0x40 { return .Empty }
+    if b == 0x7f { return .Val(.I32) }
+    if b == 0x7e { return .Val(.I64) }
+    if b == 0x7d { return .Val(.F32) }
+    if b == 0x7c { return .Val(.F64) }
+    fail bad_wasm("unknown block type", "use empty, i32, i64, f32, or f64")
+}
+
+priv fn read_limits(bytes: [u8], mut pos: u64) -> (u32, Option<u32>) fails { PluginError } {
+    let flags: u8 = read_byte(bytes, mut pos)?
+    let min: u32 = decode_uleb32(bytes, mut pos)?
+    if (flags & 1u8) != 0 {
+        let max: u32 = decode_uleb32(bytes, mut pos)?
+        if max < min {
+            fail bad_wasm("memory/table max is less than min", "set max >= min")
+        }
+        return (min, .Some(max))
+    }
+    (min, .None)
+}
+
+priv fn read_vec_valtypes(bytes: [u8], mut pos: u64, cap: u64) -> Vec<ValType> fails { PluginError } {
+    let n: u64 = decode_uleb32(bytes, mut pos)?.to_u64()
+    if n > cap {
+        fail bad_wasm("type vector is too long", "reduce parameters or results")
+    }
+    let out: Vec<ValType> = Vec.with_capacity<ValType>(n)
+    for _i in 0..n {
+        out.push(read_valtype(bytes, mut pos)?)
+    }
+    out
+}
+
+@derive(Copy, Eq)
+priv struct Ctrl {
+    kind: u8
+    instr: u32
+    else_instr: u32
+}
+
+priv fn patch_at(mut code: Vec<WasmInstr>, idx: u32, next: WasmInstr) fails { PluginError } {
+    try {
+        code.set(idx.to_u64(), next)?
+    } catch {
+        std.NotFound {} => fail plugin_err("internal", "control patch out of range", "this is a decoder bug")
+    }
+}
+
+priv fn patch_end(mut code: Vec<WasmInstr>, c: Ctrl, end: u32) fails { PluginError } {
+    let i: u64 = c.instr.to_u64()
+    if i >= code.len() {
+        fail plugin_err("internal", "control patch out of range", "this is a decoder bug")
+    }
+    let instr = code[i]
+    if instr is .Block { ty, end: _ } {
+        patch_at(mut code, c.instr, WasmInstr.Block { ty: ty, end: end })?
+        return
+    }
+    if instr is .Loop { ty, start, end: _ } {
+        patch_at(mut code, c.instr, WasmInstr.Loop { ty: ty, start: start, end: end })?
+        return
+    }
+    if instr is .If { ty, else_pc, end: _ } {
+        let e: u32 = if c.else_instr == 0xffff_ffffu32 { end } else { else_pc }
+        patch_at(mut code, c.instr, WasmInstr.If { ty: ty, else_pc: e, end: end })?
+        if c.else_instr != 0xffff_ffffu32 {
+            patch_at(mut code, c.else_instr, WasmInstr.Else { end: end })?
+        }
+        return
+    }
+    fail plugin_err("internal", "control patch on a non-control instruction", "this is a decoder bug")
+}
+
+priv fn read_memarg(bytes: [u8], mut pos: u64) -> (u32, u32) fails { PluginError } {
+    let align: u32 = decode_uleb32(bytes, mut pos)?
+    let offset: u32 = decode_uleb32(bytes, mut pos)?
+    (align, offset)
+}
+
+priv fn simple_op(op: u8) -> Option<WasmInstr> {
+    if op == 0x00 { return .Some(.Unreachable) }
+    if op == 0x01 { return .Some(.Nop) }
+    if op == 0x0f { return .Some(.Return) }
+    if op == 0x1a { return .Some(.Drop) }
+    if op == 0x1b { return .Some(.Select) }
+    if op == 0x45 { return .Some(.I32Eqz) }
+    if op == 0x50 { return .Some(.I64Eqz) }
+    if op == 0x46 { return .Some(.IRel { width: .I32, op: .Eq }) }
+    if op == 0x47 { return .Some(.IRel { width: .I32, op: .Ne }) }
+    if op == 0x48 { return .Some(.IRel { width: .I32, op: .LtS }) }
+    if op == 0x49 { return .Some(.IRel { width: .I32, op: .LtU }) }
+    if op == 0x4a { return .Some(.IRel { width: .I32, op: .GtS }) }
+    if op == 0x4b { return .Some(.IRel { width: .I32, op: .GtU }) }
+    if op == 0x4c { return .Some(.IRel { width: .I32, op: .LeS }) }
+    if op == 0x4d { return .Some(.IRel { width: .I32, op: .LeU }) }
+    if op == 0x4e { return .Some(.IRel { width: .I32, op: .GeS }) }
+    if op == 0x4f { return .Some(.IRel { width: .I32, op: .GeU }) }
+    if op == 0x51 { return .Some(.IRel { width: .I64, op: .Eq }) }
+    if op == 0x52 { return .Some(.IRel { width: .I64, op: .Ne }) }
+    if op == 0x53 { return .Some(.IRel { width: .I64, op: .LtS }) }
+    if op == 0x54 { return .Some(.IRel { width: .I64, op: .LtU }) }
+    if op == 0x55 { return .Some(.IRel { width: .I64, op: .GtS }) }
+    if op == 0x56 { return .Some(.IRel { width: .I64, op: .GtU }) }
+    if op == 0x57 { return .Some(.IRel { width: .I64, op: .LeS }) }
+    if op == 0x58 { return .Some(.IRel { width: .I64, op: .LeU }) }
+    if op == 0x59 { return .Some(.IRel { width: .I64, op: .GeS }) }
+    if op == 0x5a { return .Some(.IRel { width: .I64, op: .GeU }) }
+    if op == 0x5b { return .Some(.FRel { width: .F32, op: .Eq }) }
+    if op == 0x5c { return .Some(.FRel { width: .F32, op: .Ne }) }
+    if op == 0x5d { return .Some(.FRel { width: .F32, op: .Lt }) }
+    if op == 0x5e { return .Some(.FRel { width: .F32, op: .Gt }) }
+    if op == 0x5f { return .Some(.FRel { width: .F32, op: .Le }) }
+    if op == 0x60 { return .Some(.FRel { width: .F32, op: .Ge }) }
+    if op == 0x61 { return .Some(.FRel { width: .F64, op: .Eq }) }
+    if op == 0x62 { return .Some(.FRel { width: .F64, op: .Ne }) }
+    if op == 0x63 { return .Some(.FRel { width: .F64, op: .Lt }) }
+    if op == 0x64 { return .Some(.FRel { width: .F64, op: .Gt }) }
+    if op == 0x65 { return .Some(.FRel { width: .F64, op: .Le }) }
+    if op == 0x66 { return .Some(.FRel { width: .F64, op: .Ge }) }
+    if op == 0x6a { return .Some(.IBin { width: .I32, op: .Add }) }
+    if op == 0x6b { return .Some(.IBin { width: .I32, op: .Sub }) }
+    if op == 0x6c { return .Some(.IBin { width: .I32, op: .Mul }) }
+    if op == 0x6d { return .Some(.IBin { width: .I32, op: .DivS }) }
+    if op == 0x6e { return .Some(.IBin { width: .I32, op: .DivU }) }
+    if op == 0x6f { return .Some(.IBin { width: .I32, op: .RemS }) }
+    if op == 0x70 { return .Some(.IBin { width: .I32, op: .RemU }) }
+    if op == 0x71 { return .Some(.IBin { width: .I32, op: .And }) }
+    if op == 0x72 { return .Some(.IBin { width: .I32, op: .Or }) }
+    if op == 0x73 { return .Some(.IBin { width: .I32, op: .Xor }) }
+    if op == 0x74 { return .Some(.IBin { width: .I32, op: .Shl }) }
+    if op == 0x75 { return .Some(.IBin { width: .I32, op: .ShrS }) }
+    if op == 0x76 { return .Some(.IBin { width: .I32, op: .ShrU }) }
+    if op == 0x7c { return .Some(.IBin { width: .I64, op: .Add }) }
+    if op == 0x7d { return .Some(.IBin { width: .I64, op: .Sub }) }
+    if op == 0x7e { return .Some(.IBin { width: .I64, op: .Mul }) }
+    if op == 0x7f { return .Some(.IBin { width: .I64, op: .DivS }) }
+    if op == 0x80 { return .Some(.IBin { width: .I64, op: .DivU }) }
+    if op == 0x81 { return .Some(.IBin { width: .I64, op: .RemS }) }
+    if op == 0x82 { return .Some(.IBin { width: .I64, op: .RemU }) }
+    if op == 0x83 { return .Some(.IBin { width: .I64, op: .And }) }
+    if op == 0x84 { return .Some(.IBin { width: .I64, op: .Or }) }
+    if op == 0x85 { return .Some(.IBin { width: .I64, op: .Xor }) }
+    if op == 0x86 { return .Some(.IBin { width: .I64, op: .Shl }) }
+    if op == 0x87 { return .Some(.IBin { width: .I64, op: .ShrS }) }
+    if op == 0x88 { return .Some(.IBin { width: .I64, op: .ShrU }) }
+    if op == 0x8b { return .Some(.FUn { width: .F32, op: .Abs }) }
+    if op == 0x8c { return .Some(.FUn { width: .F32, op: .Neg }) }
+    if op == 0x91 { return .Some(.FUn { width: .F32, op: .Sqrt }) }
+    if op == 0x92 { return .Some(.FBin { width: .F32, op: .Add }) }
+    if op == 0x93 { return .Some(.FBin { width: .F32, op: .Sub }) }
+    if op == 0x94 { return .Some(.FBin { width: .F32, op: .Mul }) }
+    if op == 0x95 { return .Some(.FBin { width: .F32, op: .Div }) }
+    if op == 0x99 { return .Some(.FUn { width: .F64, op: .Abs }) }
+    if op == 0x9a { return .Some(.FUn { width: .F64, op: .Neg }) }
+    if op == 0x9f { return .Some(.FUn { width: .F64, op: .Sqrt }) }
+    if op == 0xa0 { return .Some(.FBin { width: .F64, op: .Add }) }
+    if op == 0xa1 { return .Some(.FBin { width: .F64, op: .Sub }) }
+    if op == 0xa2 { return .Some(.FBin { width: .F64, op: .Mul }) }
+    if op == 0xa3 { return .Some(.FBin { width: .F64, op: .Div }) }
+    if op == 0xa7 { return .Some(.Convert { op: .I32WrapI64 }) }
+    if op == 0xa8 { return .Some(.Convert { op: .I32TruncF32S }) }
+    if op == 0xa9 { return .Some(.Convert { op: .I32TruncF32U }) }
+    if op == 0xaa { return .Some(.Convert { op: .I32TruncF64S }) }
+    if op == 0xab { return .Some(.Convert { op: .I32TruncF64U }) }
+    if op == 0xac { return .Some(.Convert { op: .I64ExtendI32S }) }
+    if op == 0xad { return .Some(.Convert { op: .I64ExtendI32U }) }
+    if op == 0xae { return .Some(.Convert { op: .I64TruncF32S }) }
+    if op == 0xaf { return .Some(.Convert { op: .I64TruncF32U }) }
+    if op == 0xb0 { return .Some(.Convert { op: .I64TruncF64S }) }
+    if op == 0xb1 { return .Some(.Convert { op: .I64TruncF64U }) }
+    if op == 0xb2 { return .Some(.Convert { op: .F32ConvertI32S }) }
+    if op == 0xb3 { return .Some(.Convert { op: .F32ConvertI32U }) }
+    if op == 0xb4 { return .Some(.Convert { op: .F32ConvertI64S }) }
+    if op == 0xb5 { return .Some(.Convert { op: .F32ConvertI64U }) }
+    if op == 0xb6 { return .Some(.Convert { op: .F32DemoteF64 }) }
+    if op == 0xb7 { return .Some(.Convert { op: .F64ConvertI32S }) }
+    if op == 0xb8 { return .Some(.Convert { op: .F64ConvertI32U }) }
+    if op == 0xb9 { return .Some(.Convert { op: .F64ConvertI64S }) }
+    if op == 0xba { return .Some(.Convert { op: .F64ConvertI64U }) }
+    if op == 0xbb { return .Some(.Convert { op: .F64PromoteF32 }) }
+    if op == 0xbc { return .Some(.Convert { op: .I32ReinterpretF32 }) }
+    if op == 0xbd { return .Some(.Convert { op: .I64ReinterpretF64 }) }
+    if op == 0xbe { return .Some(.Convert { op: .F32ReinterpretI32 }) }
+    if op == 0xbf { return .Some(.Convert { op: .F64ReinterpretI64 }) }
+    .None
+}
+
+priv fn load_kind(op: u8) -> Option<MemSize> {
+    if op == 0x28 { return .Some(.I32) }
+    if op == 0x29 { return .Some(.I64) }
+    if op == 0x2a { return .Some(.F32) }
+    if op == 0x2b { return .Some(.F64) }
+    if op == 0x2c { return .Some(.I32_8S) }
+    if op == 0x2d { return .Some(.I32_8U) }
+    if op == 0x2e { return .Some(.I32_16S) }
+    if op == 0x2f { return .Some(.I32_16U) }
+    if op == 0x30 { return .Some(.I64_8S) }
+    if op == 0x31 { return .Some(.I64_8U) }
+    if op == 0x32 { return .Some(.I64_16S) }
+    if op == 0x33 { return .Some(.I64_16U) }
+    if op == 0x34 { return .Some(.I64_32S) }
+    if op == 0x35 { return .Some(.I64_32U) }
+    .None
+}
+
+priv fn store_kind(op: u8) -> Option<MemSize> {
+    if op == 0x36 { return .Some(.I32) }
+    if op == 0x37 { return .Some(.I64) }
+    if op == 0x38 { return .Some(.F32) }
+    if op == 0x39 { return .Some(.F64) }
+    if op == 0x3a { return .Some(.I32_8U) }
+    if op == 0x3b { return .Some(.I32_16U) }
+    if op == 0x3c { return .Some(.I64_8U) }
+    if op == 0x3d { return .Some(.I64_16U) }
+    if op == 0x3e { return .Some(.I64_32U) }
+    .None
+}
+
+priv fn decode_ops(bytes: [u8], mut pos: u64, stop: u64) -> Vec<WasmInstr> fails { PluginError } {
+    let code: Vec<WasmInstr> = []
+    let ctrl: Vec<Ctrl> = []
+    loop {
+        if pos >= stop {
+            fail bad_wasm("function body is missing an end", "close every block with 0x0b")
+        }
+        if code.len() >= MAX_INSTRS {
+            fail bad_wasm("too many instructions", "keep a function under 1_000_000 instructions")
+        }
+        let op: u8 = read_byte(bytes, mut pos)?
+        if op == 0x0b {
+            let end_pc: u32 = code.len().to_u32()
+            if ctrl.len() == 0 {
+                code.push(.End)
+                if pos != stop {
+                    fail bad_wasm("trailing bytes after function end", "the code section size must match the body")
+                }
+                return code
+            }
+            let c = try {
+                ctrl.pop()?
+            } catch {
+                std.NotFound {} => fail plugin_err("internal", "empty control stack", "this is a decoder bug")
+            }
+            patch_end(mut code, c, end_pc)?
+            code.push(.End)
+            continue
+        }
+        if op == 0x05 {
+            if ctrl.len() == 0 {
+                fail bad_wasm("else without if", "pair else with if")
+            }
+            let top_i: u64 = ctrl.len() - 1
+            let top = ctrl[top_i]
+            if top.kind != 2 || top.else_instr != 0xffff_ffffu32 {
+                fail bad_wasm("else without if", "pair else with if")
+            }
+            let else_idx: u32 = code.len().to_u32()
+            code.push(WasmInstr.Else { end: 0 })
+            let if_i: u64 = top.instr.to_u64()
+            if if_i >= code.len() {
+                fail plugin_err("internal", "if index out of range", "this is a decoder bug")
+            }
+            let if_instr = code[if_i]
+            if if_instr is .If { ty, else_pc: _, end } {
+                patch_at(mut code, top.instr, WasmInstr.If { ty: ty, else_pc: else_idx + 1, end: end })?
+            }
+            ctrl[top_i] = Ctrl { kind: 2, instr: top.instr, else_instr: else_idx }
+            continue
+        }
+        if op == 0x02 || op == 0x03 || op == 0x04 {
+            if ctrl.len() >= MAX_BLOCK_DEPTH {
+                fail bad_wasm("block nesting is too deep", "keep block depth under 256")
+            }
+            let ty = read_block_type(bytes, mut pos)?
+            let idx: u32 = code.len().to_u32()
+            if op == 0x02 {
+                code.push(WasmInstr.Block { ty: ty, end: 0 })
+                ctrl.push(Ctrl { kind: 0, instr: idx, else_instr: 0xffff_ffffu32 })
+            } else if op == 0x03 {
+                code.push(WasmInstr.Loop { ty: ty, start: idx + 1, end: 0 })
+                ctrl.push(Ctrl { kind: 1, instr: idx, else_instr: 0xffff_ffffu32 })
+            } else {
+                code.push(WasmInstr.If { ty: ty, else_pc: 0, end: 0 })
+                ctrl.push(Ctrl { kind: 2, instr: idx, else_instr: 0xffff_ffffu32 })
+            }
+            continue
+        }
+        if op == 0x0c {
+            let label = decode_uleb32(bytes, mut pos)?
+            code.push(.Br { label: label })
+            continue
+        }
+        if op == 0x0d {
+            let label = decode_uleb32(bytes, mut pos)?
+            code.push(.BrIf { label: label })
+            continue
+        }
+        if op == 0x10 {
+            let func = decode_uleb32(bytes, mut pos)?
+            code.push(.Call { func: func })
+            continue
+        }
+        if op == 0x20 {
+            code.push(.LocalGet { idx: decode_uleb32(bytes, mut pos)? })
+            continue
+        }
+        if op == 0x21 {
+            code.push(.LocalSet { idx: decode_uleb32(bytes, mut pos)? })
+            continue
+        }
+        if op == 0x22 {
+            code.push(.LocalTee { idx: decode_uleb32(bytes, mut pos)? })
+            continue
+        }
+        if op == 0x23 {
+            code.push(.GlobalGet { idx: decode_uleb32(bytes, mut pos)? })
+            continue
+        }
+        if op == 0x24 {
+            code.push(.GlobalSet { idx: decode_uleb32(bytes, mut pos)? })
+            continue
+        }
+        if load_kind(op) is .Some(kind) {
+            let (align, offset) = read_memarg(bytes, mut pos)?
+            code.push(.Load { kind: kind, align: align, offset: offset })
+            continue
+        }
+        if store_kind(op) is .Some(kind) {
+            let (align, offset) = read_memarg(bytes, mut pos)?
+            code.push(.Store { kind: kind, align: align, offset: offset })
+            continue
+        }
+        if op == 0x3f {
+            let reserved = read_byte(bytes, mut pos)?
+            if reserved != 0 {
+                fail bad_wasm("memory.size reserved byte must be 0", "encode memory.size as 0x3f 0x00")
+            }
+            code.push(.MemorySize)
+            continue
+        }
+        if op == 0x40 {
+            let reserved = read_byte(bytes, mut pos)?
+            if reserved != 0 {
+                fail bad_wasm("memory.grow reserved byte must be 0", "encode memory.grow as 0x40 0x00")
+            }
+            code.push(.MemoryGrow)
+            continue
+        }
+        if op == 0x41 {
+            code.push(.I32Const { value: decode_sleb32(bytes, mut pos)? })
+            continue
+        }
+        if op == 0x42 {
+            code.push(.I64Const { value: decode_sleb64(bytes, mut pos)? })
+            continue
+        }
+        if op == 0x43 {
+            let raw = read_exact(bytes, mut pos, 4)?
+            code.push(.F32Const { bits: std.bytes.load_u32_le(raw, 0) })
+            continue
+        }
+        if op == 0x44 {
+            let raw = read_exact(bytes, mut pos, 8)?
+            code.push(.F64Const { bits: std.bytes.load_u64_le(raw, 0) })
+            continue
+        }
+        if simple_op(op) is .Some(instr) {
+            code.push(instr)
+            continue
+        }
+        fail bad_wasm("unsupported opcode 0x${op}", "the plugin runtime implements the Wasm MVP numeric and control set")
+    }
+}
+
+priv fn decode_const_expr(bytes: [u8], mut pos: u64, stop: u64) -> WasmValBits fails { PluginError } {
+    if pos >= stop {
+        fail truncated()
+    }
+    let op: u8 = read_byte(bytes, mut pos)?
+    let val = if op == 0x41 {
+        WasmValBits.I32(decode_sleb32(bytes, mut pos)?)
+    } else if op == 0x42 {
+        WasmValBits.I64(decode_sleb64(bytes, mut pos)?)
+    } else if op == 0x43 {
+        let raw = read_exact(bytes, mut pos, 4)?
+        WasmValBits.F32(std.bytes.load_u32_le(raw, 0))
+    } else if op == 0x44 {
+        let raw = read_exact(bytes, mut pos, 8)?
+        WasmValBits.F64(std.bytes.load_u64_le(raw, 0))
+    } else {
+        fail bad_wasm("unsupported init expression", "use i32/i64/f32/f64.const in init expressions")
+    }
+    let end = read_byte(bytes, mut pos)?
+    if end != 0x0b {
+        fail bad_wasm("init expression must end with 0x0b", "close the const expr with end")
+    }
+    val
+}
+
+priv fn decode_types(bytes: [u8], mut pos: u64, stop: u64) -> Vec<FuncType> fails { PluginError } {
+    let n: u64 = decode_uleb32(bytes, mut pos)?.to_u64()
+    if n > MAX_TYPES {
+        fail bad_wasm("too many types", "keep the type section under 1024 entries")
+    }
+    let out: Vec<FuncType> = Vec.with_capacity<FuncType>(n)
+    for _i in 0..n {
+        let form = read_byte(bytes, mut pos)?
+        if form != 0x60 {
+            fail bad_wasm("type form must be 0x60", "only function types are in the MVP")
+        }
+        let params = read_vec_valtypes(bytes, mut pos, 256)?
+        let results = read_vec_valtypes(bytes, mut pos, 1)?
+        out.push(FuncType { params: move params, results: move results })
+    }
+    if pos != stop {
+        fail bad_wasm("type section has trailing bytes", "the section size must match its payload")
+    }
+    out
+}
+
+priv fn decode_imports(bytes: [u8], mut pos: u64, stop: u64) -> Vec<WasmImport> fails { PluginError } {
+    let n: u64 = decode_uleb32(bytes, mut pos)?.to_u64()
+    if n > MAX_FUNCS {
+        fail bad_wasm("too many imports", "keep imports under 4096")
+    }
+    let out: Vec<WasmImport> = Vec.with_capacity<WasmImport>(n)
+    for _i in 0..n {
+        let module = read_name(bytes, mut pos)?
+        let name = read_name(bytes, mut pos)?
+        let kind_b = read_byte(bytes, mut pos)?
+        let kind = if kind_b == 0 {
+            ImportKind.Func { type_idx: decode_uleb32(bytes, mut pos)? }
+        } else if kind_b == 1 {
+            let elem = read_byte(bytes, mut pos)?
+            if elem != 0x70 {
+                fail bad_wasm("table element type must be funcref", "encode 0x70")
+            }
+            let (min, max) = read_limits(bytes, mut pos)?
+            ImportKind.Table { min: min, max: max }
+        } else if kind_b == 2 {
+            let (min, max) = read_limits(bytes, mut pos)?
+            ImportKind.Memory { min: min, max: max }
+        } else if kind_b == 3 {
+            let ty = read_valtype(bytes, mut pos)?
+            let mutb = read_byte(bytes, mut pos)?
+            if mutb > 1 {
+                fail bad_wasm("global mutability must be 0 or 1", "encode const or var")
+            }
+            ImportKind.Global { ty: ty, mutable: mutb == 1 }
+        } else {
+            fail bad_wasm("unknown import kind", "use func, table, memory, or global")
+        }
+        out.push(WasmImport { module: move module, name: move name, kind: kind })
+    }
+    if pos != stop {
+        fail bad_wasm("import section has trailing bytes", "the section size must match its payload")
+    }
+    out
+}
+
+priv fn decode_func_section(bytes: [u8], mut pos: u64, stop: u64) -> Vec<u32> fails { PluginError } {
+    let n: u64 = decode_uleb32(bytes, mut pos)?.to_u64()
+    if n > MAX_FUNCS {
+        fail bad_wasm("too many functions", "keep the function section under 4096 entries")
+    }
+    let out: Vec<u32> = Vec.with_capacity<u32>(n)
+    for _i in 0..n {
+        out.push(decode_uleb32(bytes, mut pos)?)
+    }
+    if pos != stop {
+        fail bad_wasm("function section has trailing bytes", "the section size must match its payload")
+    }
+    out
+}
+
+priv fn decode_tables(bytes: [u8], mut pos: u64, stop: u64) -> Vec<WasmTable> fails { PluginError } {
+    let n: u64 = decode_uleb32(bytes, mut pos)?.to_u64()
+    if n > 1 {
+        fail bad_wasm("the MVP allows at most one table", "declare a single table")
+    }
+    let out: Vec<WasmTable> = []
+    for _i in 0..n {
+        let elem = read_byte(bytes, mut pos)?
+        if elem != 0x70 {
+            fail bad_wasm("table element type must be funcref", "encode 0x70")
+        }
+        let (min, max) = read_limits(bytes, mut pos)?
+        out.push(WasmTable { min: min, max: max })
+    }
+    if pos != stop {
+        fail bad_wasm("table section has trailing bytes", "the section size must match its payload")
+    }
+    out
+}
+
+priv fn decode_memories(bytes: [u8], mut pos: u64, stop: u64) -> Vec<WasmMemory> fails { PluginError } {
+    let n: u64 = decode_uleb32(bytes, mut pos)?.to_u64()
+    if n > 1 {
+        fail bad_wasm("the MVP allows at most one memory", "declare a single memory")
+    }
+    let out: Vec<WasmMemory> = []
+    for _i in 0..n {
+        let (min, max) = read_limits(bytes, mut pos)?
+        out.push(WasmMemory { min: min, max: max })
+    }
+    if pos != stop {
+        fail bad_wasm("memory section has trailing bytes", "the section size must match its payload")
+    }
+    out
+}
+
+priv fn decode_globals(bytes: [u8], mut pos: u64, stop: u64) -> Vec<WasmGlobal> fails { PluginError } {
+    let n: u64 = decode_uleb32(bytes, mut pos)?.to_u64()
+    if n > 1_024 {
+        fail bad_wasm("too many globals", "keep globals under 1024")
+    }
+    let out: Vec<WasmGlobal> = []
+    for _i in 0..n {
+        let ty = read_valtype(bytes, mut pos)?
+        let mutb = read_byte(bytes, mut pos)?
+        if mutb > 1 {
+            fail bad_wasm("global mutability must be 0 or 1", "encode const or var")
+        }
+        let init = decode_const_expr(bytes, mut pos, stop)?
+        out.push(WasmGlobal { ty: ty, mutable: mutb == 1, init: init })
+    }
+    if pos != stop {
+        fail bad_wasm("global section has trailing bytes", "the section size must match its payload")
+    }
+    out
+}
+
+priv fn decode_exports(bytes: [u8], mut pos: u64, stop: u64) -> Vec<WasmExport> fails { PluginError } {
+    let n: u64 = decode_uleb32(bytes, mut pos)?.to_u64()
+    if n > 4_096 {
+        fail bad_wasm("too many exports", "keep exports under 4096")
+    }
+    let out: Vec<WasmExport> = []
+    for _i in 0..n {
+        let name = read_name(bytes, mut pos)?
+        let k = read_byte(bytes, mut pos)?
+        let kind = if k == 0 {
+            ExportKind.Func
+        } else if k == 1 {
+            ExportKind.Table
+        } else if k == 2 {
+            ExportKind.Memory
+        } else if k == 3 {
+            ExportKind.Global
+        } else {
+            fail bad_wasm("unknown export kind", "use func, table, memory, or global")
+        }
+        let idx = decode_uleb32(bytes, mut pos)?
+        out.push(WasmExport { name: move name, kind: kind, idx: idx })
+    }
+    if pos != stop {
+        fail bad_wasm("export section has trailing bytes", "the section size must match its payload")
+    }
+    out
+}
+
+priv fn decode_start(bytes: [u8], mut pos: u64, stop: u64) -> u32 fails { PluginError } {
+    let idx = decode_uleb32(bytes, mut pos)?
+    if pos != stop {
+        fail bad_wasm("start section has trailing bytes", "the section size must match its payload")
+    }
+    idx
+}
+
+priv fn decode_locals(bytes: [u8], mut pos: u64) -> Vec<ValType> fails { PluginError } {
+    let groups: u64 = decode_uleb32(bytes, mut pos)?.to_u64()
+    let out: Vec<ValType> = []
+    for _g in 0..groups {
+        let count: u64 = decode_uleb32(bytes, mut pos)?.to_u64()
+        let ty = read_valtype(bytes, mut pos)?
+        if out.len() + count > MAX_LOCALS {
+            fail bad_wasm("too many locals", "keep locals under 10000")
+        }
+        for _c in 0..count {
+            out.push(ty)
+        }
+    }
+    out
+}
+
+priv fn decode_code(bytes: [u8], mut pos: u64, stop: u64, func_types: Vec<u32>) -> Vec<WasmFunc> fails { PluginError } {
+    let n: u64 = decode_uleb32(bytes, mut pos)?.to_u64()
+    if n != func_types.len() {
+        fail bad_wasm("code count does not match the function section", "give each declared function a body")
+    }
+    let out: Vec<WasmFunc> = Vec.with_capacity<WasmFunc>(n)
+    for i in 0..n {
+        let body_size: u64 = decode_uleb32(bytes, mut pos)?.to_u64()
+        let body_end: u64 = pos + body_size
+        if body_end > stop {
+            fail truncated()
+        }
+        let locals = decode_locals(bytes, mut pos)?
+        let code = decode_ops(bytes, mut pos, body_end)?
+        let type_idx = func_types[i]
+        out.push(WasmFunc { type_idx: type_idx, locals: move locals, code: move code })
+    }
+    if pos != stop {
+        fail bad_wasm("code section has trailing bytes", "the section size must match its payload")
+    }
+    out
+}
+
+priv fn decode_data(bytes: [u8], mut pos: u64, stop: u64) -> Vec<WasmData> fails { PluginError } {
+    let n: u64 = decode_uleb32(bytes, mut pos)?.to_u64()
+    if n > 1_024 {
+        fail bad_wasm("too many data segments", "keep data segments under 1024")
+    }
+    let out: Vec<WasmData> = []
+    let total: u64 = 0
+    for _i in 0..n {
+        let flags = decode_uleb32(bytes, mut pos)?
+        if flags != 0 {
+            fail bad_wasm("only active data segments for memory 0 are supported", "encode flags 0")
+        }
+        let init = decode_const_expr(bytes, mut pos, stop)?
+        let offset = if init is .I32(v) {
+            v.to_u32()
+        } else {
+            fail bad_wasm("data offset must be i32.const", "use an i32 offset")
+        }
+        let len: u64 = decode_uleb32(bytes, mut pos)?.to_u64()
+        total += len
+        if total > MAX_DATA {
+            fail bad_wasm("data segments exceed 16 MiB", "shrink initialized memory")
+        }
+        let slice = read_exact(bytes, mut pos, len)?
+        let buf: Vec<u8> = []
+        buf.push_bytes(slice)
+        out.push(WasmData { offset: offset, bytes: move buf })
+    }
+    if pos != stop {
+        fail bad_wasm("data section has trailing bytes", "the section size must match its payload")
+    }
+    out
+}
+
+priv fn mark_section(seen: u32, id: u8) -> u32 fails { PluginError } {
+    if id == 0 {
+        return seen
+    }
+    let bit: u32 = 1u32 << id.to_u32()
+    if (seen & bit) != 0 {
+        fail bad_wasm("duplicate wasm section", "each non-custom section may appear once")
+    }
+    seen | bit
+}
+
+/// Decodes a WebAssembly 1.0 MVP module from `bytes`.
+///
+/// Refuses a truncated buffer, a bad magic or version, duplicate sections, and
+/// instruction encodings outside the implemented MVP set.
+pub fn decode_module(bytes: [u8]) -> WasmModule fails { PluginError } {
+    if bytes.len() > MAX_MODULE_BYTES {
+        fail plugin_err("module_too_large", "wasm module exceeds 16 MiB", "shrink the plugin binary")
+    }
+    if bytes.len() < 8 {
+        fail truncated()
+    }
+    let magic = std.bytes.load_u32_le(bytes, 0)
+    if magic != WASM_MAGIC {
+        fail plugin_err("bad_magic", "bytes do not start with \\0asm", "supply a WebAssembly binary module")
+    }
+    let version = std.bytes.load_u32_le(bytes, 4)
+    if version != WASM_VERSION {
+        fail plugin_err("bad_version", "wasm version must be 1", "encode version 1 in little-endian")
+    }
+    let pos: u64 = 8
+    let types: Vec<FuncType> = []
+    let imports: Vec<WasmImport> = []
+    let func_types: Vec<u32> = []
+    let tables: Vec<WasmTable> = []
+    let memories: Vec<WasmMemory> = []
+    let globals: Vec<WasmGlobal> = []
+    let exports: Vec<WasmExport> = []
+    let start: Option<u32> = .None
+    let funcs: Vec<WasmFunc> = []
+    let data: Vec<WasmData> = []
+    let seen: u32 = 0
+    while pos < bytes.len() {
+        let id: u8 = read_byte(bytes, mut pos)?
+        let size: u64 = decode_uleb32(bytes, mut pos)?.to_u64()
+        if size > MAX_SECTION {
+            fail bad_wasm("section is too large", "keep each section under 16 MiB")
+        }
+        let stop: u64 = pos + size
+        if stop > bytes.len() {
+            fail truncated()
+        }
+        seen = mark_section(seen, id)?
+        if id == 0 {
+            pos = stop
+        } else if id == 1 {
+            types = decode_types(bytes, mut pos, stop)?
+        } else if id == 2 {
+            imports = decode_imports(bytes, mut pos, stop)?
+        } else if id == 3 {
+            func_types = decode_func_section(bytes, mut pos, stop)?
+        } else if id == 4 {
+            tables = decode_tables(bytes, mut pos, stop)?
+        } else if id == 5 {
+            memories = decode_memories(bytes, mut pos, stop)?
+        } else if id == 6 {
+            globals = decode_globals(bytes, mut pos, stop)?
+        } else if id == 7 {
+            exports = decode_exports(bytes, mut pos, stop)?
+        } else if id == 8 {
+            start = .Some(decode_start(bytes, mut pos, stop)?)
+        } else if id == 9 {
+            pos = stop
+        } else if id == 10 {
+            funcs = decode_code(bytes, mut pos, stop, func_types)?
+        } else if id == 11 {
+            data = decode_data(bytes, mut pos, stop)?
+        } else {
+            fail bad_wasm("unknown section id ${id}", "use MVP sections 0 through 11")
+        }
+        if pos != stop && id != 0 && id != 9 {
+            fail bad_wasm("section cursor did not consume the payload", "the section size must match its payload")
+        }
+        pos = stop
+    }
+    for tidx in func_types {
+        if tidx.to_u64() >= types.len() {
+            fail bad_wasm("function type index is out of range", "point each function at a declared type")
+        }
+    }
+    WasmModule {
+        types: move types,
+        imports: move imports,
+        func_types: move func_types,
+        tables: move tables,
+        memories: move memories,
+        globals: move globals,
+        exports: move exports,
+        start: start,
+        funcs: move funcs,
+        data: move data,
+    }
+}
+
+/// Number of function imports in `m`.
+pub fn count_func_imports(m: WasmModule) -> u64 {
+    let n: u64 = 0
+    for im in m.imports {
+        if im.kind is .Func { type_idx: _ } {
+            n += 1
+        }
+    }
+    n
+}

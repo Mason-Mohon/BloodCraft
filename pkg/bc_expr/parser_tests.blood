@@ -1,0 +1,171 @@
+/// Unit tests for `ast.blood` and `parser.blood` (lexing, precedence, arena AST, var extraction, hostile inputs).
+namespace bc_expr
+
+priv fn assert_parse_fails(src: str) {
+    let res: Result<Expr, ExprError> = try parse(src)
+    assert res.is_err()
+}
+
+test "parser numeric literals scientific notation and inline unit suffixes" {
+    let env: Map<str, Quantity> = Map.new()
+
+    let q1: Quantity = eval_str("140 mm", env)?
+    assert q1.dim == .Length && (q1.value - 140.0).abs() < 1.0e-12
+
+    let q2: Quantity = eval_str("140mm", env)?
+    assert q2.dim == .Length && (q2.value - 140.0).abs() < 1.0e-12
+
+    let q3: Quantity = eval_str("1.5e-3 m", env)?
+    assert q3.dim == .Length && (q3.value - 1.5).abs() < 1.0e-12
+
+    let q4: Quantity = eval_str(".5 in", env)?
+    assert q4.dim == .Length && (q4.value - 12.7).abs() < 1.0e-12
+
+    let q5: Quantity = eval_str("3.5\"", env)?
+    assert q5.dim == .Length && (q5.value - 88.9).abs() < 1.0e-12
+
+    let q6: Quantity = eval_str("45 deg", env)?
+    assert q6.dim == .Angle && (q6.value - std.f64.PI / 4.0).abs() < 1.0e-12
+
+    let q7: Quantity = eval_str("90°", env)?
+    assert q7.dim == .Angle && (q7.value - std.f64.HALF_PI).abs() < 1.0e-12
+
+    let q8: Quantity = eval_str("5' 3\"", env)?
+    assert q8.dim == .Length && (q8.value - (5.0 * 304.8 + 3.0 * 25.4)).abs() < 1.0e-9
+
+    let q9: Quantity = eval_str("500 µm", env)?
+    assert q9.dim == .Length && (q9.value - 0.5).abs() < 1.0e-12
+
+    let q10: Quantity = eval_str("200 MPa", env)?
+    assert q10.dim == .Pressure && (q10.value - 200.0).abs() < 1.0e-12
+}
+
+test "parser operator precedence and right associative power and ternary" {
+    let env: Map<str, Quantity> = Map.new()
+
+    // Standard arithmetic precedence
+    assert (eval_scalar("2 + 3 * 4", env)? - 14.0).abs() < 1.0e-12
+    assert (eval_scalar("(2 + 3) * 4", env)? - 20.0).abs() < 1.0e-12
+    assert (eval_scalar("20 - 6 - 4", env)? - 10.0).abs() < 1.0e-12
+    assert (eval_scalar("24 / 6 / 2", env)? - 2.0).abs() < 1.0e-12
+
+    // Power right-associative and tighter than unary minus on the left
+    assert (eval_scalar("2 ^ 3 ^ 2", env)? - 512.0).abs() < 1.0e-12
+    assert (eval_scalar("-2 ^ 2", env)? - (-4.0)).abs() < 1.0e-12
+    assert (eval_scalar("(-2) ^ 2", env)? - 4.0).abs() < 1.0e-12
+    assert (eval_scalar("2 ^ -3", env)? - 0.125).abs() < 1.0e-12
+    assert (eval_scalar("-(2 ^ 3)", env)? - (-8.0)).abs() < 1.0e-12
+    assert (eval_scalar("--5", env)? - 5.0).abs() < 1.0e-12
+    assert (eval_scalar("+5", env)? - 5.0).abs() < 1.0e-12
+    assert (eval_scalar("!0", env)? - 1.0).abs() < 1.0e-12
+    assert (eval_scalar("!!7", env)? - 1.0).abs() < 1.0e-12
+
+    // Unit power vs parenthesized quantity power
+    let u_pow: Quantity = eval_str("3 cm^2", env)?
+    assert u_pow.dim == .Area && (u_pow.value - 300.0).abs() < 1.0e-12
+    let p_pow: Quantity = eval_str("(3 cm)^2", env)?
+    assert p_pow.dim == .Area && (p_pow.value - 900.0).abs() < 1.0e-12
+    let ratio: Quantity = eval_str("10 mm / 2 mm", env)?
+    assert ratio.dim == .Scalar && (ratio.value - 5.0).abs() < 1.0e-12
+    let scaled_pow: Quantity = eval_str("2^3 mm", env)?
+    assert scaled_pow.dim == .Length && (scaled_pow.value - 8.0).abs() < 1.0e-12
+
+    // Comparison, logical, and right-associative ternary
+    assert eval_scalar("1 + 2 == 3 && 4 > 2", env)? == 1.0
+    assert eval_scalar("0 || 1 && 0", env)? == 0.0
+    assert eval_scalar("1 || 0 && 0", env)? == 1.0
+    assert eval_scalar("false ? 1 : true ? 2 : 3", env)? == 2.0
+    assert eval_scalar("true ? 10 : 20", env)? == 10.0
+
+    // Unicode math operators and semicolon argument separator
+    assert (eval_scalar("6 × 7 ÷ 2 − 1", env)? - 20.0).abs() < 1.0e-12
+    assert (eval_angle_rad("atan2(1; 1)", env)? - std.f64.PI / 4.0).abs() < 1.0e-12
+}
+
+test "parser referenced vars extracts deterministic deduplicated identifiers" {
+    let e1: Expr = parse("wall * 2 + L - wall + sin(theta) + PI * d1")?
+    assert e1.node_count() > 0
+    let vars1: Vec<str> = referenced_vars(e1)
+    assert vars1.len() == 4
+    assert vars1[0] == "wall"
+    assert vars1[1] == "L"
+    assert vars1[2] == "theta"
+    assert vars1[3] == "d1"
+
+    // Units, constants, and function names are never listed as referenced vars.
+    let e2: Expr = parse("140 mm + 2.5 in + 45 deg + TAU + E + true + false + max(a, b)")?
+    let vars2: Vec<str> = referenced_vars(e2)
+    assert vars2.len() == 2
+    assert vars2[0] == "a"
+    assert vars2[1] == "b"
+
+    // Both branches of ternary and if() are included for DAG dependency tracking.
+    let e3: Expr = parse("flag ? left_val : right_val")?
+    let vars3: Vec<str> = referenced_vars(e3)
+    assert vars3.len() == 3
+    assert vars3[0] == "flag"
+    assert vars3[1] == "left_val"
+    assert vars3[2] == "right_val"
+}
+
+test "parser rename expr var respects token boundaries calls and unit suffixes" {
+    assert rename_expr_var("L * 2 + L_extra + 10 mm", "L", "length") == "length * 2 + L_extra + 10 mm"
+    assert rename_expr_var("2 m + m * 3", "m", "slope") == "2 m + slope * 3"
+    assert rename_expr_var("min(min, max) + 5 min", "min", "lo") == "min(lo, max) + 5 min"
+    assert rename_expr_var("PI * r ^ 2", "r", "radius") == "PI * radius ^ 2"
+}
+
+test "parser rejects hostile and malformed inputs cleanly" {
+    assert_parse_fails("")
+    assert_parse_fails("   \t\n  ")
+    assert_parse_fails("()")
+    assert_parse_fails("(1 + 2")
+    assert_parse_fails("1 + 2)")
+    assert_parse_fails("1 + * 2")
+    assert_parse_fails("1 +")
+    assert_parse_fails("1.2.3")
+    assert_parse_fails("1e400")
+    assert_parse_fails("1 2")
+    assert_parse_fails("140 bogusunit")
+    assert_parse_fails("true ? 1")
+    assert_parse_fails("min(1,)")
+    assert_parse_fails("1 = 2")
+    assert_parse_fails("1 & 2")
+    assert_parse_fails("1 | 2")
+    assert_parse_fails("@foo")
+
+    // Deeply nested parentheses (> MAX_EXPR_DEPTH = 64)
+    let deep: str = ""
+    for _i in 0..80 {
+        deep.push("(")
+    }
+    deep.push("1")
+    for _i in 0..80 {
+        deep.push(")")
+    }
+    assert_parse_fails(deep)
+
+    // Deep unary chain (> MAX_EXPR_DEPTH = 64)
+    let unary_chain: str = ""
+    for _i in 0..80 {
+        unary_chain.push("-")
+    }
+    unary_chain.push("1")
+    assert_parse_fails(unary_chain)
+
+    // Too many arguments (> MAX_CALL_ARGS = 64)
+    let many_args: str = "max("
+    for i in 0..70 {
+        if i > 0 { many_args.push(",") }
+        many_args.push("1")
+    }
+    many_args.push(")")
+    assert_parse_fails(many_args)
+
+    // Expression exceeding MAX_EXPR_LEN (4096 bytes)
+    let huge: str = "1"
+    for _i in 0..2200 {
+        huge.push("+1")
+    }
+    assert_parse_fails(huge)
+}

@@ -1,0 +1,113 @@
+namespace bc_math
+
+test "vec2 arithmetic and rotation" {
+    let a = Vec2.new(3.0, 4.0)
+    assert approx_f64(a.len(), 5.0, 1.0e-12)
+    let rot = Vec2.unit_x().rotate(std.f64.HALF_PI)
+    assert rot.approx_eq(Vec2.unit_y(), 1.0e-12)
+    assert approx_f64(Vec2.unit_x().cross(Vec2.unit_y()), 1.0, 1.0e-12)
+}
+
+test "vec3 cross product and orthogonal basis" {
+    let x = Vec3.unit_x()
+    let y = Vec3.unit_y()
+    let z = x.cross(y)
+    assert z.approx_eq(Vec3.unit_z(), 1.0e-12)
+    let n = Vec3.new(1.0, 2.0, 3.0).normalize()
+    let (u, v) = n.orthogonal_basis()
+    assert approx_f64(n.dot(u), 0.0, 1.0e-12)
+    assert approx_f64(n.dot(v), 0.0, 1.0e-12)
+    assert approx_f64(u.dot(v), 0.0, 1.0e-12)
+    assert u.cross(v).approx_eq(n, 1.0e-12)
+}
+
+test "mat3 and mat4 inverse round trip" {
+    let r = Mat3.rotation_axis_angle(Vec3.new(1.0, 1.0, 0.0), 0.75)
+    let rinv = r.try_inverse() ?? Mat3.zero()
+    let prod = r.mul(rinv)
+    assert approx_f64(prod.det(), 1.0, 1.0e-11)
+    assert prod.mul_vec(Vec3.new(2.0, -3.0, 5.0)).approx_eq(Vec3.new(2.0, -3.0, 5.0), 1.0e-11)
+
+    let m = Mat4.from_mat3_translation(r, Vec3.new(10.0, -20.0, 30.0))
+    let minv = m.try_inverse() ?? Mat4.zero()
+    assert m.mul(minv).approx_eq(Mat4.identity(), 1.0e-11)
+}
+
+test "quaternion rotation and slerp" {
+    let q = Quat.from_axis_angle(Vec3.unit_z(), std.f64.HALF_PI)
+    let p = q.rotate_vec3(Vec3.unit_x())
+    assert p.approx_eq(Vec3.unit_y(), 1.0e-12)
+    let half = Quat.identity().slerp(q, 0.5)
+    let p45 = half.rotate_vec3(Vec3.unit_x())
+    assert p45.approx_eq(Vec3.new(std.f64.sqrt(0.5), std.f64.sqrt(0.5), 0.0), 1.0e-11)
+}
+
+test "plane ray intersection and aabb ray slab" {
+    let pl = Plane.xy().offset(10.0)
+    let ray = Ray3.new(Vec3.new(1.0, 2.0, 0.0), Vec3.unit_z())
+    let t = pl.intersect_ray(ray) ?? -1.0
+    assert approx_f64(t, 10.0, 1.0e-12)
+
+    let box3 = Aabb3.from_min_max(Vec3.new(0.0, 0.0, 5.0), Vec3.new(4.0, 4.0, 9.0))
+    let hit = box3.intersect_ray(ray)
+    assert hit is .Some((t0, t1)) && approx_f64(t0, 5.0, 1.0e-12) && approx_f64(t1, 9.0, 1.0e-12)
+}
+
+test "robust orient2d orient3d and ray triangle" {
+    assert orient2d(Vec2.new(0.0, 0.0), Vec2.new(1.0, 0.0), Vec2.new(0.0, 1.0)) > 0.0
+    assert orient2d(Vec2.new(0.0, 0.0), Vec2.new(0.0, 1.0), Vec2.new(1.0, 0.0)) < 0.0
+    assert orient3d(Vec3.zero(), Vec3.unit_x(), Vec3.unit_y(), Vec3.unit_z()) < 0.0
+
+    let ray = Ray3.new(Vec3.new(0.25, 0.25, -2.0), Vec3.unit_z())
+    let hit = ray_triangle_intersect(ray, Vec3.zero(), Vec3.unit_x(), Vec3.unit_y())
+    assert hit is .Some((t, _, _)) && approx_f64(t, 2.0, 1.0e-12)
+}
+
+test "polynomial solvers and brent root" {
+    let q = solve_quadratic(1.0, -5.0, 6.0)
+    assert q.len() == 2 && approx_f64(q[0], 2.0, 1.0e-12) && approx_f64(q[1], 3.0, 1.0e-12)
+
+    // (x - 1)(x - 2)(x - 3) = x^3 - 6x^2 + 11x - 6
+    let c = solve_cubic(1.0, -6.0, 11.0, -6.0)
+    assert c.len() == 3
+    assert approx_f64(c[0], 1.0, 1.0e-9)
+    assert approx_f64(c[1], 2.0, 1.0e-9)
+    assert approx_f64(c[2], 3.0, 1.0e-9)
+
+    // (x^2 - 1)(x^2 - 4) = x^4 - 5x^2 + 4
+    let r4 = solve_quartic(1.0, 0.0, -5.0, 0.0, 4.0)
+    assert r4.len() == 4
+    assert approx_f64(r4[0], -2.0, 1.0e-9) && approx_f64(r4[3], 2.0, 1.0e-9)
+
+    let br = brent_root(0.0, 2.0, 1.0e-12, 100, { x => x * x - 2.0 }) ?? 0.0
+    assert approx_f64(br, std.f64.sqrt(2.0), 1.0e-10)
+}
+
+test "linear solvers lu cholesky qr rank and eigen" {
+    let a = DenseMat { rows: 2, cols: 2, data: [4.0, 1.0, 1.0, 3.0] }
+    let x_lu = solve_lu(a, [1.0, 2.0])?
+    let x_ch = solve_cholesky(a, [1.0, 2.0])?
+    let x_cg = solve_cg(a, [1.0, 2.0], 50, 1.0e-12)
+    assert approx_f64(x_lu[0], 1.0 / 11.0, 1.0e-11) && approx_f64(x_lu[1], 7.0 / 11.0, 1.0e-11)
+    assert approx_f64(x_ch[0], x_lu[0], 1.0e-11) && approx_f64(x_cg[0], x_lu[0], 1.0e-10)
+
+    // Rank-deficient 3x3 matrix of rank 2
+    let rd = DenseMat { rows: 3, cols: 3, data: [1.0, 2.0, 3.0, 2.0, 4.0, 6.0, 0.0, 1.0, 1.0] }
+    let qr = qr_rank(rd, 1.0e-9)
+    assert qr.rank == 2
+
+    // Overdetermined least squares: x = 2
+    let ls = DenseMat { rows: 3, cols: 1, data: [1.0, 1.0, 1.0] }
+    let x_ls = solve_least_squares(ls, [1.9, 2.0, 2.1], 1.0e-12)?
+    assert approx_f64(x_ls[0], 2.0, 1.0e-8)
+
+    // Diagonal 3x3 eigenvalues
+    let sym = Mat3 { m00: 5.0, m01: 0.0, m02: 0.0, m10: 0.0, m11: 2.0, m12: 0.0, m20: 0.0, m21: 0.0, m22: 9.0 }
+    let (ev, _) = eigen_sym_3x3(sym)
+    assert approx_f64(ev.x + ev.y + ev.z, 16.0, 1.0e-11)
+
+    let rng = Rng.new(42)
+    let r0 = rng.next_f64()
+    let r1 = rng.next_f64()
+    assert r0 >= 0.0 && r0 < 1.0 && r1 >= 0.0 && r1 < 1.0 && r0 != r1
+}

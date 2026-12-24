@@ -1,0 +1,123 @@
+/// Flat-arena AST representation and error type for `bc_expr`.
+///
+/// Expressions are stored in a contiguous `Vec<ExprNode>` indexed by `u64`, eliminating
+/// recursive heap-box overhead while keeping traversal fast and deterministic.
+namespace bc_expr
+
+/// Error raised during expression lexing, parsing, evaluation, or parameter table updates.
+@derive(Eq, Show)
+pub struct ExprError {
+    pub message: str
+    pub offset: u64
+}
+
+/// Constructs an `ExprError`.
+pub fn ExprError.new(message: str, offset: u64) -> ExprError {
+    ExprError { message: message.clone(), offset: offset }
+}
+
+/// Unary prefix operators.
+@derive(Copy, Eq, Show)
+pub enum UnaryOp {
+    Plus
+    Neg
+    Not
+}
+
+/// Binary infix operators.
+@derive(Copy, Eq, Show)
+pub enum BinaryOp {
+    Add
+    Sub
+    Mul
+    Div
+    Mod
+    Pow
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+    And
+    Or
+}
+
+/// A single node in the flat expression arena.
+@derive(Eq, Show)
+pub enum ExprNode {
+    Lit { value: Quantity, offset: u64 }
+    Var { name: str, offset: u64 }
+    Unary { op: UnaryOp, operand: u64, offset: u64 }
+    Binary { op: BinaryOp, left: u64, right: u64, offset: u64 }
+    Ternary { cond: u64, then_branch: u64, else_branch: u64, offset: u64 }
+    Call { name: str, args: Vec<u64>, offset: u64 }
+}
+
+/// A parsed parametric expression backed by a flat node arena.
+@derive(Eq, Show)
+pub struct Expr {
+    pub nodes: Vec<ExprNode>
+    pub root: u64
+}
+
+/// Returns the total number of AST nodes in the arena.
+pub fn Expr.node_count(e: Expr) -> u64 {
+    e.nodes.len()
+}
+
+/// Extracts all referenced parameter identifiers in deterministic pre-order (left-to-right),
+/// deduplicated, excluding built-in constants, units, and function names.
+pub fn referenced_vars(expr: Expr) -> Vec<str> {
+    let out: Vec<str> = []
+    if expr.nodes.is_empty() || expr.root >= expr.nodes.len() {
+        return out
+    }
+    let seen: Set<str> = Set.new()
+    let stack: Vec<u64> = []
+    stack.push(expr.root)
+    let visited: u64 = 0
+    let max_visits: u64 = expr.nodes.len() * 4 + 16
+    while !stack.is_empty() && visited < max_visits {
+        let last_idx: u64 = stack.len() - 1
+        let idx: u64 = stack[last_idx]
+        stack.truncate(last_idx)
+        visited += 1
+        if idx >= expr.nodes.len() {
+            continue
+        }
+        match expr.nodes[idx] {
+            .Lit { .. } => {}
+            .Var { name, .. } => {
+                if !is_builtin_constant(name) && !seen.contains(name) {
+                    let owned: str = name.clone()
+                    let _ = seen.insert(owned.clone())
+                    out.push(move owned)
+                }
+            }
+            .Unary { operand, .. } => {
+                stack.push(operand)
+            }
+            .Binary { left, right, .. } => {
+                // Push right first so left is popped and visited first.
+                stack.push(right)
+                stack.push(left)
+            }
+            .Ternary { cond, then_branch, else_branch, .. } => {
+                stack.push(else_branch)
+                stack.push(then_branch)
+                stack.push(cond)
+            }
+            .Call { args, .. } => {
+                // Push arguments in reverse so left-to-right order is preserved.
+                let n: u64 = args.len()
+                let k: u64 = n
+                while k > 0 {
+                    k -= 1
+                    stack.push(args[k])
+                }
+            }
+        }
+    }
+    out
+}

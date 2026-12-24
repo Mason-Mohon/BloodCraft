@@ -1,0 +1,80 @@
+namespace bc_standards
+
+// Sheet coordinates grow right and up from the lower left, in mm.
+// The built-in SolidCraft border uses 10 mm margins on all four sides,
+// with the title block seated in its lower right corner.
+
+@derive(Copy, Eq, Show)
+pub enum PaperSize { A0, A1, A2, A3, A4, AnsiA, AnsiB, AnsiC, AnsiD, AnsiE }
+
+@derive(Copy, Eq, Show)
+pub enum Orientation { Portrait, Landscape }
+
+@derive(Copy, Eq, Show)
+pub enum ProjectionAngle { FirstAngle, ThirdAngle }
+
+@derive(Copy, Eq, Show)
+pub enum GdtSymbol {
+    Flatness, Straightness, Circularity, Cylindricity, ProfileLine, ProfileSurface,
+    Perpendicularity, Angularity, Parallelism, Position, Concentricity, Symmetry,
+    CircularRunout, TotalRunout,
+}
+
+@derive(Copy, Eq, Show)
+pub struct SheetRect {
+    pub x_mm: f64,
+    pub y_mm: f64,
+    pub width_mm: f64,
+    pub height_mm: f64,
+}
+
+pub struct DrawingSheet {
+    pub size: PaperSize,
+    pub orientation: Orientation,
+    pub width_mm: f64,
+    pub height_mm: f64,
+    pub margin_mm: f64,
+    pub border: SheetRect,
+    pub title_block: SheetRect,
+    pub zone_columns: u64,
+    pub zone_rows: u64,
+}
+
+pub fn paper_size_mm(size: PaperSize, orientation: Orientation) -> (f64, f64) {
+    let sides: (f64, f64) = match size {
+        .A0 => (841.0, 1189.0),
+        .A1 => (594.0, 841.0),
+        .A2 => (420.0, 594.0),
+        .A3 => (297.0, 420.0),
+        .A4 => (210.0, 297.0),
+        .AnsiA => (215.9, 279.4),
+        .AnsiB => (279.4, 431.8),
+        .AnsiC => (431.8, 558.8),
+        .AnsiD => (558.8, 863.6),
+        .AnsiE => (863.6, 1117.6),
+    }
+    let (short_side, long_side) = sides
+    if orientation == .Portrait { (short_side, long_side) } else { (long_side, short_side) }
+}
+
+/// Count 50 mm fields out from the centre. Corner fields absorb the remainder.
+pub fn drawing_sheet(size: PaperSize, orientation: Orientation) -> DrawingSheet {
+    let (w, h) = paper_size_mm(size, orientation)
+    let m = 10.0
+    let border = SheetRect { x_mm: m, y_mm: m, width_mm: w - 2.0 * m, height_mm: h - 2.0 * m }
+    DrawingSheet {
+        size, orientation, width_mm: w, height_mm: h, margin_mm: m, border,
+        title_block: SheetRect { x_mm: w - m - 180.0, y_mm: m, width_mm: 180.0, height_mm: 61.0 },
+        zone_columns: 2 * std.f64.round(border.width_mm / 100.0).to_u64(),
+        zone_rows: 2 * std.f64.round(border.height_mm / 100.0).to_u64(),
+    }
+}
+
+/// ISO 5455 preferred scales as drawing length to actual length, largest first.
+pub fn standard_drawing_scales() -> Vec<(u64, u64)> {
+    [
+        (50, 1), (20, 1), (10, 1), (5, 1), (2, 1), (1, 1),
+        (1, 2), (1, 5), (1, 10), (1, 20), (1, 50), (1, 100), (1, 200),
+        (1, 500), (1, 1000), (1, 2000), (1, 5000), (1, 10000),
+    ]
+}

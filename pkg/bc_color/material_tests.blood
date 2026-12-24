@@ -1,0 +1,141 @@
+namespace bc_color
+
+test "steel and neutral body defaults are independent" {
+    let steel = default_steel()
+    assert steel.density_kg_m3 == 7850.0
+    assert to_hex(steel.default_appearance.color) == "#9ea4ac"
+    assert steel.default_appearance.pbr.metallic == 1.0
+    let body = default_body_appearance()
+    assert to_hex(body.color) == "#b0bac6"
+    assert body.pbr.metallic == 0.0
+    assert body.pbr.roughness == 0.5
+    assert body.pbr.dielectric_ior == 1.5
+}
+
+test "catalog IDs names and finishes round trip uniquely" {
+    let all = material_catalog()
+    assert all.len() >= 37
+    let ids = Set.new<str>()
+    for m in all {
+        assert !m.id.is_empty() && !m.name.is_empty() && !m.category.is_empty()
+        assert !ids.contains(m.id)
+        ids.insert(m.id.clone())
+        assert find_material(m.id).get()?.name == m.name
+        assert find_material(m.name).get()?.id == m.id
+        let a = m.default_appearance
+        for key in [m.name.clone(), m.id.clone(), a.name.clone()] {
+            let preset = find_appearance_preset(key).get()?
+            assert preset.name == a.name
+            assert preset.pbr == a.pbr && preset.opacity == a.opacity
+            assert preset.color == a.color
+        }
+    }
+}
+
+test "catalog stock and appearance values stay in their physical ranges" {
+    for m in material_catalog() {
+        assert m.density_kg_m3 > 0.0 && m.density_kg_m3 < 23000.0
+        assert m.youngs_modulus_gpa > 0.0 && m.youngs_modulus_gpa < 500.0
+        assert m.poissons_ratio > -1.0 && m.poissons_ratio < 0.5
+        assert m.yield_strength_mpa >= 0.0 && m.yield_strength_mpa < 5000.0
+        assert m.thermal_conductivity > 0.0 && m.thermal_conductivity < 1000.0
+        let a = m.default_appearance
+        assert a.color.a == 1.0 && a.opacity > 0.0 && a.opacity <= 1.0
+        let p = a.pbr
+        assert p.dielectric_ior >= 1.0 && p.dielectric_ior <= 3.0
+        assert p.emission_strength == 0.0
+        for v in [p.metallic, p.roughness, p.clearcoat, p.clearcoat_roughness, p.subsurface, p.anisotropy] {
+            assert v >= 0.0 && v <= 1.0
+        }
+    }
+}
+
+test "engineering names and aliases select the intended grade" {
+    let al = find_material(" Aluminum 6061-T6 ").get()?
+    assert al.id == "aluminum-6061-t6"
+    assert al.density_kg_m3 == 2700.0 && al.youngs_modulus_gpa == 68.3
+    assert al.yield_strength_mpa == 276.0 && al.thermal_conductivity == 167.0
+    assert find_material("aluminum_6061_t6").get()?.id == al.id
+    assert find_material("material-6061-t6").get()?.id == al.id
+    assert find_material("Aluminum 7075").get()?.yield_strength_mpa == 503.0
+    assert find_material("STEEL MILD/1018").get()?.id == default_steel().id
+    assert find_material("ss304").get()?.name == "Stainless Steel 304"
+    assert find_material("material-1-4401").get()?.name == "Stainless Steel 316"
+    assert find_material("Ti-6Al-4V").get()?.yield_strength_mpa == 828.0
+    assert find_material("pa12").get()?.name == "Nylon PA12"
+    assert find_material("pmma").get()?.name == "Acrylic/PMMA"
+    assert find_material("delrin").get()?.name == "Delrin/POM"
+}
+
+test "required engineering stocks have independent editable assignments" {
+    for name in ["Tool Steel", "Brass", "Copper", "Bronze", "Cast Iron", "Chrome", "Gold",
+        "ABS", "PLA", "PETG", "Polycarbonate", "Silicone Rubber", "Carbon Fiber",
+        "Glass Clear", "Oak Wood", "Walnut Wood"] {
+        let item = find_material(name).get()?
+        assert item.name == name
+        item.default_appearance.opacity = 0.0
+        item.default_appearance.pbr.roughness = 0.0
+        item.name.push(" edited")
+        let original = find_material(item.id).get()?
+        assert original.name == name
+        assert original.default_appearance.opacity > 0.0
+        assert original.default_appearance.pbr.roughness > 0.0
+    }
+}
+
+test "matte paints and anodizing preserve substrate properties" {
+    let colors = Set.new<u32>()
+    for suffix in ["Dark", "White", "Red", "Blue", "Orange"] {
+        let m = find_material("Matte Paint $suffix").get()?
+        assert m.density_kg_m3 == default_steel().density_kg_m3
+        let a = find_appearance_preset(m.name).get()?
+        assert a.pbr.metallic == 0.0 && a.pbr.roughness > 0.7
+        colors.insert(pack_u32_rgba(a.color))
+    }
+    assert colors.len() == 5
+    for suffix in ["Black", "Blue", "Red"] {
+        let m = find_material("Anodized Aluminum $suffix").get()?
+        assert m.density_kg_m3 == 2700.0
+        let a = find_appearance_preset("Aluminum - Anodized $suffix").get()?
+        assert a.pbr.clearcoat > 0.0 && a.pbr.metallic > 0.5
+        assert a.color == m.default_appearance.color
+        colors.insert(pack_u32_rgba(a.color))
+    }
+    assert colors.len() == 8
+}
+
+test "SolidCraft finishes retain swatches and separate glass opacity" {
+    let glass = find_appearance_preset("Glass - Clear").get()?
+    assert glass.opacity == 0.25 && glass.color.a == 1.0
+    assert glass.pbr.dielectric_ior == 1.52 && glass.pbr.metallic == 0.0
+    assert to_hex(glass.color) == "#bedce4"
+    assert find_appearance_preset("glass - smoked").get()?.opacity == 0.45
+    assert find_appearance_preset("Steel - Satin PBR").get()?.pbr.roughness == 0.4
+    assert find_appearance_preset("Aluminum - Satin PBR").get()?.pbr.roughness == 0.3
+    assert find_appearance_preset("Copper - Clean PBR").get()?.pbr.roughness == 0.25
+    assert find_appearance_preset("Wood - Oak Uniform PBR Preview").get()?.pbr.roughness == 0.65
+    assert find_appearance_preset("Stainless Steel - Brushed").get()?.pbr.anisotropy > 0.0
+    assert find_appearance_preset("Paint - Gloss White").get()?.pbr.clearcoat == 1.0
+    assert to_hex(find_appearance_preset("ABS - Red").get()?.color) == "#c42828"
+    assert find_material("ABS - Red").is_none()
+}
+
+test "unknown lookups never invent a material or finish" {
+    for key in ["", "   ", "steel 1234", "🟥", "matte paint", "absent", "01234567890123456789012345678901234567890123456789012345678901234"] {
+        assert find_material(key).is_none()
+        assert find_appearance_preset(key).is_none()
+    }
+}
+
+test "SolidCraft saved finish names survive lookup unchanged" {
+    for name in [
+        "Aluminum - Satin", "Aluminum - Anodized Black", "Aluminum - Anodized Blue",
+        "Steel - Satin", "Stainless Steel - Brushed", "Cast Iron", "Brass - Polished",
+        "Copper", "Titanium", "ABS - White", "ABS - Black", "ABS - Red", "ABS - Blue",
+        "ABS - Yellow", "ABS - Green", "Rubber - Black", "Glass - Clear", "Glass - Smoked",
+        "Wood - Oak", "Paint - Gloss White", "Steel - Satin PBR", "Aluminum - Satin PBR",
+        "Copper - Clean PBR", "ABS - Molded PBR", "PLA - Smooth PBR", "Wood - Oak Uniform PBR Preview",
+    ] {
+        assert find_appearance_preset(name).get()?.name == name
+    }
+}

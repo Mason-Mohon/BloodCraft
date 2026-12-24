@@ -1,0 +1,1527 @@
+/// 2D analytic curves, 2D rational NURBS curves, analytic 2D intersections,
+/// polygon area/centroid/containment/offsetting, and ear-clipping triangulation with holes.
+namespace bc_geom
+
+/// Geometry error raised on invalid inputs or degenerate constructions.
+@derive(Eq, Show)
+pub struct GeomError {
+    pub message: str
+}
+
+/// Constructs a `GeomError`.
+pub fn GeomError.new(message: str) -> GeomError {
+    GeomError { message: message.clone() }
+}
+
+// ---------------------------------------------------------------------------
+// Shared Cox-de Boor NURBS basis helpers (package-private across bc_geom)
+// ---------------------------------------------------------------------------
+
+/// Generates a clamped uniform knot vector in `[0.0, 1.0]` of length `n_ctrl + degree + 1`.
+priv fn nurbs_clamped_uniform_knots(n_ctrl: u64, degree: u64) -> Vec<f64> {
+    let m = n_ctrl + degree + 1
+    let knots = Vec.with_capacity<f64>(m)
+    let interior = if n_ctrl > degree + 1 { n_ctrl - degree - 1 } else { 0 }
+    let spans = (interior + 1).to_f64()
+    for i in 0..m {
+        if i <= degree {
+            knots.push(0.0)
+        } else if i >= n_ctrl {
+            knots.push(1.0)
+        } else {
+            knots.push((i - degree).to_f64() / spans)
+        }
+    }
+    knots
+}
+
+/// Returns the parameter domain `(u_min, u_max)` of a NURBS knot vector.
+priv fn nurbs_domain(n_ctrl: u64, degree: u64, knots: [f64]) -> (f64, f64) {
+    if n_ctrl == 0 || knots.len() < n_ctrl + degree + 1 {
+        return (0.0, 1.0)
+    }
+    (knots[degree], knots[n_ctrl])
+}
+
+/// Piegl & Tiller Algorithm A2.1: finds knot span index `i` such that `knots[i] <= u < knots[i+1]`.
+priv fn nurbs_find_span(n_ctrl: u64, degree: u64, u: f64, knots: [f64]) -> u64 {
+    if n_ctrl <= degree + 1 {
+        return degree
+    }
+    let n = n_ctrl - 1
+    if u >= knots[n + 1] {
+        let s = n
+        while s > degree && knots[s] >= knots[n + 1] {
+            s -= 1
+        }
+        return s
+    }
+    if u <= knots[degree] {
+        let s = degree
+        while s < n && knots[s + 1] <= knots[degree] {
+            s += 1
+        }
+        return s
+    }
+    let low = degree
+    let high = n + 1
+    let mid = (low + high) / 2
+    while u < knots[mid] || u >= knots[mid + 1] {
+        if u < knots[mid] {
+            high = mid
+        } else {
+            low = mid
+        }
+        let next_mid = (low + high) / 2
+        if next_mid == mid {
+            break
+        }
+        mid = next_mid
+    }
+    mid
+}
+
+/// Piegl & Tiller Algorithm A2.2: computes the `degree + 1` non-vanishing B-spline basis functions at `u`.
+priv fn nurbs_basis_funs(span: u64, u: f64, degree: u64, knots: [f64]) -> Vec<f64> {
+    let p1 = degree + 1
+    let n_vals = Vec.filled<f64>(p1, 0.0)
+    let left = Vec.filled<f64>(p1, 0.0)
+    let right = Vec.filled<f64>(p1, 0.0)
+    n_vals[0] = 1.0
+    for j in 1..=degree {
+        left[j] = u - knots[span + 1 - j]
+        right[j] = knots[span + j] - u
+        let saved: f64 = 0.0
+        for r in 0..j {
+            let denom = right[r + 1] + left[j - r]
+            let temp = if std.f64.abs(denom) > 1.0e-15 { n_vals[r] / denom } else { 0.0 }
+            n_vals[r] = saved + right[r + 1] * temp
+            saved = left[j - r] * temp
+        }
+        n_vals[j] = saved
+    }
+    n_vals
+}
+
+/// Piegl & Tiller Algorithm A2.3: computes non-vanishing basis functions and derivatives up to `n_ders`.
+priv fn nurbs_ders_basis_funs(span: u64, u: f64, degree: u64, n_ders: u64, knots: [f64]) -> Vec<Vec<f64>> {
+    let p = degree
+    let p1 = p + 1
+    let n_eff = if n_ders < p { n_ders } else { p }
+    let ndu = Vec.filled<f64>(p1 * p1, 0.0)
+    let left = Vec.filled<f64>(p1, 0.0)
+    let right = Vec.filled<f64>(p1, 0.0)
+    ndu[0] = 1.0
+    for j in 1..=p {
+        left[j] = u - knots[span + 1 - j]
+        right[j] = knots[span + j] - u
+        let saved: f64 = 0.0
+        for r in 0..j {
+            ndu[j * p1 + r] = right[r + 1] + left[j - r]
+            let denom = ndu[j * p1 + r]
+            let temp = if std.f64.abs(denom) > 1.0e-15 { ndu[r * p1 + (j - 1)] / denom } else { 0.0 }
+            ndu[r * p1 + j] = saved + right[r + 1] * temp
+            saved = left[j - r] * temp
+        }
+        ndu[j * p1 + j] = saved
+    }
+
+    let ders = Vec.with_capacity<Vec<f64>>(n_ders + 1)
+    for _ in 0..=n_ders {
+        ders.push(Vec.filled<f64>(p1, 0.0))
+    }
+    for j in 0..=p {
+        ders[0][j] = ndu[j * p1 + p]
+    }
+
+    let a = Vec.filled<f64>(2 * p1, 0.0)
+    for r in 0..=p {
+        let s1: u64 = 0
+        let s2: u64 = 1
+        a[0] = 1.0
+        for k in 1..=n_eff {
+            let d: f64 = 0.0
+            let rk: i64 = r.to_i64() - k.to_i64()
+            let pk: i64 = p.to_i64() - k.to_i64()
+            if r >= k {
+                let denom = ndu[(pk + 1).to_u64() * p1 + rk.to_u64()]
+                let val = if std.f64.abs(denom) > 1.0e-15 { a[s1 * p1] / denom } else { 0.0 }
+                a[s2 * p1] = val
+                d = val * ndu[rk.to_u64() * p1 + pk.to_u64()]
+            }
+            let j1: i64 = if rk >= -1 { 1 } else { -rk }
+            let j2: i64 = if r.to_i64() - 1 <= pk { k.to_i64() - 1 } else { p.to_i64() - r.to_i64() }
+            if j1 <= j2 {
+                let j = j1
+                while j <= j2 {
+                    let ju = j.to_u64()
+                    let denom = ndu[(pk + 1).to_u64() * p1 + (rk + j).to_u64()]
+                    let val = if std.f64.abs(denom) > 1.0e-15 {
+                        (a[s1 * p1 + ju] - a[s1 * p1 + (ju - 1)]) / denom
+                    } else {
+                        0.0
+                    }
+                    a[s2 * p1 + ju] = val
+                    d += val * ndu[(rk + j).to_u64() * p1 + pk.to_u64()]
+                    j += 1
+                }
+            }
+            if r.to_i64() <= pk {
+                let denom = ndu[(pk + 1).to_u64() * p1 + r]
+                let val = if std.f64.abs(denom) > 1.0e-15 { -a[s1 * p1 + (k - 1)] / denom } else { 0.0 }
+                a[s2 * p1 + k] = val
+                d += val * ndu[r * p1 + pk.to_u64()]
+            }
+            ders[k][r] = d
+            let tmp = s1
+            s1 = s2
+            s2 = tmp
+        }
+    }
+
+    let fac = p.to_f64()
+    for k in 1..=n_eff {
+        for j in 0..=p {
+            ders[k][j] = ders[k][j] * fac
+        }
+        fac *= (p - k).to_f64()
+    }
+    ders
+}
+
+/// Checks whether angle `theta` lies within the oriented arc `[start, start + sweep]` modulo `TAU`.
+priv fn angle_in_sweep(theta: f64, start: f64, sweep: f64) -> Option<f64> {
+    if std.f64.abs(sweep) <= bc_math.EPS {
+        return .None
+    }
+    if sweep > 0.0 {
+        let rel = std.f64.rem_euclid(theta - start, std.f64.TAU)
+        if rel <= sweep + 1.0e-11 {
+            return .Some(bc_math.clamp_f64(rel / sweep, 0.0, 1.0))
+        }
+        if std.f64.TAU - rel <= 1.0e-11 {
+            return .Some(0.0)
+        }
+        .None
+    } else {
+        let abs_s = -sweep
+        let rel = std.f64.rem_euclid(start - theta, std.f64.TAU)
+        if rel <= abs_s + 1.0e-11 {
+            return .Some(bc_math.clamp_f64(rel / abs_s, 0.0, 1.0))
+        }
+        if std.f64.TAU - rel <= 1.0e-11 {
+            return .Some(0.0)
+        }
+        .None
+    }
+}
+
+/// Wraps angle to `[0, TAU)`.
+priv fn wrap_angle_tau(a: f64) -> f64 {
+    std.f64.rem_euclid(a, std.f64.TAU)
+}
+
+/// 5-point Gauss-Legendre nodes on `[-1, 1]`.
+priv fn gl5_nodes() -> [f64; 5] {
+    [
+        -0.9061798459386640,
+        -0.5384693101056831,
+        0.0,
+        0.5384693101056831,
+        0.9061798459386640,
+    ]
+}
+
+/// 5-point Gauss-Legendre weights on `[-1, 1]`.
+priv fn gl5_weights() -> [f64; 5] {
+    [
+        0.2369268850561891,
+        0.4786286704993665,
+        0.5688888888888889,
+        0.4786286704993665,
+        0.2369268850561891,
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// 2D Analytic Curves
+// ---------------------------------------------------------------------------
+
+/// 2D directed line segment parameterized on `t in [0, 1]`.
+@derive(Copy, Eq, Show)
+pub struct Line2 {
+    pub start: bc_math.Vec2
+    pub end: bc_math.Vec2
+}
+
+pub fn Line2.new(start: bc_math.Vec2, end: bc_math.Vec2) -> Line2 {
+    Line2 { start, end }
+}
+
+pub fn Line2.eval(l: Line2, t: f64) -> bc_math.Vec2 {
+    l.start.lerp(l.end, t)
+}
+
+pub fn Line2.deriv(l: Line2, _t: f64) -> bc_math.Vec2 {
+    l.end.sub(l.start)
+}
+
+pub fn Line2.tangent(l: Line2, _t: f64) -> bc_math.Vec2 {
+    l.end.sub(l.start).normalize()
+}
+
+pub fn Line2.length(l: Line2) -> f64 {
+    l.start.dist(l.end)
+}
+
+pub fn Line2.aabb(l: Line2) -> bc_math.Aabb2 {
+    bc_math.Aabb2.from_point(l.start).include_point(l.end)
+}
+
+pub fn Line2.closest_point(l: Line2, p: bc_math.Vec2) -> (f64, bc_math.Vec2, f64) {
+    let ab = l.end.sub(l.start)
+    let l2 = ab.len_sq()
+    if l2 <= bc_math.EPS * bc_math.EPS {
+        return (0.0, l.start, p.dist(l.start))
+    }
+    let t = bc_math.clamp_f64(p.sub(l.start).dot(ab) / l2, 0.0, 1.0)
+    let cp = l.eval(t)
+    (t, cp, p.dist(cp))
+}
+
+pub fn Line2.tessellate(l: Line2, _chord_tol: f64) -> Vec<bc_math.Vec2> {
+    [l.start, l.end]
+}
+
+/// 2D circle parameterized on `t in [0, 1]` with `theta = t * TAU`.
+@derive(Copy, Eq, Show)
+pub struct Circle2 {
+    pub center: bc_math.Vec2
+    pub radius: f64
+}
+
+pub fn Circle2.new(center: bc_math.Vec2, radius: f64) -> Circle2 {
+    Circle2 { center, radius }
+}
+
+pub fn Circle2.eval(c: Circle2, t: f64) -> bc_math.Vec2 {
+    let (s, cs) = std.f64.sin_cos(t * std.f64.TAU)
+    bc_math.Vec2.new(c.center.x + c.radius * cs, c.center.y + c.radius * s)
+}
+
+pub fn Circle2.deriv(c: Circle2, t: f64) -> bc_math.Vec2 {
+    let (s, cs) = std.f64.sin_cos(t * std.f64.TAU)
+    let k = c.radius * std.f64.TAU
+    bc_math.Vec2.new(-k * s, k * cs)
+}
+
+pub fn Circle2.length(c: Circle2) -> f64 {
+    std.f64.TAU * std.f64.abs(c.radius)
+}
+
+pub fn Circle2.aabb(c: Circle2) -> bc_math.Aabb2 {
+    let r = std.f64.abs(c.radius)
+    bc_math.Aabb2 {
+        min: bc_math.Vec2.new(c.center.x - r, c.center.y - r)
+        max: bc_math.Vec2.new(c.center.x + r, c.center.y + r)
+    }
+}
+
+pub fn Circle2.closest_point(c: Circle2, p: bc_math.Vec2) -> (f64, bc_math.Vec2, f64) {
+    let rel = p.sub(c.center)
+    let theta = if rel.len_sq() <= bc_math.EPS * bc_math.EPS { 0.0 } else { wrap_angle_tau(rel.angle()) }
+    let t = theta / std.f64.TAU
+    let cp = c.eval(t)
+    (t, cp, p.dist(cp))
+}
+
+pub fn Circle2.tessellate(c: Circle2, chord_tol: f64) -> Vec<bc_math.Vec2> {
+    let r = std.f64.abs(c.radius)
+    let tol = std.f64.max(chord_tol, 1.0e-7)
+    let segs: u64 = if r <= tol {
+        8
+    } else {
+        let ratio = bc_math.clamp_f64(1.0 - tol / r, -1.0, 1.0)
+        let dtheta = 2.0 * std.f64.acos(ratio)
+        let n_f = if dtheta > 1.0e-6 { std.f64.ceil(std.f64.TAU / dtheta) } else { 4096.0 }
+        let clamped = bc_math.clamp_f64(n_f, 8.0, 4096.0)
+        clamped.to_u64()
+    }
+    let pts = Vec.with_capacity<bc_math.Vec2>(segs + 1)
+    for i in 0..=segs {
+        pts.push(c.eval(i.to_f64() / segs.to_f64()))
+    }
+    pts
+}
+
+/// 2D circular arc parameterized on `t in [0, 1]` with `theta = start_angle + t * sweep_angle`.
+@derive(Copy, Eq, Show)
+pub struct Arc2 {
+    pub center: bc_math.Vec2
+    pub radius: f64
+    pub start_angle: f64
+    pub sweep_angle: f64
+}
+
+pub fn Arc2.new(center: bc_math.Vec2, radius: f64, start_angle: f64, sweep_angle: f64) -> Arc2 {
+    Arc2 { center, radius, start_angle, sweep_angle }
+}
+
+pub fn Arc2.eval(a: Arc2, t: f64) -> bc_math.Vec2 {
+    let theta = a.start_angle + t * a.sweep_angle
+    let (s, cs) = std.f64.sin_cos(theta)
+    bc_math.Vec2.new(a.center.x + a.radius * cs, a.center.y + a.radius * s)
+}
+
+pub fn Arc2.deriv(a: Arc2, t: f64) -> bc_math.Vec2 {
+    let theta = a.start_angle + t * a.sweep_angle
+    let (s, cs) = std.f64.sin_cos(theta)
+    let k = a.radius * a.sweep_angle
+    bc_math.Vec2.new(-k * s, k * cs)
+}
+
+pub fn Arc2.length(a: Arc2) -> f64 {
+    std.f64.abs(a.radius * a.sweep_angle)
+}
+
+pub fn Arc2.aabb(a: Arc2) -> bc_math.Aabb2 {
+    let box2 = bc_math.Aabb2.from_point(a.eval(0.0)).include_point(a.eval(1.0))
+    let cardinals: [f64; 4] = [0.0, std.f64.HALF_PI, std.f64.PI, 3.0 * std.f64.HALF_PI]
+    for i in 0..4u64 {
+        if angle_in_sweep(cardinals[i], a.start_angle, a.sweep_angle) is .Some(t) {
+            box2 = box2.include_point(a.eval(t))
+        }
+    }
+    box2
+}
+
+pub fn Arc2.closest_point(a: Arc2, p: bc_math.Vec2) -> (f64, bc_math.Vec2, f64) {
+    let p0 = a.eval(0.0)
+    let p1 = a.eval(1.0)
+    let best_t: f64 = 0.0
+    let best_p = p0
+    let best_d = p.dist(p0)
+    let d1 = p.dist(p1)
+    if d1 < best_d {
+        best_t = 1.0
+        best_p = p1
+        best_d = d1
+    }
+    let rel = p.sub(a.center)
+    if rel.len_sq() > bc_math.EPS * bc_math.EPS {
+        let theta = rel.angle()
+        if angle_in_sweep(theta, a.start_angle, a.sweep_angle) is .Some(t) {
+            let q = a.eval(t)
+            let dq = p.dist(q)
+            if dq < best_d {
+                best_t = t
+                best_p = q
+                best_d = dq
+            }
+        }
+    }
+    (best_t, best_p, best_d)
+}
+
+pub fn Arc2.tessellate(a: Arc2, chord_tol: f64) -> Vec<bc_math.Vec2> {
+    let r = std.f64.abs(a.radius)
+    let tol = std.f64.max(chord_tol, 1.0e-7)
+    let abs_sweep = std.f64.abs(a.sweep_angle)
+    let segs: u64 = if r <= tol || abs_sweep <= bc_math.EPS {
+        2
+    } else {
+        let ratio = bc_math.clamp_f64(1.0 - tol / r, -1.0, 1.0)
+        let dtheta = 2.0 * std.f64.acos(ratio)
+        let n_f = if dtheta > 1.0e-6 { std.f64.ceil(abs_sweep / dtheta) } else { 4096.0 }
+        bc_math.clamp_f64(n_f, 2.0, 4096.0).to_u64()
+    }
+    let pts = Vec.with_capacity<bc_math.Vec2>(segs + 1)
+    for i in 0..=segs {
+        pts.push(a.eval(i.to_f64() / segs.to_f64()))
+    }
+    pts
+}
+
+/// 2D rotated elliptical arc parameterized on `t in [0, 1]` with `theta = start_angle + t * sweep_angle`.
+@derive(Copy, Eq, Show)
+pub struct Ellipse2 {
+    pub center: bc_math.Vec2
+    pub rx: f64
+    pub ry: f64
+    pub rotation: f64
+    pub start_angle: f64
+    pub sweep_angle: f64
+}
+
+pub fn Ellipse2.new(
+    center: bc_math.Vec2,
+    rx: f64,
+    ry: f64,
+    rotation: f64,
+    start_angle: f64,
+    sweep_angle: f64,
+) -> Ellipse2 {
+    Ellipse2 { center, rx, ry, rotation, start_angle, sweep_angle }
+}
+
+pub fn Ellipse2.eval(e: Ellipse2, t: f64) -> bc_math.Vec2 {
+    let theta = e.start_angle + t * e.sweep_angle
+    let (st, ct) = std.f64.sin_cos(theta)
+    let (sr, cr) = std.f64.sin_cos(e.rotation)
+    let lx = e.rx * ct
+    let ly = e.ry * st
+    bc_math.Vec2.new(
+        e.center.x + lx * cr - ly * sr,
+        e.center.y + lx * sr + ly * cr,
+    )
+}
+
+pub fn Ellipse2.deriv(e: Ellipse2, t: f64) -> bc_math.Vec2 {
+    let theta = e.start_angle + t * e.sweep_angle
+    let (st, ct) = std.f64.sin_cos(theta)
+    let (sr, cr) = std.f64.sin_cos(e.rotation)
+    let dlx = -e.rx * st * e.sweep_angle
+    let dly = e.ry * ct * e.sweep_angle
+    bc_math.Vec2.new(dlx * cr - dly * sr, dlx * sr + dly * cr)
+}
+
+pub fn Ellipse2.deriv2(e: Ellipse2, t: f64) -> bc_math.Vec2 {
+    let theta = e.start_angle + t * e.sweep_angle
+    let (st, ct) = std.f64.sin_cos(theta)
+    let (sr, cr) = std.f64.sin_cos(e.rotation)
+    let s2 = e.sweep_angle * e.sweep_angle
+    let d2lx = -e.rx * ct * s2
+    let d2ly = -e.ry * st * s2
+    bc_math.Vec2.new(d2lx * cr - d2ly * sr, d2lx * sr + d2ly * cr)
+}
+
+pub fn Ellipse2.length(e: Ellipse2) -> f64 {
+    let nodes = gl5_nodes()
+    let weights = gl5_weights()
+    let segs: u64 = 16
+    let h = 1.0 / segs.to_f64()
+    let total: f64 = 0.0
+    for i in 0..segs {
+        let a = i.to_f64() * h
+        let mid = a + 0.5 * h
+        let half = 0.5 * h
+        let seg_sum: f64 = 0.0
+        for k in 0..5u64 {
+            let t = mid + half * nodes[k]
+            seg_sum += weights[k] * e.deriv(t).len()
+        }
+        total += half * seg_sum
+    }
+    total
+}
+
+pub fn Ellipse2.aabb(e: Ellipse2) -> bc_math.Aabb2 {
+    let box2 = bc_math.Aabb2.from_point(e.eval(0.0)).include_point(e.eval(1.0))
+    let (sr, cr) = std.f64.sin_cos(e.rotation)
+    let tx = std.f64.atan2(-e.ry * sr, e.rx * cr)
+    let ty = std.f64.atan2(e.ry * cr, e.rx * sr)
+    let cands: [f64; 4] = [tx, tx + std.f64.PI, ty, ty + std.f64.PI]
+    for i in 0..4u64 {
+        if angle_in_sweep(cands[i], e.start_angle, e.sweep_angle) is .Some(t) {
+            box2 = box2.include_point(e.eval(t))
+        }
+    }
+    box2
+}
+
+pub fn Ellipse2.closest_point(e: Ellipse2, p: bc_math.Vec2) -> (f64, bc_math.Vec2, f64) {
+    let samples: u64 = 32
+    let best_t = 0.0
+    let best_p = e.eval(0.0)
+    let best_d2 = p.dist_sq(best_p)
+    for i in 1..=samples {
+        let t = i.to_f64() / samples.to_f64()
+        let q = e.eval(t)
+        let d2 = p.dist_sq(q)
+        if d2 < best_d2 {
+            best_d2 = d2
+            best_t = t
+            best_p = q
+        }
+    }
+    // Safeguarded Newton refinement on f(t) = (E(t) - p) . E'(t) = 0
+    let t = best_t
+    for _ in 0..24u64 {
+        let q = e.eval(t)
+        let d1 = e.deriv(t)
+        let d2 = e.deriv2(t)
+        let diff = q.sub(p)
+        let f = diff.dot(d1)
+        let abs_f = std.f64.abs(f)
+        if abs_f <= 1.0e-13 { break }
+        let df_raw = d1.len_sq() + diff.dot(d2)
+        let df = if df_raw > 1.0e-12 { df_raw } else { std.f64.max(d1.len_sq(), 1.0e-12) }
+        let step = f / df
+        let alpha = 1.0
+        let improved = for _ in 0..6u64 {
+            let t_new = bc_math.clamp_f64(t - alpha * step, 0.0, 1.0)
+            let q_new = e.eval(t_new)
+            let d2_new = p.dist_sq(q_new)
+            let f_new = std.f64.abs(q_new.sub(p).dot(e.deriv(t_new)))
+            let slack = 1.0e-11 * (1.0 + best_d2)
+            if d2_new < best_d2 || (d2_new <= best_d2 + slack && f_new < abs_f) {
+                best_d2 = std.f64.min(best_d2, d2_new)
+                best_t = t_new
+                best_p = q_new
+                t = t_new
+                break true
+            }
+            alpha *= 0.5
+        } else {
+            false
+        }
+        if !improved || std.f64.abs(step) <= 1.0e-13 { break }
+    }
+    (best_t, best_p, std.f64.sqrt(best_d2))
+}
+
+pub fn Ellipse2.tessellate(e: Ellipse2, chord_tol: f64) -> Vec<bc_math.Vec2> {
+    let tol = std.f64.max(chord_tol, 1.0e-7)
+    let r_max = std.f64.max(std.f64.abs(e.rx), std.f64.abs(e.ry))
+    let init_segs: u64 = if r_max <= tol { 4 } else { 8 }
+    let out: Vec<bc_math.Vec2> = []
+    out.push(e.eval(0.0))
+    let stack: Vec<(f64, f64, u64)> = []
+    let i = init_segs
+    while i > 0 {
+        i -= 1
+        let t0 = i.to_f64() / init_segs.to_f64()
+        let t1 = (i + 1).to_f64() / init_segs.to_f64()
+        stack.push((t0, t1, 0))
+    }
+    while !stack.is_empty() {
+        let last = stack.len() - 1
+        let (t0, t1, depth) = stack[last]
+        stack.truncate(last)
+        let tm = 0.5 * (t0 + t1)
+        let p0 = e.eval(t0)
+        let pm = e.eval(tm)
+        let p1 = e.eval(t1)
+        let (err, _) = bc_math.point_segment_dist_2d(pm, p0, p1)
+        if err > tol && depth < 14 {
+            stack.push((tm, t1, depth + 1))
+            stack.push((t0, tm, depth + 1))
+        } else {
+            out.push(p1)
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 2D Rational NURBS Curve
+// ---------------------------------------------------------------------------
+
+/// 2D rational B-spline (NURBS) curve.
+pub struct NurbsCurve2 {
+    pub degree: u64
+    pub knots: Vec<f64>
+    pub ctrl: Vec<bc_math.Vec2>
+    pub weights: Vec<f64>
+}
+
+/// Builds an exact 9-control-point rational quadratic NURBS circle in 2D.
+pub fn NurbsCurve2.circle(center: bc_math.Vec2, radius: f64) -> NurbsCurve2 {
+    let r = radius
+    let w = std.f64.sqrt(0.5)
+    let c = center
+    NurbsCurve2 {
+        degree: 2
+        knots: [0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0]
+        ctrl: [
+            bc_math.Vec2.new(c.x + r, c.y),
+            bc_math.Vec2.new(c.x + r, c.y + r),
+            bc_math.Vec2.new(c.x, c.y + r),
+            bc_math.Vec2.new(c.x - r, c.y + r),
+            bc_math.Vec2.new(c.x - r, c.y),
+            bc_math.Vec2.new(c.x - r, c.y - r),
+            bc_math.Vec2.new(c.x, c.y - r),
+            bc_math.Vec2.new(c.x + r, c.y - r),
+            bc_math.Vec2.new(c.x + r, c.y),
+        ]
+        weights: [1.0, w, 1.0, w, 1.0, w, 1.0, w, 1.0]
+    }
+}
+
+/// Returns parameter domain `(u_min, u_max)`.
+pub fn NurbsCurve2.domain(c: NurbsCurve2) -> (f64, f64) {
+    nurbs_domain(c.ctrl.len(), c.degree, c.knots.view_of())
+}
+
+/// Evaluates point, first derivative, and second derivative `(C(t), C'(t), C''(t))`.
+priv fn nurbs2_eval_ders(c: NurbsCurve2, t: f64, order: u64) -> (bc_math.Vec2, bc_math.Vec2, bc_math.Vec2) {
+    let n_ctrl = c.ctrl.len()
+    if n_ctrl == 0 || c.knots.len() < n_ctrl + c.degree + 1 {
+        return (bc_math.Vec2.zero(), bc_math.Vec2.zero(), bc_math.Vec2.zero())
+    }
+    let (u_min, u_max) = c.domain()
+    let u = bc_math.clamp_f64(t, u_min, u_max)
+    let span = nurbs_find_span(n_ctrl, c.degree, u, c.knots.view_of())
+    let ders = nurbs_ders_basis_funs(span, u, c.degree, order, c.knots.view_of())
+
+    let ax0: f64 = 0.0
+    let ay0: f64 = 0.0
+    let w0: f64 = 0.0
+    let ax1: f64 = 0.0
+    let ay1: f64 = 0.0
+    let w1: f64 = 0.0
+    let ax2: f64 = 0.0
+    let ay2: f64 = 0.0
+    let w2: f64 = 0.0
+
+    for j in 0..=c.degree {
+        let idx = span - c.degree + j
+        let pt = c.ctrl[idx]
+        let wt = if idx < c.weights.len() { c.weights[idx] } else { 1.0 }
+        let b0 = ders[0][j] * wt
+        ax0 += b0 * pt.x
+        ay0 += b0 * pt.y
+        w0 += b0
+        if order >= 1 {
+            let b1 = ders[1][j] * wt
+            ax1 += b1 * pt.x
+            ay1 += b1 * pt.y
+            w1 += b1
+        }
+        if order >= 2 {
+            let b2 = ders[2][j] * wt
+            ax2 += b2 * pt.x
+            ay2 += b2 * pt.y
+            w2 += b2
+        }
+    }
+
+    if std.f64.abs(w0) <= bc_math.EPS {
+        return (bc_math.Vec2.zero(), bc_math.Vec2.zero(), bc_math.Vec2.zero())
+    }
+    let inv_w = 1.0 / w0
+    let p = bc_math.Vec2.new(ax0 * inv_w, ay0 * inv_w)
+    let d1 = if order >= 1 {
+        bc_math.Vec2.new((ax1 - w1 * p.x) * inv_w, (ay1 - w1 * p.y) * inv_w)
+    } else {
+        bc_math.Vec2.zero()
+    }
+    let d2 = if order >= 2 {
+        bc_math.Vec2.new(
+            (ax2 - 2.0 * w1 * d1.x - w2 * p.x) * inv_w,
+            (ay2 - 2.0 * w1 * d1.y - w2 * p.y) * inv_w,
+        )
+    } else {
+        bc_math.Vec2.zero()
+    }
+    (p, d1, d2)
+}
+
+pub fn NurbsCurve2.eval(c: NurbsCurve2, t: f64) -> bc_math.Vec2 {
+    let (p, _, _) = nurbs2_eval_ders(c, t, 0)
+    p
+}
+
+pub fn NurbsCurve2.deriv1(c: NurbsCurve2, t: f64) -> bc_math.Vec2 {
+    let (_, d1, _) = nurbs2_eval_ders(c, t, 1)
+    d1
+}
+
+pub fn NurbsCurve2.deriv2(c: NurbsCurve2, t: f64) -> bc_math.Vec2 {
+    let (_, _, d2) = nurbs2_eval_ders(c, t, 2)
+    d2
+}
+
+pub fn NurbsCurve2.tangent(c: NurbsCurve2, t: f64) -> bc_math.Vec2 {
+    c.deriv1(t).normalize()
+}
+
+/// Signed 2D curvature `(d1 x d2) / ||d1||^3`.
+pub fn NurbsCurve2.curvature(c: NurbsCurve2, t: f64) -> f64 {
+    let (_, d1, d2) = nurbs2_eval_ders(c, t, 2)
+    let speed = d1.len()
+    if speed <= bc_math.EPS { return 0.0 }
+    d1.cross(d2) / (speed * speed * speed)
+}
+
+/// Boehm single knot insertion (Piegl & Tiller A5.1) preserving exact geometry.
+pub fn NurbsCurve2.knot_insert(c: NurbsCurve2, u: f64) -> NurbsCurve2 {
+    let n_ctrl = c.ctrl.len()
+    let p = c.degree
+    if n_ctrl == 0 || c.knots.len() < n_ctrl + p + 1 {
+        return c.clone()
+    }
+    let (u_min, u_max) = c.domain()
+    if u < u_min || u > u_max {
+        return c.clone()
+    }
+    let k = nurbs_find_span(n_ctrl, p, u, c.knots.view_of())
+
+    let new_knots = Vec.with_capacity<f64>(c.knots.len() + 1)
+    for i in 0..=k { new_knots.push(c.knots[i]) }
+    new_knots.push(u)
+    for i in (k + 1)..c.knots.len() { new_knots.push(c.knots[i]) }
+
+    let new_ctrl = Vec.with_capacity<bc_math.Vec2>(n_ctrl + 1)
+    let new_weights = Vec.with_capacity<f64>(n_ctrl + 1)
+    for i in 0..=n_ctrl {
+        if i <= k - p {
+            new_ctrl.push(c.ctrl[i])
+            let w = if i < c.weights.len() { c.weights[i] } else { 1.0 }
+            new_weights.push(w)
+        } else if i <= k {
+            let denom = c.knots[i + p] - c.knots[i]
+            let alpha = if std.f64.abs(denom) > 1.0e-15 { (u - c.knots[i]) / denom } else { 0.0 }
+            let wi = if i < c.weights.len() { c.weights[i] } else { 1.0 }
+            let wp = if (i - 1) < c.weights.len() { c.weights[i - 1] } else { 1.0 }
+            let pi = c.ctrl[i]
+            let pp = c.ctrl[i - 1]
+            let hw = alpha * wi + (1.0 - alpha) * wp
+            let hx = alpha * wi * pi.x + (1.0 - alpha) * wp * pp.x
+            let hy = alpha * wi * pi.y + (1.0 - alpha) * wp * pp.y
+            let inv = if std.f64.abs(hw) > bc_math.EPS { 1.0 / hw } else { 1.0 }
+            new_ctrl.push(bc_math.Vec2.new(hx * inv, hy * inv))
+            new_weights.push(hw)
+        } else {
+            new_ctrl.push(c.ctrl[i - 1])
+            let w = if (i - 1) < c.weights.len() { c.weights[i - 1] } else { 1.0 }
+            new_weights.push(w)
+        }
+    }
+    NurbsCurve2 { degree: p, knots: new_knots, ctrl: new_ctrl, weights: new_weights }
+}
+
+/// Finds closest parameter `t` on the NURBS curve to 2D point `p`.
+pub fn NurbsCurve2.closest_param(c: NurbsCurve2, p: bc_math.Vec2) -> f64 {
+    let (u_min, u_max) = c.domain()
+    if u_max <= u_min + bc_math.EPS { return u_min }
+    let n_ctrl = c.ctrl.len()
+    let samples = if n_ctrl * 6 > 32 { n_ctrl * 6 } else { 32 }
+    let best_t = u_min
+    let best_d2 = p.dist_sq(c.eval(u_min))
+    for i in 1..=samples {
+        let t = u_min + (u_max - u_min) * (i.to_f64() / samples.to_f64())
+        let d2 = p.dist_sq(c.eval(t))
+        if d2 < best_d2 {
+            best_d2 = d2
+            best_t = t
+        }
+    }
+    let t = best_t
+    for _ in 0..24u64 {
+        let (q, d1, d2) = nurbs2_eval_ders(c, t, 2)
+        let diff = q.sub(p)
+        let f = diff.dot(d1)
+        let abs_f = std.f64.abs(f)
+        if abs_f <= 1.0e-13 { break }
+        let df_raw = d1.len_sq() + diff.dot(d2)
+        let df = if df_raw > 1.0e-12 { df_raw } else { std.f64.max(d1.len_sq(), 1.0e-12) }
+        let step = f / df
+        let alpha = 1.0
+        let improved = for _ in 0..6u64 {
+            let t_cand = bc_math.clamp_f64(t - alpha * step, u_min, u_max)
+            let (q_cand, d1_cand, _) = nurbs2_eval_ders(c, t_cand, 1)
+            let d2_cand = p.dist_sq(q_cand)
+            let f_cand = std.f64.abs(q_cand.sub(p).dot(d1_cand))
+            let slack = 1.0e-11 * (1.0 + best_d2)
+            if d2_cand < best_d2 || (d2_cand <= best_d2 + slack && f_cand < abs_f) {
+                best_d2 = std.f64.min(best_d2, d2_cand)
+                best_t = t_cand
+                t = t_cand
+                break true
+            }
+            alpha *= 0.5
+        } else {
+            false
+        }
+        if !improved || std.f64.abs(step) <= 1.0e-13 { break }
+    }
+    best_t
+}
+
+/// Adaptive chord-tolerance tessellation of a 2D NURBS curve.
+pub fn NurbsCurve2.tessellate(c: NurbsCurve2, chord_tol: f64) -> Vec<bc_math.Vec2> {
+    let (u_min, u_max) = c.domain()
+    let tol = std.f64.max(chord_tol, 1.0e-7)
+    let out: Vec<bc_math.Vec2> = []
+    if c.ctrl.is_empty() { return out }
+    if u_max <= u_min + bc_math.EPS {
+        out.push(c.eval(u_min))
+        return out
+    }
+    // Collect distinct knot breakpoints inside [u_min, u_max]
+    let breaks: Vec<f64> = []
+    breaks.push(u_min)
+    for i in 0..c.knots.len() {
+        let k = c.knots[i]
+        if k > u_min + 1.0e-12 && k < u_max - 1.0e-12 {
+            if k > breaks[breaks.len() - 1] + 1.0e-12 {
+                breaks.push(k)
+            }
+        }
+    }
+    breaks.push(u_max)
+
+    // Seed at least 2 sub-segments per knot span so symmetric curves never alias midpoints
+    let init_segs: Vec<(f64, f64)> = []
+    let sub: u64 = if c.degree >= 2 { 2 } else { 1 }
+    for b in 0..(breaks.len() - 1) {
+        let a0 = breaks[b]
+        let a1 = breaks[b + 1]
+        for s in 0..sub {
+            let t0 = a0 + (a1 - a0) * (s.to_f64() / sub.to_f64())
+            let t1 = a0 + (a1 - a0) * ((s + 1).to_f64() / sub.to_f64())
+            init_segs.push((t0, t1))
+        }
+    }
+
+    out.push(c.eval(u_min))
+    let stack: Vec<(f64, f64, u64)> = []
+    let idx = init_segs.len()
+    while idx > 0 {
+        idx -= 1
+        let (t0, t1) = init_segs[idx]
+        stack.push((t0, t1, 0))
+    }
+    while !stack.is_empty() {
+        let last = stack.len() - 1
+        let (t0, t1, depth) = stack[last]
+        stack.truncate(last)
+        let tm = 0.5 * (t0 + t1)
+        let p0 = c.eval(t0)
+        let pm = c.eval(tm)
+        let p1 = c.eval(t1)
+        let (err, _) = bc_math.point_segment_dist_2d(pm, p0, p1)
+        if err > tol && depth < 14 {
+            stack.push((tm, t1, depth + 1))
+            stack.push((t0, tm, depth + 1))
+        } else {
+            out.push(p1)
+        }
+    }
+    out
+}
+
+pub fn NurbsCurve2.length(c: NurbsCurve2) -> f64 {
+    let (u_min, u_max) = c.domain()
+    if u_max <= u_min + bc_math.EPS { return 0.0 }
+    let nodes = gl5_nodes()
+    let weights = gl5_weights()
+    let segs: u64 = if c.ctrl.len() * 4 > 16 { c.ctrl.len() * 4 } else { 16 }
+    let h = (u_max - u_min) / segs.to_f64()
+    let total: f64 = 0.0
+    for i in 0..segs {
+        let mid = u_min + (i.to_f64() + 0.5) * h
+        let half = 0.5 * h
+        let seg_sum: f64 = 0.0
+        for k in 0..5u64 {
+            seg_sum += weights[k] * c.deriv1(mid + half * nodes[k]).len()
+        }
+        total += half * seg_sum
+    }
+    total
+}
+
+pub fn NurbsCurve2.aabb(c: NurbsCurve2) -> bc_math.Aabb2 {
+    let pts = c.tessellate(1.0e-3)
+    let box2 = bc_math.Aabb2.empty()
+    for i in 0..pts.len() {
+        box2 = box2.include_point(pts[i])
+    }
+    box2
+}
+
+// ---------------------------------------------------------------------------
+// Unified Curve2D Enum
+// ---------------------------------------------------------------------------
+
+/// Unified 2D curve representation.
+pub enum Curve2D {
+    Line(Line2)
+    Circle(Circle2)
+    Arc(Arc2)
+    Ellipse(Ellipse2)
+    Nurbs(NurbsCurve2)
+}
+
+pub fn Curve2D.eval(c: Curve2D, t: f64) -> bc_math.Vec2 {
+    match c {
+        .Line(l) => l.eval(t)
+        .Circle(ci) => ci.eval(t)
+        .Arc(a) => a.eval(t)
+        .Ellipse(e) => e.eval(t)
+        .Nurbs(n) => n.eval(t)
+    }
+}
+
+pub fn Curve2D.deriv(c: Curve2D, t: f64) -> bc_math.Vec2 {
+    match c {
+        .Line(l) => l.deriv(t)
+        .Circle(ci) => ci.deriv(t)
+        .Arc(a) => a.deriv(t)
+        .Ellipse(e) => e.deriv(t)
+        .Nurbs(n) => n.deriv1(t)
+    }
+}
+
+pub fn Curve2D.length(c: Curve2D) -> f64 {
+    match c {
+        .Line(l) => l.length()
+        .Circle(ci) => ci.length()
+        .Arc(a) => a.length()
+        .Ellipse(e) => e.length()
+        .Nurbs(n) => n.length()
+    }
+}
+
+pub fn Curve2D.aabb(c: Curve2D) -> bc_math.Aabb2 {
+    match c {
+        .Line(l) => l.aabb()
+        .Circle(ci) => ci.aabb()
+        .Arc(a) => a.aabb()
+        .Ellipse(e) => e.aabb()
+        .Nurbs(n) => n.aabb()
+    }
+}
+
+pub fn Curve2D.tessellate(c: Curve2D, chord_tol: f64) -> Vec<bc_math.Vec2> {
+    match c {
+        .Line(l) => l.tessellate(chord_tol)
+        .Circle(ci) => ci.tessellate(chord_tol)
+        .Arc(a) => a.tessellate(chord_tol)
+        .Ellipse(e) => e.tessellate(chord_tol)
+        .Nurbs(n) => n.tessellate(chord_tol)
+    }
+}
+
+pub fn Curve2D.closest_point(c: Curve2D, p: bc_math.Vec2) -> (f64, bc_math.Vec2, f64) {
+    match c {
+        .Line(l) => l.closest_point(p)
+        .Circle(ci) => ci.closest_point(p)
+        .Arc(a) => a.closest_point(p)
+        .Ellipse(e) => e.closest_point(p)
+        .Nurbs(n) => {
+            let t = n.closest_param(p)
+            let q = n.eval(t)
+            (t, q, p.dist(q))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Analytic 2D Intersections
+// ---------------------------------------------------------------------------
+
+/// Intersects two 2D line segments `a` and `b`, returning `(t_a, t_b, point)` for `t_a, t_b in [0, 1]`.
+pub fn intersect_line_line(a: Line2, b: Line2) -> Option<(f64, f64, bc_math.Vec2)> {
+    let r = a.end.sub(a.start)
+    let s = b.end.sub(b.start)
+    let denom = r.cross(s)
+    if std.f64.abs(denom) <= bc_math.EPS {
+        return .None
+    }
+    let ba = b.start.sub(a.start)
+    let ta = ba.cross(s) / denom
+    let tb = ba.cross(r) / denom
+    let tol = 1.0e-9
+    if ta >= -tol && ta <= 1.0 + tol && tb >= -tol && tb <= 1.0 + tol {
+        let ca = bc_math.clamp_f64(ta, 0.0, 1.0)
+        let cb = bc_math.clamp_f64(tb, 0.0, 1.0)
+        .Some((ca, cb, a.eval(ca)))
+    } else {
+        .None
+    }
+}
+
+/// Intersects a 2D line segment with a 2D circle, returning `(t_line, point)` pairs sorted by `t_line`.
+pub fn intersect_line_circle(line: Line2, circle: Circle2) -> Vec<(f64, bc_math.Vec2)> {
+    let d = line.end.sub(line.start)
+    let oc = line.start.sub(circle.center)
+    let qa = d.dot(d)
+    if qa <= bc_math.EPS * bc_math.EPS {
+        return []
+    }
+    let qb = 2.0 * oc.dot(d)
+    let qc = oc.dot(oc) - circle.radius * circle.radius
+    let roots = bc_math.solve_quadratic(qa, qb, qc)
+    let out: Vec<(f64, bc_math.Vec2)> = []
+    let tol = 1.0e-9
+    for i in 0..roots.len() {
+        let t = roots[i]
+        if t >= -tol && t <= 1.0 + tol {
+            let tc = bc_math.clamp_f64(t, 0.0, 1.0)
+            out.push((tc, line.eval(tc)))
+        }
+    }
+    out
+}
+
+/// Intersects two 2D circles, returning 0, 1 (tangent), or 2 intersection points.
+pub fn intersect_circle_circle(a: Circle2, b: Circle2) -> Vec<bc_math.Vec2> {
+    let d_vec = b.center.sub(a.center)
+    let d = d_vec.len()
+    let ra = std.f64.abs(a.radius)
+    let rb = std.f64.abs(b.radius)
+    let tol = 1.0e-9
+    if d <= bc_math.EPS || d > ra + rb + tol || d < std.f64.abs(ra - rb) - tol {
+        return []
+    }
+    let x = (ra * ra - rb * rb + d * d) / (2.0 * d)
+    let h_sq = ra * ra - x * x
+    let ex = d_vec.scale(1.0 / d)
+    let ey = ex.perp()
+    let base = a.center.add(ex.scale(x))
+    if h_sq <= 1.0e-12 {
+        return [base]
+    }
+    let h = std.f64.sqrt(h_sq)
+    [base.add(ey.scale(h)), base.sub(ey.scale(h))]
+}
+
+// ---------------------------------------------------------------------------
+// 2D Polygon Utilities & Ear-Clipping Triangulation with Holes
+// ---------------------------------------------------------------------------
+
+/// Signed area of a simple 2D polygon (positive for CCW, negative for CW).
+pub fn polygon_signed_area(pts: [bc_math.Vec2]) -> f64 {
+    let n = pts.len()
+    if n < 3 { return 0.0 }
+    let acc: f64 = 0.0
+    for i in 0..n {
+        let j = if i + 1 < n { i + 1 } else { 0 }
+        acc += pts[i].cross(pts[j])
+    }
+    0.5 * acc
+}
+
+/// Area-weighted centroid of a simple 2D polygon.
+pub fn polygon_centroid(pts: [bc_math.Vec2]) -> bc_math.Vec2 {
+    let n = pts.len()
+    if n == 0 { return bc_math.Vec2.zero() }
+    if n < 3 {
+        let sx: f64 = 0.0
+        let sy: f64 = 0.0
+        for i in 0..n {
+            sx += pts[i].x
+            sy += pts[i].y
+        }
+        return bc_math.Vec2.new(sx / n.to_f64(), sy / n.to_f64())
+    }
+    let area2: f64 = 0.0
+    let cx: f64 = 0.0
+    let cy: f64 = 0.0
+    for i in 0..n {
+        let j = if i + 1 < n { i + 1 } else { 0 }
+        let cr = pts[i].cross(pts[j])
+        area2 += cr
+        cx += (pts[i].x + pts[j].x) * cr
+        cy += (pts[i].y + pts[j].y) * cr
+    }
+    if std.f64.abs(area2) <= bc_math.EPS {
+        let sx: f64 = 0.0
+        let sy: f64 = 0.0
+        for i in 0..n {
+            sx += pts[i].x
+            sy += pts[i].y
+        }
+        return bc_math.Vec2.new(sx / n.to_f64(), sy / n.to_f64())
+    }
+    let inv = 1.0 / (3.0 * area2)
+    bc_math.Vec2.new(cx * inv, cy * inv)
+}
+
+/// Ray-casting point-in-polygon test (handles both CCW and CW simple polygons).
+pub fn point_in_polygon(p: bc_math.Vec2, pts: [bc_math.Vec2]) -> bool {
+    let n = pts.len()
+    if n < 3 { return false }
+    let inside = false
+    for i in 0..n {
+        let j = if i + 1 < n { i + 1 } else { 0 }
+        let a = pts[i]
+        let b = pts[j]
+        let (d, _) = bc_math.point_segment_dist_2d(p, a, b)
+        if d <= 1.0e-10 {
+            return true
+        }
+        if (a.y > p.y) != (b.y > p.y) {
+            let x_int = (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x
+            if p.x < x_int {
+                inside = !inside
+            }
+        }
+    }
+    inside
+}
+
+/// Offsets a 2D polygon outward by `dist` (negative `dist` insets inward), with miter limiting.
+pub fn offset_polygon_2d(pts: [bc_math.Vec2], dist: f64) -> Vec<bc_math.Vec2> {
+    let n = pts.len()
+    if n < 3 {
+        let out = Vec.with_capacity<bc_math.Vec2>(n)
+        for i in 0..n { out.push(pts[i]) }
+        return out
+    }
+    let area = polygon_signed_area(pts)
+    let sign = if area >= 0.0 { 1.0 } else { -1.0 }
+    let max_miter = 4.0 * std.f64.abs(dist)
+    let out = Vec.with_capacity<bc_math.Vec2>(n)
+    for i in 0..n {
+        let prev = if i == 0 { n - 1 } else { i - 1 }
+        let next = if i + 1 < n { i + 1 } else { 0 }
+        let e0 = pts[i].sub(pts[prev]).normalize()
+        let e1 = pts[next].sub(pts[i]).normalize()
+        // For CCW (sign = +1), outward normal of edge (dx, dy) is (dy, -dx)
+        let n0 = bc_math.Vec2.new(e0.y * sign, -e0.x * sign)
+        let n1 = bc_math.Vec2.new(e1.y * sign, -e1.x * sign)
+        let cross = e0.cross(e1)
+        if std.f64.abs(cross) <= 1.0e-8 {
+            let avg = n0.add(n1).try_normalize() ?? n1
+            out.push(pts[i].add(avg.scale(dist)))
+        } else {
+            // Intersect shifted edge 0 (pts[i] + n0*dist + e0*s) with shifted edge 1 (pts[i] + n1*dist + e1*t)
+            let p0 = pts[i].add(n0.scale(dist))
+            let p1 = pts[i].add(n1.scale(dist))
+            let s = p1.sub(p0).cross(e1) / cross
+            let cand = p0.add(e0.scale(s))
+            let offset_vec = cand.sub(pts[i])
+            let olen = offset_vec.len()
+            if max_miter > bc_math.EPS && olen > max_miter {
+                out.push(pts[i].add(offset_vec.scale(max_miter / olen)))
+            } else {
+                out.push(cand)
+            }
+        }
+    }
+    out
+}
+
+/// Computes signed area of a ring indexed into `verts`.
+priv fn ring_signed_area(ring: [u32], verts: [bc_math.Vec2]) -> f64 {
+    let n = ring.len()
+    if n < 3 { return 0.0 }
+    let acc: f64 = 0.0
+    for i in 0..n {
+        let j = if i + 1 < n { i + 1 } else { 0 }
+        acc += verts[ring[i].to_u64()].cross(verts[ring[j].to_u64()])
+    }
+    0.5 * acc
+}
+
+/// Reverses a `Vec<u32>` in place.
+priv fn reverse_u32_vec(mut v: Vec<u32>) {
+    let n = v.len()
+    let i: u64 = 0
+    while i * 2 < n {
+        let j = n - 1 - i
+        let tmp = v[i]
+        v[i] = v[j]
+        v[j] = tmp
+        i += 1
+    }
+}
+
+/// Finds a mutually visible vertex index (position in `ring`) for hole rightmost vertex `m_pt`
+/// using David Eberly's horizontal +X ray bridge algorithm.
+priv fn find_bridge_vertex(ring: [u32], verts: [bc_math.Vec2], m_pt: bc_math.Vec2) -> u64 {
+    let n = ring.len()
+    let best_x = std.f64.INFINITY
+    let hit_edge: u64 = 0
+    let hit_found = false
+    let exact_pos: Option<u64> = .None
+
+    for i in 0..n {
+        let j = if i + 1 < n { i + 1 } else { 0 }
+        let a = verts[ring[i].to_u64()]
+        let b = verts[ring[j].to_u64()]
+        if std.f64.abs(a.y - m_pt.y) <= 1.0e-12 && a.x >= m_pt.x - 1.0e-12 {
+            if a.x < best_x - 1.0e-12 {
+                best_x = a.x
+                hit_edge = i
+                hit_found = true
+                exact_pos = .Some(i)
+            }
+        }
+        // Only upward-crossing edges (or straddling edges) bound the interior to the right of M
+        let dy = b.y - a.y
+        if std.f64.abs(dy) <= 1.0e-12 {
+            continue
+        }
+        let min_y = std.f64.min(a.y, b.y)
+        let max_y = std.f64.max(a.y, b.y)
+        if m_pt.y >= min_y - 1.0e-12 && m_pt.y <= max_y + 1.0e-12 {
+            let t = (m_pt.y - a.y) / dy
+            if t >= -1.0e-12 && t <= 1.0 + 1.0e-12 {
+                let ix = a.x + t * (b.x - a.x)
+                if ix >= m_pt.x - 1.0e-12 && ix < best_x - 1.0e-12 {
+                    best_x = ix
+                    hit_edge = i
+                    hit_found = true
+                    if std.f64.abs(t) <= 1.0e-10 {
+                        exact_pos = .Some(i)
+                    } else if std.f64.abs(t - 1.0) <= 1.0e-10 {
+                        exact_pos = .Some(j)
+                    } else {
+                        exact_pos = .None
+                    }
+                }
+            }
+        }
+    }
+
+    if exact_pos is .Some(ep) {
+        return ep
+    }
+
+    if !hit_found {
+        // Fallback: nearest ring vertex
+        let nearest: u64 = 0
+        let nearest_d2 = std.f64.INFINITY
+        for i in 0..n {
+            let d2 = m_pt.dist_sq(verts[ring[i].to_u64()])
+            if d2 < nearest_d2 {
+                nearest_d2 = d2
+                nearest = i
+            }
+        }
+        return nearest
+    }
+
+    let i0 = hit_edge
+    let i1 = if hit_edge + 1 < n { hit_edge + 1 } else { 0 }
+    let p_pos = if verts[ring[i0].to_u64()].x >= verts[ring[i1].to_u64()].x { i0 } else { i1 }
+    let p_pt = verts[ring[p_pos].to_u64()]
+    let i_pt = bc_math.Vec2.new(best_x, m_pt.y)
+
+    // Check reflex vertices inside triangle (M, I, P)
+    let best_pos = p_pos
+    let best_tan = std.f64.INFINITY
+    let best_dist2 = m_pt.dist_sq(p_pt)
+    for k in 0..n {
+        if k == p_pos { continue }
+        let r_pt = verts[ring[k].to_u64()]
+        if r_pt.approx_eq(m_pt, 1.0e-12) || r_pt.approx_eq(p_pt, 1.0e-12) { continue }
+        let prev = if k == 0 { n - 1 } else { k - 1 }
+        let next = if k + 1 < n { k + 1 } else { 0 }
+        let is_reflex = bc_math.orient2d(verts[ring[prev].to_u64()], r_pt, verts[ring[next].to_u64()]) < 1.0e-12
+        if !is_reflex { continue }
+        if bc_math.point_in_triangle_2d(r_pt, m_pt, i_pt, p_pt) {
+            let dx = r_pt.x - m_pt.x
+            let dy = std.f64.abs(r_pt.y - m_pt.y)
+            let tan_val = if dx > 1.0e-12 { dy / dx } else { std.f64.INFINITY }
+            let d2 = m_pt.dist_sq(r_pt)
+            if tan_val < best_tan - 1.0e-12 || (std.f64.abs(tan_val - best_tan) <= 1.0e-12 && d2 < best_dist2) {
+                best_tan = tan_val
+                best_dist2 = d2
+                best_pos = k
+            }
+        }
+    }
+    best_pos
+}
+
+/// Triangulates a 2D polygon with optional holes using Eberly hole bridging and ear clipping.
+/// Vertex indices refer to the flattened buffer `[outer..., holes[0]..., holes[1]...]`.
+pub fn triangulate_polygon_2d(
+    outer: [bc_math.Vec2],
+    holes: Vec<Vec<bc_math.Vec2>>,
+) -> Vec<(u32, u32, u32)> {
+    let tris: Vec<(u32, u32, u32)> = []
+    if outer.len() < 3 { return tris }
+
+    // Build flattened vertex list matching output index convention
+    let verts: Vec<bc_math.Vec2> = []
+    let ring: Vec<u32> = []
+    for i in 0..outer.len() {
+        verts.push(outer[i])
+        ring.push(i.to_u32())
+    }
+    if ring_signed_area(ring.view_of(), verts.view_of()) < 0.0 {
+        reverse_u32_vec(mut ring)
+    }
+
+    // Prepare hole rings (CW) and sort descending by rightmost X
+    let hole_rings: Vec<Vec<u32>> = []
+    let hole_max_x: Vec<f64> = []
+    let hole_m_pos: Vec<u64> = []
+
+    for h in 0..holes.len() {
+        let hn = holes[h].len()
+        let base = verts.len()
+        for j in 0..hn {
+            verts.push(holes[h][j])
+        }
+        if hn < 3 { continue }
+        let hring = Vec.with_capacity<u32>(hn)
+        for j in 0..hn {
+            hring.push((base + j).to_u32())
+        }
+        if ring_signed_area(hring.view_of(), verts.view_of()) > 0.0 {
+            reverse_u32_vec(mut hring)
+        }
+        let m_pos: u64 = 0
+        let mx = verts[hring[0].to_u64()].x
+        for j in 1..hring.len() {
+            let vx = verts[hring[j].to_u64()].x
+            if vx > mx {
+                mx = vx
+                m_pos = j
+            }
+        }
+        hole_rings.push(move hring)
+        hole_max_x.push(mx)
+        hole_m_pos.push(m_pos)
+    }
+
+    // Sort hole order descending by rightmost X
+    let nh = hole_rings.len()
+    let order = Vec.with_capacity<u64>(nh)
+    for i in 0..nh { order.push(i) }
+    for i in 1..nh {
+        let key = order[i]
+        let key_x = hole_max_x[key]
+        let j = i
+        while j > 0 && hole_max_x[order[j - 1]] < key_x {
+            order[j] = order[j - 1]
+            j -= 1
+        }
+        order[j] = key
+    }
+
+    // Bridge each hole into `ring`
+    for oi in 0..nh {
+        let h_idx = order[oi]
+        let m_pos = hole_m_pos[h_idx]
+        let m_vtx = hole_rings[h_idx][m_pos]
+        let m_pt = verts[m_vtx.to_u64()]
+        let p_pos = find_bridge_vertex(ring.view_of(), verts.view_of(), m_pt)
+
+        let hlen = hole_rings[h_idx].len()
+        let next_ring = Vec.with_capacity<u32>(ring.len() + hlen + 2)
+        for i in 0..=p_pos {
+            next_ring.push(ring[i])
+        }
+        for k in 0..=hlen {
+            let idx = (m_pos + k) % hlen
+            next_ring.push(hole_rings[h_idx][idx])
+        }
+        next_ring.push(ring[p_pos])
+        for i in (p_pos + 1)..ring.len() {
+            next_ring.push(ring[i])
+        }
+        ring = next_ring
+    }
+
+    // Ear clipping loop on simple bridged polygon
+    let guard = ring.len() * ring.len() + 64
+    let steps: u64 = 0
+    while ring.len() > 3 && steps < guard {
+        steps += 1
+        let m = ring.len()
+
+        // Remove immediate duplicate or spike-backtrack vertices
+        let cleaned = for i in 0..m {
+            let prev = if i == 0 { m - 1 } else { i - 1 }
+            let next = if i + 1 < m { i + 1 } else { 0 }
+            if ring[i] == ring[next] || ring[prev] == ring[next] {
+                let nr = Vec.with_capacity<u32>(m - 1)
+                for k in 0..m {
+                    if k != i { nr.push(ring[k]) }
+                }
+                ring = nr
+                break true
+            }
+        } else {
+            false
+        }
+        if cleaned { continue }
+
+        // Find a valid strictly-convex ear
+        let ear_pos: Option<u64> = .None
+        for i in 0..m {
+            let prev = if i == 0 { m - 1 } else { i - 1 }
+            let next = if i + 1 < m { i + 1 } else { 0 }
+            let ia = ring[prev]
+            let ib = ring[i]
+            let ic = ring[next]
+            let a = verts[ia.to_u64()]
+            let b = verts[ib.to_u64()]
+            let c = verts[ic.to_u64()]
+            if bc_math.orient2d(a, b, c) <= 1.0e-12 {
+                continue
+            }
+            let has_inside = for k in 0..m {
+                if k == prev || k == i || k == next { continue }
+                let ik = ring[k]
+                if ik == ia || ik == ib || ik == ic { continue }
+                let vp = verts[ik.to_u64()]
+                if vp.approx_eq(a, 1.0e-12) || vp.approx_eq(b, 1.0e-12) || vp.approx_eq(c, 1.0e-12) {
+                    continue
+                }
+                if bc_math.point_in_triangle_2d(vp, a, b, c) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !has_inside {
+                ear_pos = .Some(i)
+                break
+            }
+        }
+
+        // Degenerate fallback: clip a collinear vertex (zero area) or least-bad ear
+        let chosen = match ear_pos {
+            .Some(pos) => pos
+            .None => {
+                let fb: Option<u64> = for i in 0..m {
+                    let prev = if i == 0 { m - 1 } else { i - 1 }
+                    let next = if i + 1 < m { i + 1 } else { 0 }
+                    let o = bc_math.orient2d(
+                        verts[ring[prev].to_u64()],
+                        verts[ring[i].to_u64()],
+                        verts[ring[next].to_u64()],
+                    )
+                    if o >= -1.0e-12 {
+                        break .Some(i)
+                    }
+                } else {
+                    .None
+                }
+                match fb {
+                    .Some(pos) => pos
+                    .None => break
+                }
+            }
+        }
+
+        let prev = if chosen == 0 { m - 1 } else { chosen - 1 }
+        let next = if chosen + 1 < m { chosen + 1 } else { 0 }
+        let ia = ring[prev]
+        let ib = ring[chosen]
+        let ic = ring[next]
+        if ia != ib && ib != ic && ic != ia {
+            let area2 = bc_math.orient2d(verts[ia.to_u64()], verts[ib.to_u64()], verts[ic.to_u64()])
+            if area2 > 1.0e-14 {
+                tris.push((ia, ib, ic))
+            }
+        }
+        let nr = Vec.with_capacity<u32>(m - 1)
+        for k in 0..m {
+            if k != chosen { nr.push(ring[k]) }
+        }
+        ring = nr
+    }
+
+    if ring.len() == 3 {
+        let ia = ring[0]
+        let ib = ring[1]
+        let ic = ring[2]
+        if ia != ib && ib != ic && ic != ia {
+            let area2 = bc_math.orient2d(verts[ia.to_u64()], verts[ib.to_u64()], verts[ic.to_u64()])
+            if area2 > 1.0e-14 {
+                tris.push((ia, ib, ic))
+            }
+        }
+    }
+    tris
+}

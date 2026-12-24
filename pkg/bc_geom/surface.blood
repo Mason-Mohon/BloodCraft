@@ -1,0 +1,1667 @@
+/// 3D analytic surfaces (planar, cylinder, cone, sphere, torus), rational NURBS surfaces
+/// (bilinear, lofting, Coons patches), unified `Surface3D`, differential curvatures,
+/// ray-surface intersection, and surface-plane intersection.
+namespace bc_geom
+
+// ---------------------------------------------------------------------------
+// Analytic 3D Surfaces
+// ---------------------------------------------------------------------------
+
+/// Finite or infinite circular cylinder oriented by `plane`, parameterized by
+/// `u in [0, TAU]` (azimuth) and `v in [0, height]` (axial coordinate along `plane.normal`).
+@derive(Eq)
+pub struct CylinderSurf {
+    pub plane: bc_math.Plane
+    pub radius: f64
+    pub height: f64
+}
+
+pub fn CylinderSurf.new(plane: bc_math.Plane, radius: f64, height: f64) -> CylinderSurf {
+    CylinderSurf { plane, radius, height }
+}
+
+pub fn CylinderSurf.eval(s: CylinderSurf, u: f64, v: f64) -> bc_math.Vec3 {
+    let (su, cu) = std.f64.sin_cos(u)
+    s.plane.origin
+        .add(s.plane.x_axis.scale(s.radius * cu))
+        .add(s.plane.y_axis.scale(s.radius * su))
+        .add(s.plane.normal.scale(v))
+}
+
+pub fn CylinderSurf.normal(s: CylinderSurf, u: f64, _v: f64) -> bc_math.Vec3 {
+    let (su, cu) = std.f64.sin_cos(u)
+    let sign = if s.radius >= 0.0 { 1.0 } else { -1.0 }
+    s.plane.x_axis.scale(cu * sign).add(s.plane.y_axis.scale(su * sign)).normalize()
+}
+
+pub fn CylinderSurf.project_uv(s: CylinderSurf, p: bc_math.Vec3) -> (f64, f64) {
+    let rel = p.sub(s.plane.origin)
+    let px = rel.dot(s.plane.x_axis)
+    let py = rel.dot(s.plane.y_axis)
+    let pz = rel.dot(s.plane.normal)
+    let u = if px * px + py * py <= bc_math.EPS * bc_math.EPS { 0.0 } else { wrap_angle_tau(std.f64.atan2(py, px)) }
+    (u, pz)
+}
+
+pub fn CylinderSurf.closest_point(s: CylinderSurf, p: bc_math.Vec3) -> (f64, f64, bc_math.Vec3, f64) {
+    let (u, v_raw) = s.project_uv(p)
+    let v = if s.height > 0.0 { bc_math.clamp_f64(v_raw, 0.0, s.height) } else { v_raw }
+    let q = s.eval(u, v)
+    (u, v, q, p.dist(q))
+}
+
+/// Gaussian `K = 0` and mean `H = 1 / (2 * R)` curvature for a cylinder.
+pub fn CylinderSurf.gaussian_mean_curvature(s: CylinderSurf, _u: f64, _v: f64) -> (f64, f64) {
+    let r = std.f64.abs(s.radius)
+    if r <= bc_math.EPS { (0.0, 0.0) } else { (0.0, 0.5 / r) }
+}
+
+pub fn CylinderSurf.transform(s: CylinderSurf, m: bc_math.Mat4) -> CylinderSurf {
+    let (pl, sc, _) = transform_plane_info(s.plane, m)
+    let h_scale = m.transform_vector(s.plane.normal).len()
+    CylinderSurf { plane: pl, radius: s.radius * sc, height: s.height * h_scale }
+}
+
+/// Circular cone / frustum oriented by `plane`, parameterized by
+/// `u in [0, TAU]` (azimuth) and `v in [0, height]` (axial height).
+@derive(Eq)
+pub struct ConeSurf {
+    pub plane: bc_math.Plane
+    pub radius_bottom: f64
+    pub radius_top: f64
+    pub height: f64
+}
+
+pub fn ConeSurf.new(
+    plane: bc_math.Plane,
+    radius_bottom: f64,
+    radius_top: f64,
+    height: f64,
+) -> ConeSurf {
+    ConeSurf { plane, radius_bottom, radius_top, height }
+}
+
+pub fn ConeSurf.radius_at(s: ConeSurf, v: f64) -> f64 {
+    if std.f64.abs(s.height) <= bc_math.EPS {
+        s.radius_bottom
+    } else {
+        s.radius_bottom + (s.radius_top - s.radius_bottom) * (v / s.height)
+    }
+}
+
+pub fn ConeSurf.eval(s: ConeSurf, u: f64, v: f64) -> bc_math.Vec3 {
+    let r = s.radius_at(v)
+    let (su, cu) = std.f64.sin_cos(u)
+    s.plane.origin
+        .add(s.plane.x_axis.scale(r * cu))
+        .add(s.plane.y_axis.scale(r * su))
+        .add(s.plane.normal.scale(v))
+}
+
+pub fn ConeSurf.normal(s: ConeSurf, u: f64, _v: f64) -> bc_math.Vec3 {
+    let (su, cu) = std.f64.sin_cos(u)
+    let radial = s.plane.x_axis.scale(cu).add(s.plane.y_axis.scale(su))
+    let dr_dv = if std.f64.abs(s.height) > bc_math.EPS {
+        (s.radius_top - s.radius_bottom) / s.height
+    } else {
+        0.0
+    }
+    radial.sub(s.plane.normal.scale(dr_dv)).normalize()
+}
+
+pub fn ConeSurf.project_uv(s: ConeSurf, p: bc_math.Vec3) -> (f64, f64) {
+    let rel = p.sub(s.plane.origin)
+    let px = rel.dot(s.plane.x_axis)
+    let py = rel.dot(s.plane.y_axis)
+    let pz = rel.dot(s.plane.normal)
+    let rho = std.f64.hypot(px, py)
+    let u = if rho <= bc_math.EPS { 0.0 } else { wrap_angle_tau(std.f64.atan2(py, px)) }
+    let dr = s.radius_top - s.radius_bottom
+    let dz = s.height
+    let denom = dr * dr + dz * dz
+    if denom <= bc_math.EPS * bc_math.EPS {
+        return (u, pz)
+    }
+    let param = ((rho - s.radius_bottom) * dr + pz * dz) / denom
+    (u, param * s.height)
+}
+
+pub fn ConeSurf.closest_point(s: ConeSurf, p: bc_math.Vec3) -> (f64, f64, bc_math.Vec3, f64) {
+    let (u, v_raw) = s.project_uv(p)
+    let v = if s.height > 0.0 { bc_math.clamp_f64(v_raw, 0.0, s.height) } else { v_raw }
+    let q = s.eval(u, v)
+    (u, v, q, p.dist(q))
+}
+
+/// Gaussian `K = 0` and mean `H = cos(alpha) / (2 * r(v))` curvature for a cone.
+pub fn ConeSurf.gaussian_mean_curvature(s: ConeSurf, _u: f64, v: f64) -> (f64, f64) {
+    let r = std.f64.abs(s.radius_at(v))
+    if r <= bc_math.EPS { return (0.0, 0.0) }
+    let dr = s.radius_top - s.radius_bottom
+    let slant = std.f64.hypot(dr, s.height)
+    let cos_alpha = if slant > bc_math.EPS { std.f64.abs(s.height) / slant } else { 1.0 }
+    (0.0, 0.5 * cos_alpha / r)
+}
+
+pub fn ConeSurf.transform(s: ConeSurf, m: bc_math.Mat4) -> ConeSurf {
+    let (pl, sc, _) = transform_plane_info(s.plane, m)
+    let h_scale = m.transform_vector(s.plane.normal).len()
+    ConeSurf {
+        plane: pl
+        radius_bottom: s.radius_bottom * sc
+        radius_top: s.radius_top * sc
+        height: s.height * h_scale
+    }
+}
+
+/// 3D sphere parameterized by azimuth `u in [0, TAU]` and latitude `v in [-HALF_PI, HALF_PI]`.
+@derive(Copy, Eq, Show)
+pub struct SphereSurf {
+    pub center: bc_math.Vec3
+    pub radius: f64
+}
+
+pub fn SphereSurf.new(center: bc_math.Vec3, radius: f64) -> SphereSurf {
+    SphereSurf { center, radius }
+}
+
+pub fn SphereSurf.eval(s: SphereSurf, u: f64, v: f64) -> bc_math.Vec3 {
+    let (su, cu) = std.f64.sin_cos(u)
+    let (sv, cv) = std.f64.sin_cos(v)
+    bc_math.Vec3.new(
+        s.center.x + s.radius * cv * cu,
+        s.center.y + s.radius * cv * su,
+        s.center.z + s.radius * sv,
+    )
+}
+
+pub fn SphereSurf.normal(s: SphereSurf, u: f64, v: f64) -> bc_math.Vec3 {
+    let (su, cu) = std.f64.sin_cos(u)
+    let (sv, cv) = std.f64.sin_cos(v)
+    let sign = if s.radius >= 0.0 { 1.0 } else { -1.0 }
+    bc_math.Vec3.new(cv * cu * sign, cv * su * sign, sv * sign)
+}
+
+pub fn SphereSurf.project_uv(s: SphereSurf, p: bc_math.Vec3) -> (f64, f64) {
+    let d = p.sub(s.center)
+    let r_xy = std.f64.hypot(d.x, d.y)
+    let u = if r_xy <= bc_math.EPS { 0.0 } else { wrap_angle_tau(std.f64.atan2(d.y, d.x)) }
+    let v = if d.len_sq() <= bc_math.EPS * bc_math.EPS { 0.0 } else { std.f64.atan2(d.z, r_xy) }
+    (u, v)
+}
+
+pub fn SphereSurf.closest_point(s: SphereSurf, p: bc_math.Vec3) -> (f64, f64, bc_math.Vec3, f64) {
+    let (u, v) = s.project_uv(p)
+    let q = s.eval(u, v)
+    (u, v, q, p.dist(q))
+}
+
+/// Gaussian `K = 1 / R^2` and mean `H = 1 / R` curvature for a sphere.
+pub fn SphereSurf.gaussian_mean_curvature(s: SphereSurf, _u: f64, _v: f64) -> (f64, f64) {
+    let r = std.f64.abs(s.radius)
+    if r <= bc_math.EPS { (0.0, 0.0) } else { (1.0 / (r * r), 1.0 / r) }
+}
+
+pub fn SphereSurf.transform(s: SphereSurf, m: bc_math.Mat4) -> SphereSurf {
+    let center = m.transform_point(s.center)
+    let sx = m.transform_vector(bc_math.Vec3.unit_x()).len()
+    let sy = m.transform_vector(bc_math.Vec3.unit_y()).len()
+    let sz = m.transform_vector(bc_math.Vec3.unit_z()).len()
+    let avg = (sx + sy + sz) / 3.0
+    SphereSurf { center, radius: s.radius * avg }
+}
+
+/// 3D torus oriented by `plane`, parameterized by toroidal angle `u in [0, TAU]`
+/// and poloidal tube angle `v in [0, TAU]` (`v = 0` at outer equator).
+@derive(Eq)
+pub struct TorusSurf {
+    pub plane: bc_math.Plane
+    pub major_radius: f64
+    pub minor_radius: f64
+}
+
+pub fn TorusSurf.new(plane: bc_math.Plane, major_radius: f64, minor_radius: f64) -> TorusSurf {
+    TorusSurf { plane, major_radius, minor_radius }
+}
+
+pub fn TorusSurf.eval(s: TorusSurf, u: f64, v: f64) -> bc_math.Vec3 {
+    let (su, cu) = std.f64.sin_cos(u)
+    let (sv, cv) = std.f64.sin_cos(v)
+    let radial = s.plane.x_axis.scale(cu).add(s.plane.y_axis.scale(su))
+    let rho = s.major_radius + s.minor_radius * cv
+    s.plane.origin.add(radial.scale(rho)).add(s.plane.normal.scale(s.minor_radius * sv))
+}
+
+pub fn TorusSurf.normal(s: TorusSurf, u: f64, v: f64) -> bc_math.Vec3 {
+    let (su, cu) = std.f64.sin_cos(u)
+    let (sv, cv) = std.f64.sin_cos(v)
+    let radial = s.plane.x_axis.scale(cu).add(s.plane.y_axis.scale(su))
+    radial.scale(cv).add(s.plane.normal.scale(sv)).normalize()
+}
+
+pub fn TorusSurf.project_uv(s: TorusSurf, p: bc_math.Vec3) -> (f64, f64) {
+    let rel = p.sub(s.plane.origin)
+    let px = rel.dot(s.plane.x_axis)
+    let py = rel.dot(s.plane.y_axis)
+    let pz = rel.dot(s.plane.normal)
+    let rho = std.f64.hypot(px, py)
+    let u = if rho <= bc_math.EPS { 0.0 } else { wrap_angle_tau(std.f64.atan2(py, px)) }
+    let dr = rho - s.major_radius
+    let v = if dr * dr + pz * pz <= bc_math.EPS * bc_math.EPS { 0.0 } else { wrap_angle_tau(std.f64.atan2(pz, dr)) }
+    (u, v)
+}
+
+pub fn TorusSurf.closest_point(s: TorusSurf, p: bc_math.Vec3) -> (f64, f64, bc_math.Vec3, f64) {
+    let (u, v) = s.project_uv(p)
+    let q = s.eval(u, v)
+    (u, v, q, p.dist(q))
+}
+
+pub fn TorusSurf.gaussian_mean_curvature(s: TorusSurf, _u: f64, v: f64) -> (f64, f64) {
+    let cv = std.f64.cos(v)
+    let denom = s.major_radius + s.minor_radius * cv
+    if std.f64.abs(s.minor_radius) <= bc_math.EPS || std.f64.abs(denom) <= bc_math.EPS {
+        return (0.0, 0.0)
+    }
+    let k1 = 1.0 / s.minor_radius
+    let k2 = cv / denom
+    (k1 * k2, 0.5 * (k1 + k2))
+}
+
+pub fn TorusSurf.transform(s: TorusSurf, m: bc_math.Mat4) -> TorusSurf {
+    let (pl, sc, _) = transform_plane_info(s.plane, m)
+    TorusSurf {
+        plane: pl
+        major_radius: s.major_radius * sc
+        minor_radius: s.minor_radius * sc
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tensor-Product Rational NURBS Surface
+// ---------------------------------------------------------------------------
+
+/// 3D tensor-product rational B-spline (NURBS) surface.
+/// Control points and weights are stored in row-major U-outer order: index `(i, j) = i * nv + j`.
+pub struct NurbsSurface {
+    pub deg_u: u64
+    pub deg_v: u64
+    pub knots_u: Vec<f64>
+    pub knots_v: Vec<f64>
+    pub nu: u64
+    pub nv: u64
+    pub ctrl: Vec<bc_math.Vec3>
+    pub weights: Vec<f64>
+}
+
+pub fn NurbsSurface.domain_u(s: NurbsSurface) -> (f64, f64) {
+    nurbs_domain(s.nu, s.deg_u, s.knots_u.view_of())
+}
+
+pub fn NurbsSurface.domain_v(s: NurbsSurface) -> (f64, f64) {
+    nurbs_domain(s.nv, s.deg_v, s.knots_v.view_of())
+}
+
+/// Evaluates `S(u, v)` and partial derivatives up to order 2:
+/// returns `(p, du, dv, duu, duv, dvv)`.
+priv fn nurbs_surf_eval_ders2(
+    s: NurbsSurface,
+    u_in: f64,
+    v_in: f64,
+    order: u64,
+) -> (bc_math.Vec3, bc_math.Vec3, bc_math.Vec3, bc_math.Vec3, bc_math.Vec3, bc_math.Vec3) {
+    let z = bc_math.Vec3.zero()
+    if s.nu == 0 || s.nv == 0 || s.ctrl.len() < s.nu * s.nv {
+        return (z, z, z, z, z, z)
+    }
+    if s.knots_u.len() < s.nu + s.deg_u + 1 || s.knots_v.len() < s.nv + s.deg_v + 1 {
+        return (z, z, z, z, z, z)
+    }
+    let (u_min, u_max) = s.domain_u()
+    let (v_min, v_max) = s.domain_v()
+    let u = bc_math.clamp_f64(u_in, u_min, u_max)
+    let v = bc_math.clamp_f64(v_in, v_min, v_max)
+
+    let su = nurbs_find_span(s.nu, s.deg_u, u, s.knots_u.view_of())
+    let sv = nurbs_find_span(s.nv, s.deg_v, v, s.knots_v.view_of())
+    let du_b = nurbs_ders_basis_funs(su, u, s.deg_u, order, s.knots_u.view_of())
+    let dv_b = nurbs_ders_basis_funs(sv, v, s.deg_v, order, s.knots_v.view_of())
+
+    // Accumulate homogeneous derivatives A_{k, l} and W_{k, l} for k + l <= order
+    let aw00 = bc_math.Vec3.zero()
+    let w00: f64 = 0.0
+    let aw10 = bc_math.Vec3.zero()
+    let w10: f64 = 0.0
+    let aw01 = bc_math.Vec3.zero()
+    let w01: f64 = 0.0
+    let aw20 = bc_math.Vec3.zero()
+    let w20: f64 = 0.0
+    let aw11 = bc_math.Vec3.zero()
+    let w11: f64 = 0.0
+    let aw02 = bc_math.Vec3.zero()
+    let w02: f64 = 0.0
+
+    for a in 0..=s.deg_u {
+        let iu = su - s.deg_u + a
+        let u0 = du_b[0][a]
+        let u1 = if order >= 1 { du_b[1][a] } else { 0.0 }
+        let u2 = if order >= 2 { du_b[2][a] } else { 0.0 }
+        for b in 0..=s.deg_v {
+            let iv = sv - s.deg_v + b
+            let idx = iu * s.nv + iv
+            let pt = s.ctrl[idx]
+            let wt = if idx < s.weights.len() { s.weights[idx] } else { 1.0 }
+            let wp = pt.scale(wt)
+
+            let v0 = dv_b[0][b]
+            let k00 = u0 * v0
+            aw00 = aw00.add(wp.scale(k00))
+            w00 += wt * k00
+
+            if order >= 1 {
+                let v1 = dv_b[1][b]
+                let k10 = u1 * v0
+                let k01 = u0 * v1
+                aw10 = aw10.add(wp.scale(k10))
+                w10 += wt * k10
+                aw01 = aw01.add(wp.scale(k01))
+                w01 += wt * k01
+                if order >= 2 {
+                    let v2 = dv_b[2][b]
+                    let k20 = u2 * v0
+                    let k11 = u1 * v1
+                    let k02 = u0 * v2
+                    aw20 = aw20.add(wp.scale(k20))
+                    w20 += wt * k20
+                    aw11 = aw11.add(wp.scale(k11))
+                    w11 += wt * k11
+                    aw02 = aw02.add(wp.scale(k02))
+                    w02 += wt * k02
+                }
+            }
+        }
+    }
+
+    if std.f64.abs(w00) <= bc_math.EPS {
+        return (z, z, z, z, z, z)
+    }
+    let inv_w = 1.0 / w00
+    let p = aw00.scale(inv_w)
+    if order == 0 {
+        return (p, z, z, z, z, z)
+    }
+    let du = aw10.sub(p.scale(w10)).scale(inv_w)
+    let dv = aw01.sub(p.scale(w01)).scale(inv_w)
+    if order == 1 {
+        return (p, du, dv, z, z, z)
+    }
+    let duu = aw20.sub(du.scale(2.0 * w10)).sub(p.scale(w20)).scale(inv_w)
+    let dvv = aw02.sub(dv.scale(2.0 * w01)).sub(p.scale(w02)).scale(inv_w)
+    let duv = aw11.sub(dv.scale(w10)).sub(du.scale(w01)).sub(p.scale(w11)).scale(inv_w)
+    (p, du, dv, duu, duv, dvv)
+}
+
+pub fn NurbsSurface.eval(s: NurbsSurface, u: f64, v: f64) -> bc_math.Vec3 {
+    let (p, _, _, _, _, _) = nurbs_surf_eval_ders2(s, u, v, 0)
+    p
+}
+
+/// Evaluates point and first partial derivatives `(p, dp/du, dp/dv)` at `(u, v)`.
+pub fn NurbsSurface.derivs(s: NurbsSurface, u: f64, v: f64) -> (bc_math.Vec3, bc_math.Vec3, bc_math.Vec3) {
+    let (p, du, dv, _, _, _) = nurbs_surf_eval_ders2(s, u, v, 1)
+    (p, du, dv)
+}
+
+pub fn NurbsSurface.normal(s: NurbsSurface, u: f64, v: f64) -> bc_math.Vec3 {
+    let (_, du, dv) = s.derivs(u, v)
+    du.cross(dv).normalize()
+}
+
+/// Computes exact Gaussian curvature `K` and mean curvature `H` from the first and second fundamental forms.
+pub fn NurbsSurface.gaussian_mean_curvature(s: NurbsSurface, u: f64, v: f64) -> (f64, f64) {
+    let (_, du, dv, duu, duv, dvv) = nurbs_surf_eval_ders2(s, u, v, 2)
+    let n_raw = du.cross(dv)
+    let n = match n_raw.try_normalize() {
+        .Some(v_n) => v_n
+        .None => return (0.0, 0.0)
+    }
+    let e_ff = du.dot(du)
+    let f_ff = du.dot(dv)
+    let g_ff = dv.dot(dv)
+    let denom = e_ff * g_ff - f_ff * f_ff
+    if std.f64.abs(denom) <= bc_math.EPS * bc_math.EPS {
+        return (0.0, 0.0)
+    }
+    // Positive mean curvature matches convex outward-normal convention (sphere H = +1/R)
+    let l_sf = -duu.dot(n)
+    let m_sf = -duv.dot(n)
+    let n_sf = -dvv.dot(n)
+    let k_gauss = (l_sf * n_sf - m_sf * m_sf) / denom
+    let h_mean = (e_ff * n_sf - 2.0 * f_ff * m_sf + g_ff * l_sf) / (2.0 * denom)
+    (k_gauss, h_mean)
+}
+
+/// Projects 3D point `p` onto a NURBS surface via coarse grid search + damped Gauss-Newton.
+pub fn NurbsSurface.project_uv(s: NurbsSurface, p: bc_math.Vec3) -> (f64, f64) {
+    let (u_min, u_max) = s.domain_u()
+    let (v_min, v_max) = s.domain_v()
+    let grid_u = if s.nu * 3 > 12 { s.nu * 3 } else { 12 }
+    let grid_v = if s.nv * 3 > 12 { s.nv * 3 } else { 12 }
+    let best_u = u_min
+    let best_v = v_min
+    let best_d2 = p.dist_sq(s.eval(u_min, v_min))
+    for i in 0..=grid_u {
+        let u = u_min + (u_max - u_min) * (i.to_f64() / grid_u.to_f64())
+        for j in 0..=grid_v {
+            let v = v_min + (v_max - v_min) * (j.to_f64() / grid_v.to_f64())
+            let d2 = p.dist_sq(s.eval(u, v))
+            if d2 < best_d2 {
+                best_d2 = d2
+                best_u = u
+                best_v = v
+            }
+        }
+    }
+
+    let u = best_u
+    let v = best_v
+    let damp = 1.0e-9
+    for _ in 0..24u64 {
+        let (q, du, dv, duu, duv, dvv) = nurbs_surf_eval_ders2(s, u, v, 2)
+        let r = q.sub(p)
+        let gu = r.dot(du)
+        let gv = r.dot(dv)
+        if std.f64.hypot(gu, gv) <= 1.0e-12 { break }
+
+        // Gauss-Newton + partial Hessian with LM damping
+        let h00 = du.dot(du) + r.dot(duu) + damp
+        let h01 = du.dot(dv) + r.dot(duv)
+        let h11 = dv.dot(dv) + r.dot(dvv) + damp
+        let det = h00 * h11 - h01 * h01
+        let (step_u, step_v) = if det > 1.0e-14 && h00 > 0.0 {
+            ((h11 * gu - h01 * gv) / det, (-h01 * gu + h00 * gv) / det)
+        } else {
+            let g00 = du.dot(du) + damp + 1.0e-6
+            let g01 = du.dot(dv)
+            let g11 = dv.dot(dv) + damp + 1.0e-6
+            let gdet = g00 * g11 - g01 * g01
+            if std.f64.abs(gdet) <= 1.0e-15 { break }
+            ((g11 * gu - g01 * gv) / gdet, (-g01 * gu + g00 * gv) / gdet)
+        }
+
+        // Backtracking line search checking both distance and gradient reduction
+        let grad_norm = std.f64.hypot(gu, gv)
+        let alpha = 1.0
+        let accepted = for _ in 0..6u64 {
+            let un = bc_math.clamp_f64(u - alpha * step_u, u_min, u_max)
+            let vn = bc_math.clamp_f64(v - alpha * step_v, v_min, v_max)
+            let (qn, dun, dvn) = s.derivs(un, vn)
+            let rn = qn.sub(p)
+            let d2n = rn.len_sq()
+            let gn = std.f64.hypot(rn.dot(dun), rn.dot(dvn))
+            let slack = 1.0e-11 * (1.0 + best_d2)
+            if d2n < best_d2 || (d2n <= best_d2 + slack && gn < grad_norm) {
+                best_d2 = std.f64.min(best_d2, d2n)
+                best_u = un
+                best_v = vn
+                u = un
+                v = vn
+                break true
+            }
+            alpha *= 0.5
+        } else {
+            false
+        }
+        if !accepted || std.f64.hypot(step_u, step_v) <= 1.0e-13 {
+            break
+        }
+    }
+    (best_u, best_v)
+}
+
+pub fn NurbsSurface.closest_point(s: NurbsSurface, p: bc_math.Vec3) -> (f64, f64, bc_math.Vec3, f64) {
+    let (u, v) = s.project_uv(p)
+    let q = s.eval(u, v)
+    (u, v, q, p.dist(q))
+}
+
+pub fn NurbsSurface.transform(s: NurbsSurface, m: bc_math.Mat4) -> NurbsSurface {
+    let n = s.ctrl.len()
+    let ctrl = Vec.with_capacity<bc_math.Vec3>(n)
+    let weights = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        let wi = if i < s.weights.len() { s.weights[i] } else { 1.0 }
+        let p = s.ctrl[i]
+        let hv = m.transform_vec4(bc_math.Vec4.new(p.x * wi, p.y * wi, p.z * wi, wi))
+        if std.f64.abs(hv.w) > bc_math.EPS {
+            ctrl.push(bc_math.Vec3.new(hv.x / hv.w, hv.y / hv.w, hv.z / hv.w))
+            weights.push(hv.w)
+        } else {
+            ctrl.push(m.transform_point(p))
+            weights.push(wi)
+        }
+    }
+    NurbsSurface {
+        deg_u: s.deg_u
+        deg_v: s.deg_v
+        knots_u: s.knots_u.clone()
+        knots_v: s.knots_v.clone()
+        nu: s.nu
+        nv: s.nv
+        ctrl
+        weights
+    }
+}
+
+/// Builds a degree (1, 1) bilinear NURBS patch interpolating corners `(p00, p10, p01, p11)`.
+/// `eval(0, 0) = p00`, `eval(1, 0) = p10`, `eval(0, 1) = p01`, `eval(1, 1) = p11`.
+pub fn NurbsSurface.bilinear(
+    p00: bc_math.Vec3,
+    p10: bc_math.Vec3,
+    p01: bc_math.Vec3,
+    p11: bc_math.Vec3,
+) -> NurbsSurface {
+    NurbsSurface {
+        deg_u: 1
+        deg_v: 1
+        knots_u: [0.0, 0.0, 1.0, 1.0]
+        knots_v: [0.0, 0.0, 1.0, 1.0]
+        nu: 2
+        nv: 2
+        ctrl: [p00, p01, p10, p11]
+        weights: [1.0, 1.0, 1.0, 1.0]
+    }
+}
+
+/// Normalizes a NURBS curve's knot vector linearly onto `[0.0, 1.0]`.
+priv fn normalize_curve3_knots(c: NurbsCurve3) -> NurbsCurve3 {
+    let (u_min, u_max) = c.domain()
+    let span = u_max - u_min
+    let knots = Vec.with_capacity<f64>(c.knots.len())
+    if span <= bc_math.EPS {
+        for i in 0..c.knots.len() { knots.push(c.knots[i]) }
+    } else {
+        for i in 0..c.knots.len() {
+            knots.push(bc_math.clamp_f64((c.knots[i] - u_min) / span, 0.0, 1.0))
+        }
+    }
+    NurbsCurve3 { degree: c.degree, knots, ctrl: c.ctrl.clone(), weights: c.weights.clone() }
+}
+
+/// Counts multiplicity of `u` inside `knots` within tolerance `1e-9`.
+priv fn knot_multiplicity(knots: [f64], u: f64) -> u64 {
+    let count: u64 = 0
+    for i in 0..knots.len() {
+        if std.f64.abs(knots[i] - u) <= 1.0e-9 {
+            count += 1
+        }
+    }
+    count
+}
+
+/// Computes Greville abscissae for a knot vector with `n_ctrl` control points and `degree`.
+priv fn greville_abscissae(n_ctrl: u64, degree: u64, knots: [f64]) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(n_ctrl)
+    if degree == 0 {
+        for i in 0..n_ctrl { out.push(knots[i]) }
+        return out
+    }
+    let inv_p = 1.0 / degree.to_f64()
+    for i in 0..n_ctrl {
+        let sum: f64 = 0.0
+        for r in 1..=degree {
+            sum += knots[i + r]
+        }
+        out.push(sum * inv_p)
+    }
+    out
+}
+
+/// Makes a set of 3D NURBS curves share the exact same degree and knot vector on `[0, 1]`.
+priv fn make_curves_compatible(curves: [NurbsCurve3]) -> Vec<NurbsCurve3> fails { GeomError } {
+    let k = curves.len()
+    if k == 0 {
+        fail GeomError { message: "empty curve list" }
+    }
+    let norm = Vec.with_capacity<NurbsCurve3>(k)
+    let max_deg: u64 = 0
+    let same_deg = true
+    let first_deg = curves[0].degree
+    let max_ctrl: u64 = 0
+    for i in 0..k {
+        let nc = normalize_curve3_knots(curves[i])
+        if nc.ctrl.len() < nc.degree + 1 {
+            fail GeomError { message: "invalid NURBS curve control point count" }
+        }
+        if nc.degree > max_deg { max_deg = nc.degree }
+        if nc.degree != first_deg { same_deg = false }
+        if nc.ctrl.len() > max_ctrl { max_ctrl = nc.ctrl.len() }
+        norm.push(move nc)
+    }
+
+    if same_deg {
+        // Collect all unique interior knots with maximum multiplicity across all curves
+        let uniq_knots: Vec<f64> = []
+        let uniq_mult: Vec<u64> = []
+        for ci in 0..k {
+            let ks = norm[ci].knots.view_of()
+            for j in 0..ks.len() {
+                let u = ks[j]
+                if u <= 1.0e-9 || u >= 1.0 - 1.0e-9 { continue }
+                let mult = knot_multiplicity(ks, u)
+                let found = for idx in 0..uniq_knots.len() {
+                    if std.f64.abs(uniq_knots[idx] - u) <= 1.0e-9 {
+                        if mult > uniq_mult[idx] { uniq_mult[idx] = mult }
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !found {
+                    uniq_knots.push(u)
+                    uniq_mult.push(mult)
+                }
+            }
+        }
+        // Refine each curve via exact Boehm knot insertion
+        let out = Vec.with_capacity<NurbsCurve3>(k)
+        for ci in 0..k {
+            let cur = norm[ci].clone()
+            for ui in 0..uniq_knots.len() {
+                let u = uniq_knots[ui]
+                let have = knot_multiplicity(cur.knots.view_of(), u)
+                let need = uniq_mult[ui]
+                let add = if need > have { need - have } else { 0 }
+                for _ in 0..add {
+                    cur = cur.knot_insert(u)
+                }
+            }
+            out.push(move cur)
+        }
+        return out
+    }
+
+    // Mixed degrees: refit all curves onto a common degree and clamped uniform knot vector
+    let n_fit = if max_ctrl + 4 > 12 { max_ctrl + 4 } else { 12 }
+    let p = if max_deg >= n_fit { n_fit - 1 } else { max_deg }
+    let knots = nurbs_clamped_uniform_knots(n_fit, p)
+    let grev = greville_abscissae(n_fit, p, knots.view_of())
+    let mat = bc_math.DenseMat.zeros(n_fit, n_fit)
+    for r in 0..n_fit {
+        let u = grev[r]
+        let span = nurbs_find_span(n_fit, p, u, knots.view_of())
+        let basis = nurbs_basis_funs(span, u, p, knots.view_of())
+        for j in 0..=p {
+            mat.set(r, span - p + j, basis[j])
+        }
+    }
+
+    let out = Vec.with_capacity<NurbsCurve3>(k)
+    for ci in 0..k {
+        let rx = Vec.with_capacity<f64>(n_fit)
+        let ry = Vec.with_capacity<f64>(n_fit)
+        let rz = Vec.with_capacity<f64>(n_fit)
+        for r in 0..n_fit {
+            let pt = norm[ci].eval(grev[r])
+            rx.push(pt.x)
+            ry.push(pt.y)
+            rz.push(pt.z)
+        }
+        let cx = try { bc_math.solve_lu(mat, rx.view_of())? } catch {
+            bc_math.LinearError { message } => fail GeomError { message: message.clone() }
+        }
+        let cy = try { bc_math.solve_lu(mat, ry.view_of())? } catch {
+            bc_math.LinearError { message } => fail GeomError { message: message.clone() }
+        }
+        let cz = try { bc_math.solve_lu(mat, rz.view_of())? } catch {
+            bc_math.LinearError { message } => fail GeomError { message: message.clone() }
+        }
+        let ctrl = Vec.with_capacity<bc_math.Vec3>(n_fit)
+        for r in 0..n_fit {
+            ctrl.push(bc_math.Vec3.new(cx[r], cy[r], cz[r]))
+        }
+        out.push(NurbsCurve3 {
+            degree: p
+            knots: knots.clone()
+            ctrl
+            weights: Vec.filled<f64>(n_fit, 1.0)
+        })
+    }
+    out
+}
+
+/// Lofts (skins) a `NurbsSurface` smoothly interpolating a sequence of section curves.
+pub fn NurbsSurface.loft_curves(curves: [NurbsCurve3]) -> NurbsSurface fails { GeomError } {
+    let k = curves.len()
+    if k < 2 {
+        fail GeomError { message: "NurbsSurface.loft_curves requires at least 2 curves" }
+    }
+    let compat = make_curves_compatible(curves)?
+    let deg_u = compat[0].degree
+    let knots_u = compat[0].knots.clone()
+    let nu = compat[0].ctrl.len()
+
+    if k == 2 {
+        let ctrl = Vec.with_capacity<bc_math.Vec3>(nu * 2)
+        let weights = Vec.with_capacity<f64>(nu * 2)
+        for i in 0..nu {
+            ctrl.push(compat[0].ctrl[i])
+            ctrl.push(compat[1].ctrl[i])
+            let w0 = if i < compat[0].weights.len() { compat[0].weights[i] } else { 1.0 }
+            let w1 = if i < compat[1].weights.len() { compat[1].weights[i] } else { 1.0 }
+            weights.push(w0)
+            weights.push(w1)
+        }
+        return NurbsSurface {
+            deg_u
+            deg_v: 1
+            knots_u
+            knots_v: [0.0, 0.0, 1.0, 1.0]
+            nu
+            nv: 2
+            ctrl
+            weights
+        }
+    }
+
+    // Multi-section smooth skinning in V with degree min(3, k - 1)
+    let deg_v = if k - 1 < 3 { k - 1 } else { 3 }
+    let v_params = Vec.filled<f64>(k, 0.0)
+    let total_d: f64 = 0.0
+    for s in 1..k {
+        let seg_avg: f64 = 0.0
+        for i in 0..nu {
+            seg_avg += compat[s].ctrl[i].dist(compat[s - 1].ctrl[i])
+        }
+        total_d += seg_avg / nu.to_f64()
+        v_params[s] = total_d
+    }
+    if total_d <= bc_math.EPS {
+        for s in 0..k { v_params[s] = s.to_f64() / (k - 1).to_f64() }
+    } else {
+        for s in 1..(k - 1) { v_params[s] = v_params[s] / total_d }
+        v_params[k - 1] = 1.0
+    }
+
+    // Averaging knots in V
+    let mv = k + deg_v + 1
+    let knots_v = Vec.filled<f64>(mv, 0.0)
+    for i in 0..=deg_v { knots_v[i] = 0.0 }
+    for i in k..mv { knots_v[i] = 1.0 }
+    if k > deg_v + 1 {
+        for j in 1..=(k - deg_v - 1) {
+            let sum: f64 = 0.0
+            for i in j..(j + deg_v) { sum += v_params[i] }
+            knots_v[j + deg_v] = sum / deg_v.to_f64()
+        }
+    }
+
+    // Collocation matrix in V
+    let mat_v = bc_math.DenseMat.zeros(k, k)
+    for r in 0..k {
+        let v = v_params[r]
+        let span = nurbs_find_span(k, deg_v, v, knots_v.view_of())
+        let basis = nurbs_basis_funs(span, v, deg_v, knots_v.view_of())
+        for j in 0..=deg_v {
+            mat_v.set(r, span - deg_v + j, basis[j])
+        }
+    }
+
+    let ctrl = Vec.filled<bc_math.Vec3>(nu * k, bc_math.Vec3.zero())
+    let weights = Vec.filled<f64>(nu * k, 1.0)
+    for i in 0..nu {
+        let rx = Vec.with_capacity<f64>(k)
+        let ry = Vec.with_capacity<f64>(k)
+        let rz = Vec.with_capacity<f64>(k)
+        let rw = Vec.with_capacity<f64>(k)
+        for s in 0..k {
+            let w = if i < compat[s].weights.len() { compat[s].weights[i] } else { 1.0 }
+            let pt = compat[s].ctrl[i]
+            rx.push(pt.x * w)
+            ry.push(pt.y * w)
+            rz.push(pt.z * w)
+            rw.push(w)
+        }
+        let hx = try { bc_math.solve_lu(mat_v, rx.view_of())? } catch {
+            bc_math.LinearError { message } => fail GeomError { message: message.clone() }
+        }
+        let hy = try { bc_math.solve_lu(mat_v, ry.view_of())? } catch {
+            bc_math.LinearError { message } => fail GeomError { message: message.clone() }
+        }
+        let hz = try { bc_math.solve_lu(mat_v, rz.view_of())? } catch {
+            bc_math.LinearError { message } => fail GeomError { message: message.clone() }
+        }
+        let hw = try { bc_math.solve_lu(mat_v, rw.view_of())? } catch {
+            bc_math.LinearError { message } => fail GeomError { message: message.clone() }
+        }
+        for s in 0..k {
+            let w = hw[s]
+            let inv = if std.f64.abs(w) > bc_math.EPS { 1.0 / w } else { 1.0 }
+            ctrl[i * k + s] = bc_math.Vec3.new(hx[s] * inv, hy[s] * inv, hz[s] * inv)
+            weights[i * k + s] = w
+        }
+    }
+
+    NurbsSurface { deg_u, deg_v, knots_u, knots_v, nu, nv: k, ctrl, weights }
+}
+
+/// Checks if all weights of a NURBS curve are approximately 1.0.
+priv fn curve3_is_unit_weight(c: NurbsCurve3) -> bool {
+    for i in 0..c.weights.len() {
+        if std.f64.abs(c.weights[i] - 1.0) > 1.0e-9 {
+            return false
+        }
+    }
+    true
+}
+
+/// Builds a bilinearly blended Coons patch NURBS surface interpolating 4 boundary curves:
+/// `u0(u)` at `v = 0`, `u1(u)` at `v = 1`, `v0(v)` at `u = 0`, `v1(v)` at `u = 1`.
+pub fn NurbsSurface.coons_patch(
+    u0: NurbsCurve3,
+    u1: NurbsCurve3,
+    v0: NurbsCurve3,
+    v1: NurbsCurve3,
+) -> NurbsSurface fails { GeomError } {
+    let u_pair = make_curves_compatible([u0.clone(), u1.clone()])?
+    let v_pair = make_curves_compatible([v0.clone(), v1.clone()])?
+    let cu0 = u_pair[0].clone()
+    let cu1 = u_pair[1].clone()
+    let cv0 = v_pair[0].clone()
+    let cv1 = v_pair[1].clone()
+
+    let deg_u = cu0.degree
+    let deg_v = cv0.degree
+    let knots_u = cu0.knots.clone()
+    let knots_v = cv0.knots.clone()
+    let nu = cu0.ctrl.len()
+    let nv = cv0.ctrl.len()
+
+    let alpha = greville_abscissae(nu, deg_u, knots_u.view_of())
+    let beta = greville_abscissae(nv, deg_v, knots_v.view_of())
+
+    let p00 = cu0.eval(0.0).add(cv0.eval(0.0)).scale(0.5)
+    let p10 = cu0.eval(1.0).add(cv1.eval(0.0)).scale(0.5)
+    let p01 = cu1.eval(0.0).add(cv0.eval(1.0)).scale(0.5)
+    let p11 = cu1.eval(1.0).add(cv1.eval(1.0)).scale(0.5)
+
+    // Exact Marsden-identity control net when all 4 boundary curves are polynomial B-splines
+    if curve3_is_unit_weight(cu0)
+        && curve3_is_unit_weight(cu1)
+        && curve3_is_unit_weight(cv0)
+        && curve3_is_unit_weight(cv1)
+    {
+        let ctrl = Vec.with_capacity<bc_math.Vec3>(nu * nv)
+        for i in 0..nu {
+            let a = alpha[i]
+            let oma = 1.0 - a
+            for j in 0..nv {
+                let b = beta[j]
+                let omb = 1.0 - b
+                let ru = cu0.ctrl[i].scale(omb).add(cu1.ctrl[i].scale(b))
+                let rv = cv0.ctrl[j].scale(oma).add(cv1.ctrl[j].scale(a))
+                let bil = p00.scale(oma * omb)
+                    .add(p10.scale(a * omb))
+                    .add(p01.scale(oma * b))
+                    .add(p11.scale(a * b))
+                ctrl.push(ru.add(rv).sub(bil))
+            }
+        }
+        return NurbsSurface {
+            deg_u
+            deg_v
+            knots_u
+            knots_v
+            nu
+            nv
+            ctrl
+            weights: Vec.filled<f64>(nu * nv, 1.0)
+        }
+    }
+
+    // Rational boundary fallback: separable tensor-product interpolation at Greville abscissae
+    let mat_u = bc_math.DenseMat.zeros(nu, nu)
+    for i in 0..nu {
+        let span = nurbs_find_span(nu, deg_u, alpha[i], knots_u.view_of())
+        let basis = nurbs_basis_funs(span, alpha[i], deg_u, knots_u.view_of())
+        for r in 0..=deg_u { mat_u.set(i, span - deg_u + r, basis[r]) }
+    }
+    let mat_v = bc_math.DenseMat.zeros(nv, nv)
+    for j in 0..nv {
+        let span = nurbs_find_span(nv, deg_v, beta[j], knots_v.view_of())
+        let basis = nurbs_basis_funs(span, beta[j], deg_v, knots_v.view_of())
+        for r in 0..=deg_v { mat_v.set(j, span - deg_v + r, basis[r]) }
+    }
+
+    let grid = Vec.filled<bc_math.Vec3>(nu * nv, bc_math.Vec3.zero())
+    for i in 0..nu {
+        let u = alpha[i]
+        let omu = 1.0 - u
+        let pu0 = cu0.eval(u)
+        let pu1 = cu1.eval(u)
+        for j in 0..nv {
+            let v = beta[j]
+            let omv = 1.0 - v
+            let pv0 = cv0.eval(v)
+            let pv1 = cv1.eval(v)
+            let bil = p00.scale(omu * omv)
+                .add(p10.scale(u * omv))
+                .add(p01.scale(omu * v))
+                .add(p11.scale(u * v))
+            grid[i * nv + j] = pu0.scale(omv).add(pu1.scale(v)).add(pv0.scale(omu)).add(pv1.scale(u)).sub(bil)
+        }
+    }
+
+    // Solve along U for each V column, then along V for each U row
+    let mid_pts = Vec.filled<bc_math.Vec3>(nu * nv, bc_math.Vec3.zero())
+    for j in 0..nv {
+        let rx = Vec.with_capacity<f64>(nu)
+        let ry = Vec.with_capacity<f64>(nu)
+        let rz = Vec.with_capacity<f64>(nu)
+        for i in 0..nu {
+            let pt = grid[i * nv + j]
+            rx.push(pt.x)
+            ry.push(pt.y)
+            rz.push(pt.z)
+        }
+        let cx = try { bc_math.solve_lu(mat_u, rx.view_of())? } catch {
+            bc_math.LinearError { message } => fail GeomError { message: message.clone() }
+        }
+        let cy = try { bc_math.solve_lu(mat_u, ry.view_of())? } catch {
+            bc_math.LinearError { message } => fail GeomError { message: message.clone() }
+        }
+        let cz = try { bc_math.solve_lu(mat_u, rz.view_of())? } catch {
+            bc_math.LinearError { message } => fail GeomError { message: message.clone() }
+        }
+        for i in 0..nu {
+            mid_pts[i * nv + j] = bc_math.Vec3.new(cx[i], cy[i], cz[i])
+        }
+    }
+
+    let ctrl = Vec.filled<bc_math.Vec3>(nu * nv, bc_math.Vec3.zero())
+    for i in 0..nu {
+        let rx = Vec.with_capacity<f64>(nv)
+        let ry = Vec.with_capacity<f64>(nv)
+        let rz = Vec.with_capacity<f64>(nv)
+        for j in 0..nv {
+            let pt = mid_pts[i * nv + j]
+            rx.push(pt.x)
+            ry.push(pt.y)
+            rz.push(pt.z)
+        }
+        let cx = try { bc_math.solve_lu(mat_v, rx.view_of())? } catch {
+            bc_math.LinearError { message } => fail GeomError { message: message.clone() }
+        }
+        let cy = try { bc_math.solve_lu(mat_v, ry.view_of())? } catch {
+            bc_math.LinearError { message } => fail GeomError { message: message.clone() }
+        }
+        let cz = try { bc_math.solve_lu(mat_v, rz.view_of())? } catch {
+            bc_math.LinearError { message } => fail GeomError { message: message.clone() }
+        }
+        for j in 0..nv {
+            ctrl[i * nv + j] = bc_math.Vec3.new(cx[j], cy[j], cz[j])
+        }
+    }
+
+    NurbsSurface {
+        deg_u
+        deg_v
+        knots_u
+        knots_v
+        nu
+        nv
+        ctrl
+        weights: Vec.filled<f64>(nu * nv, 1.0)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unified Surface3D Enum
+// ---------------------------------------------------------------------------
+
+/// Unified 3D surface representation.
+pub enum Surface3D {
+    Planar(bc_math.Plane)
+    Cylinder(CylinderSurf)
+    Cone(ConeSurf)
+    Sphere(SphereSurf)
+    Torus(TorusSurf)
+    Nurbs(NurbsSurface)
+}
+
+pub fn Surface3D.eval(s: Surface3D, u: f64, v: f64) -> bc_math.Vec3 {
+    match s {
+        .Planar(pl) => pl.unproject_2d(bc_math.Vec2.new(u, v))
+        .Cylinder(c) => c.eval(u, v)
+        .Cone(c) => c.eval(u, v)
+        .Sphere(sp) => sp.eval(u, v)
+        .Torus(t) => t.eval(u, v)
+        .Nurbs(n) => n.eval(u, v)
+    }
+}
+
+pub fn Surface3D.normal(s: Surface3D, u: f64, v: f64) -> bc_math.Vec3 {
+    match s {
+        .Planar(pl) => pl.normal
+        .Cylinder(c) => c.normal(u, v)
+        .Cone(c) => c.normal(u, v)
+        .Sphere(sp) => sp.normal(u, v)
+        .Torus(t) => t.normal(u, v)
+        .Nurbs(n) => n.normal(u, v)
+    }
+}
+
+pub fn Surface3D.project_uv(s: Surface3D, p: bc_math.Vec3) -> (f64, f64) {
+    match s {
+        .Planar(pl) => {
+            let uv = pl.project_to_2d(p)
+            (uv.x, uv.y)
+        }
+        .Cylinder(c) => c.project_uv(p)
+        .Cone(c) => c.project_uv(p)
+        .Sphere(sp) => sp.project_uv(p)
+        .Torus(t) => t.project_uv(p)
+        .Nurbs(n) => n.project_uv(p)
+    }
+}
+
+pub fn Surface3D.closest_point(s: Surface3D, p: bc_math.Vec3) -> (f64, f64, bc_math.Vec3, f64) {
+    match s {
+        .Planar(pl) => {
+            let uv = pl.project_to_2d(p)
+            let q = pl.unproject_2d(uv)
+            (uv.x, uv.y, q, p.dist(q))
+        }
+        .Cylinder(c) => c.closest_point(p)
+        .Cone(c) => c.closest_point(p)
+        .Sphere(sp) => sp.closest_point(p)
+        .Torus(t) => t.closest_point(p)
+        .Nurbs(n) => n.closest_point(p)
+    }
+}
+
+pub fn Surface3D.gaussian_mean_curvature(s: Surface3D, u: f64, v: f64) -> (f64, f64) {
+    match s {
+        .Planar(_) => (0.0, 0.0)
+        .Cylinder(c) => c.gaussian_mean_curvature(u, v)
+        .Cone(c) => c.gaussian_mean_curvature(u, v)
+        .Sphere(sp) => sp.gaussian_mean_curvature(u, v)
+        .Torus(t) => t.gaussian_mean_curvature(u, v)
+        .Nurbs(n) => n.gaussian_mean_curvature(u, v)
+    }
+}
+
+pub fn Surface3D.transform(s: Surface3D, m: bc_math.Mat4) -> Surface3D {
+    match s {
+        .Planar(pl) => {
+            let (npl, _, _) = transform_plane_info(pl, m)
+            .Planar(npl)
+        }
+        .Cylinder(c) => .Cylinder(c.transform(m))
+        .Cone(c) => .Cone(c.transform(m))
+        .Sphere(sp) => .Sphere(sp.transform(m))
+        .Torus(t) => .Torus(t.transform(m))
+        .Nurbs(n) => .Nurbs(n.transform(m))
+    }
+}
+
+pub fn Surface3D.surface_type_name(s: Surface3D) -> str {
+    match s {
+        .Planar(_) => "planar"
+        .Cylinder(_) => "cylinder"
+        .Cone(_) => "cone"
+        .Sphere(_) => "sphere"
+        .Torus(_) => "torus"
+        .Nurbs(_) => "nurbs"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ray-Surface Intersection
+// ---------------------------------------------------------------------------
+
+/// Result of intersecting a 3D ray with a `Surface3D`.
+@derive(Eq)
+pub struct RaySurfaceHit {
+    pub t: f64
+    pub u: f64
+    pub v: f64
+    pub point: bc_math.Vec3
+    pub normal: bc_math.Vec3
+}
+
+priv fn sort_ray_hits(mut hits: Vec<RaySurfaceHit>) {
+    let n = hits.len()
+    for i in 1..n {
+        let key = hits[i].clone()
+        let j = i
+        while j > 0 && hits[j - 1].t > key.t {
+            hits[j] = hits[j - 1].clone()
+            j -= 1
+        }
+        hits[j] = key
+    }
+}
+
+/// Evaluates implicit torus residual `F(p) = (||p||^2 + R^2 - r^2)^2 - 4 R^2 (x^2 + y^2)` in local frame.
+priv fn torus_implicit(p: bc_math.Vec3, r_maj: f64, r_min: f64) -> f64 {
+    let s = p.len_sq() + r_maj * r_maj - r_min * r_min
+    s * s - 4.0 * r_maj * r_maj * (p.x * p.x + p.y * p.y)
+}
+
+/// Evaluates `d/dt F(o + d*t)` for torus Newton refinement.
+priv fn torus_implicit_deriv(p: bc_math.Vec3, d: bc_math.Vec3, r_maj: f64, r_min: f64) -> f64 {
+    let s = p.len_sq() + r_maj * r_maj - r_min * r_min
+    let ds = 2.0 * p.dot(d)
+    2.0 * s * ds - 8.0 * r_maj * r_maj * (p.x * d.x + p.y * d.y)
+}
+
+/// Intersects a 3D ray (`t >= 0`) with any `Surface3D`, sorted by ascending `t`.
+/// Uses exact analytic formulas for Plane/Sphere/Cylinder/Cone, quartic + Newton for Torus,
+/// and tessellation seeding + 3x3 Newton refinement for NURBS.
+pub fn intersect_ray_surface(ray: bc_math.Ray3, surf: Surface3D) -> Vec<RaySurfaceHit> {
+    let hits: Vec<RaySurfaceHit> = []
+    match surf {
+        .Planar(pl) => {
+            if pl.intersect_ray(ray) is .Some(t) {
+                if t >= -1.0e-9 {
+                    let tc = std.f64.max(t, 0.0)
+                    let pt = ray.at(tc)
+                    let uv = pl.project_to_2d(pt)
+                    hits.push(RaySurfaceHit { t: tc, u: uv.x, v: uv.y, point: pt, normal: pl.normal })
+                }
+            }
+        }
+        .Sphere(sp) => {
+            let oc = ray.origin.sub(sp.center)
+            let qa = ray.dir.dot(ray.dir)
+            let qb = 2.0 * oc.dot(ray.dir)
+            let qc = oc.dot(oc) - sp.radius * sp.radius
+            let roots = bc_math.solve_quadratic(qa, qb, qc)
+            for i in 0..roots.len() {
+                if roots[i] >= -1.0e-9 {
+                    let t = std.f64.max(roots[i], 0.0)
+                    let pt = ray.at(t)
+                    let (u, v) = sp.project_uv(pt)
+                    hits.push(RaySurfaceHit { t, u, v, point: pt, normal: sp.normal(u, v) })
+                }
+            }
+        }
+        .Cylinder(cyl) => {
+            let rel = ray.origin.sub(cyl.plane.origin)
+            let ox = rel.dot(cyl.plane.x_axis)
+            let oy = rel.dot(cyl.plane.y_axis)
+            let oz = rel.dot(cyl.plane.normal)
+            let dx = ray.dir.dot(cyl.plane.x_axis)
+            let dy = ray.dir.dot(cyl.plane.y_axis)
+            let dz = ray.dir.dot(cyl.plane.normal)
+            let qa = dx * dx + dy * dy
+            let qb = 2.0 * (ox * dx + oy * dy)
+            let qc = ox * ox + oy * oy - cyl.radius * cyl.radius
+            let roots = bc_math.solve_quadratic(qa, qb, qc)
+            for i in 0..roots.len() {
+                if roots[i] >= -1.0e-9 {
+                    let t = std.f64.max(roots[i], 0.0)
+                    let vz = oz + dz * t
+                    if cyl.height > 0.0 && (vz < -1.0e-7 || vz > cyl.height + 1.0e-7) {
+                        continue
+                    }
+                    let pt = ray.at(t)
+                    let (u, v) = cyl.project_uv(pt)
+                    hits.push(RaySurfaceHit { t, u, v, point: pt, normal: cyl.normal(u, v) })
+                }
+            }
+        }
+        .Cone(cone) => {
+            let rel = ray.origin.sub(cone.plane.origin)
+            let ox = rel.dot(cone.plane.x_axis)
+            let oy = rel.dot(cone.plane.y_axis)
+            let oz = rel.dot(cone.plane.normal)
+            let dx = ray.dir.dot(cone.plane.x_axis)
+            let dy = ray.dir.dot(cone.plane.y_axis)
+            let dz = ray.dir.dot(cone.plane.normal)
+            let k = if std.f64.abs(cone.height) > bc_math.EPS {
+                (cone.radius_top - cone.radius_bottom) / cone.height
+            } else {
+                0.0
+            }
+            let r0_z = cone.radius_bottom + k * oz
+            let kdz = k * dz
+            let qa = dx * dx + dy * dy - kdz * kdz
+            let qb = 2.0 * (ox * dx + oy * dy - r0_z * kdz)
+            let qc = ox * ox + oy * oy - r0_z * r0_z
+            let roots = bc_math.solve_quadratic(qa, qb, qc)
+            for i in 0..roots.len() {
+                if roots[i] >= -1.0e-9 {
+                    let t = std.f64.max(roots[i], 0.0)
+                    let vz = oz + dz * t
+                    if cone.height > 0.0 && (vz < -1.0e-7 || vz > cone.height + 1.0e-7) {
+                        continue
+                    }
+                    if cone.radius_at(vz) < -1.0e-7 {
+                        continue
+                    }
+                    let pt = ray.at(t)
+                    let (u, _) = cone.project_uv(pt)
+                    hits.push(RaySurfaceHit { t, u, v: vz, point: pt, normal: cone.normal(u, vz) })
+                }
+            }
+        }
+        .Torus(tor) => {
+            let rel = ray.origin.sub(tor.plane.origin)
+            let lo = bc_math.Vec3.new(
+                rel.dot(tor.plane.x_axis),
+                rel.dot(tor.plane.y_axis),
+                rel.dot(tor.plane.normal),
+            )
+            let ld = bc_math.Vec3.new(
+                ray.dir.dot(tor.plane.x_axis),
+                ray.dir.dot(tor.plane.y_axis),
+                ray.dir.dot(tor.plane.normal),
+            )
+            let r_maj = tor.major_radius
+            let r_min = tor.minor_radius
+            let r2 = r_maj * r_maj
+            let alpha = ld.dot(ld)
+            let beta = 2.0 * lo.dot(ld)
+            let gamma = lo.dot(lo) + r2 - r_min * r_min
+            let c4 = alpha * alpha
+            let c3 = 2.0 * alpha * beta
+            let c2 = beta * beta + 2.0 * alpha * gamma - 4.0 * r2 * (ld.x * ld.x + ld.y * ld.y)
+            let c1 = 2.0 * beta * gamma - 8.0 * r2 * (lo.x * ld.x + lo.y * ld.y)
+            let c0 = gamma * gamma - 4.0 * r2 * (lo.x * lo.x + lo.y * lo.y)
+            let roots = bc_math.solve_quartic(c4, c3, c2, c1, c0)
+            for i in 0..roots.len() {
+                let t = roots[i]
+                // Polish root via Newton-Raphson on implicit quartic
+                for _ in 0..10u64 {
+                    let lp = lo.add(ld.scale(t))
+                    let fv = torus_implicit(lp, r_maj, r_min)
+                    if std.f64.abs(fv) <= 1.0e-12 { break }
+                    let dfv = torus_implicit_deriv(lp, ld, r_maj, r_min)
+                    if std.f64.abs(dfv) <= 1.0e-14 { break }
+                    t -= fv / dfv
+                }
+                if t >= -1.0e-7 {
+                    let tc = std.f64.max(t, 0.0)
+                    let pt = ray.at(tc)
+                    let (u, v, cp, dist) = tor.closest_point(pt)
+                    if dist <= 1.0e-5 {
+                        let dup = for j in 0..hits.len() {
+                            if std.f64.abs(hits[j].t - tc) <= 1.0e-5 {
+                                break true
+                            }
+                        } else {
+                            false
+                        }
+                        if !dup {
+                            hits.push(RaySurfaceHit { t: tc, u, v, point: cp, normal: tor.normal(u, v) })
+                        }
+                    }
+                }
+            }
+        }
+        .Nurbs(ns) => {
+            let (u_min, u_max) = ns.domain_u()
+            let (v_min, v_max) = ns.domain_v()
+            let gu = if ns.nu * 2 > 10 { ns.nu * 2 } else { 10 }
+            let gv = if ns.nv * 2 > 10 { ns.nv * 2 } else { 10 }
+            let pts = Vec.with_capacity<bc_math.Vec3>((gu + 1) * (gv + 1))
+            for i in 0..=gu {
+                let u = u_min + (u_max - u_min) * (i.to_f64() / gu.to_f64())
+                for j in 0..=gv {
+                    let v = v_min + (v_max - v_min) * (j.to_f64() / gv.to_f64())
+                    pts.push(ns.eval(u, v))
+                }
+            }
+            let stride = gv + 1
+            for i in 0..gu {
+                let u0 = u_min + (u_max - u_min) * (i.to_f64() / gu.to_f64())
+                let u1 = u_min + (u_max - u_min) * ((i + 1).to_f64() / gu.to_f64())
+                for j in 0..gv {
+                    let v0 = v_min + (v_max - v_min) * (j.to_f64() / gv.to_f64())
+                    let v1 = v_min + (v_max - v_min) * ((j + 1).to_f64() / gv.to_f64())
+                    let p00 = pts[i * stride + j]
+                    let p10 = pts[(i + 1) * stride + j]
+                    let p11 = pts[(i + 1) * stride + (j + 1)]
+                    let p01 = pts[i * stride + (j + 1)]
+
+                    let seeds: Vec<(f64, f64, f64)> = []
+                    if bc_math.ray_triangle_intersect(ray, p00, p10, p11) is .Some((ht, bu, bv)) {
+                        let su = u0 + (u1 - u0) * (bu + bv)
+                        let sv = v0 + (v1 - v0) * bv
+                        seeds.push((ht, su, sv))
+                    }
+                    if bc_math.ray_triangle_intersect(ray, p00, p11, p01) is .Some((ht, bu, bv)) {
+                        let su = u0 + (u1 - u0) * bu
+                        let sv = v0 + (v1 - v0) * (bu + bv)
+                        seeds.push((ht, su, sv))
+                    }
+
+                    for si in 0..seeds.len() {
+                        let (t_cur, u_cur, v_cur) = seeds[si]
+                        for _ in 0..16u64 {
+                            let (q, du, dv) = ns.derivs(u_cur, v_cur)
+                            let res = q.sub(ray.at(t_cur))
+                            if res.len() <= 1.0e-11 { break }
+                            let jac = bc_math.Mat3.from_cols(ray.dir.neg(), du, dv)
+                            let delta = match jac.solve_3x3(res) {
+                                .Some(d) => d
+                                .None => break
+                            }
+                            t_cur -= delta.x
+                            u_cur = bc_math.clamp_f64(u_cur - delta.y, u_min, u_max)
+                            v_cur = bc_math.clamp_f64(v_cur - delta.z, v_min, v_max)
+                            if delta.len() <= 1.0e-11 { break }
+                        }
+                        if t_cur >= -1.0e-7 {
+                            let tc = std.f64.max(t_cur, 0.0)
+                            let q = ns.eval(u_cur, v_cur)
+                            if q.dist(ray.at(tc)) <= 1.0e-5 {
+                                let dup = for k in 0..hits.len() {
+                                    if std.f64.abs(hits[k].t - tc) <= 1.0e-5 {
+                                        break true
+                                    }
+                                } else {
+                                    false
+                                }
+                                if !dup {
+                                    hits.push(RaySurfaceHit {
+                                        t: tc
+                                        u: u_cur
+                                        v: v_cur
+                                        point: q
+                                        normal: ns.normal(u_cur, v_cur)
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    sort_ray_hits(mut hits)
+    hits
+}
+
+// ---------------------------------------------------------------------------
+// Surface-Plane Intersection (SSI against Plane)
+// ---------------------------------------------------------------------------
+
+/// Polishes a contour point `(u, v)` along the grid segment `(u0,v0) -> (u1,v1)` onto `cut_plane`.
+priv fn polish_plane_contour_edge(
+    surf: Surface3D,
+    cut_plane: bc_math.Plane,
+    u0: f64,
+    v0: f64,
+    u1: f64,
+    v1: f64,
+    f0: f64,
+    f1: f64,
+) -> bc_math.Vec3 {
+    let a = 0.0
+    let b = 1.0
+    let fa = f0
+    let fb = f1
+    if std.f64.abs(fa) <= 1.0e-11 { return surf.eval(u0, v0) }
+    if std.f64.abs(fb) <= 1.0e-11 { return surf.eval(u1, v1) }
+    let t = if std.f64.abs(fb - fa) > 1.0e-15 { bc_math.clamp_f64(-fa / (fb - fa), 0.0, 1.0) } else { 0.5 }
+    for _ in 0..8u64 {
+        let u = u0 + (u1 - u0) * t
+        let v = v0 + (v1 - v0) * t
+        let fm = cut_plane.signed_distance(surf.eval(u, v))
+        if std.f64.abs(fm) <= 1.0e-11 {
+            return surf.eval(u, v)
+        }
+        if (fa < 0.0 && fm < 0.0) || (fa > 0.0 && fm > 0.0) {
+            a = t
+            fa = fm
+        } else {
+            b = t
+            fb = fm
+        }
+        let denom = fb - fa
+        t = if std.f64.abs(denom) > 1.0e-15 {
+            bc_math.clamp_f64(a - fa * (b - a) / denom, a, b)
+        } else {
+            0.5 * (a + b)
+        }
+    }
+    surf.eval(u0 + (u1 - u0) * t, v0 + (v1 - v0) * t)
+}
+
+/// Marching-squares contouring of `cut_plane.signed_distance(surf(u, v)) = 0` over `[u0, u1] x [v0, v1]`.
+priv fn contour_surface_plane(
+    surf: Surface3D,
+    cut_plane: bc_math.Plane,
+    u_min: f64,
+    u_max: f64,
+    v_min: f64,
+    v_max: f64,
+    nu: u64,
+    nv: u64,
+) -> Vec<Curve3D> {
+    let stride = nv + 1
+    let vals = Vec.with_capacity<f64>((nu + 1) * stride)
+    for i in 0..=nu {
+        let u = u_min + (u_max - u_min) * (i.to_f64() / nu.to_f64())
+        for j in 0..=nv {
+            let v = v_min + (v_max - v_min) * (j.to_f64() / nv.to_f64())
+            let sd = cut_plane.signed_distance(surf.eval(u, v))
+            // Simulation of Simplicity: nudge exact zeros consistently to the positive side
+            vals.push(if std.f64.abs(sd) <= 1.0e-12 { 1.0e-12 } else { sd })
+        }
+    }
+
+    let segs: Vec<(bc_math.Vec3, bc_math.Vec3)> = []
+    for i in 0..nu {
+        let u0 = u_min + (u_max - u_min) * (i.to_f64() / nu.to_f64())
+        let u1 = u_min + (u_max - u_min) * ((i + 1).to_f64() / nu.to_f64())
+        for j in 0..nv {
+            let v0 = v_min + (v_max - v_min) * (j.to_f64() / nv.to_f64())
+            let v1 = v_min + (v_max - v_min) * ((j + 1).to_f64() / nv.to_f64())
+            let f00 = vals[i * stride + j]
+            let f10 = vals[(i + 1) * stride + j]
+            let f11 = vals[(i + 1) * stride + (j + 1)]
+            let f01 = vals[i * stride + (j + 1)]
+
+            let crossings: Vec<bc_math.Vec3> = []
+            if (f00 < 0.0 && f10 >= 0.0) || (f00 >= 0.0 && f10 < 0.0) {
+                crossings.push(polish_plane_contour_edge(surf, cut_plane, u0, v0, u1, v0, f00, f10))
+            }
+            if (f10 < 0.0 && f11 >= 0.0) || (f10 >= 0.0 && f11 < 0.0) {
+                crossings.push(polish_plane_contour_edge(surf, cut_plane, u1, v0, u1, v1, f10, f11))
+            }
+            if (f11 < 0.0 && f01 >= 0.0) || (f11 >= 0.0 && f01 < 0.0) {
+                crossings.push(polish_plane_contour_edge(surf, cut_plane, u1, v1, u0, v1, f11, f01))
+            }
+            if (f01 < 0.0 && f00 >= 0.0) || (f01 >= 0.0 && f00 < 0.0) {
+                crossings.push(polish_plane_contour_edge(surf, cut_plane, u0, v1, u0, v0, f01, f00))
+            }
+            if crossings.len() == 2 {
+                if crossings[0].dist(crossings[1]) > 1.0e-8 {
+                    segs.push((crossings[0], crossings[1]))
+                }
+            } else if crossings.len() == 4 {
+                if crossings[0].dist(crossings[1]) > 1.0e-8 {
+                    segs.push((crossings[0], crossings[1]))
+                }
+                if crossings[2].dist(crossings[3]) > 1.0e-8 {
+                    segs.push((crossings[2], crossings[3]))
+                }
+            }
+        }
+    }
+
+    // Chain unordered segments into contiguous polylines
+    let used = Vec.filled<bool>(segs.len(), false)
+    let out: Vec<Curve3D> = []
+    let merge_tol = 1.0e-4
+    for start_idx in 0..segs.len() {
+        if used[start_idx] { continue }
+        used[start_idx] = true
+        let (sa, sb) = segs[start_idx]
+        let chain: Vec<bc_math.Vec3> = [sa, sb]
+
+        // Extend forward from tail
+        let growing = true
+        while growing {
+            growing = false
+            let tail = chain[chain.len() - 1]
+            for k in 0..segs.len() {
+                if used[k] { continue }
+                let (p0, p1) = segs[k]
+                if p0.dist(tail) <= merge_tol {
+                    used[k] = true
+                    if p1.dist(tail) > 1.0e-8 { chain.push(p1) }
+                    growing = true
+                    break
+                } else if p1.dist(tail) <= merge_tol {
+                    used[k] = true
+                    if p0.dist(tail) > 1.0e-8 { chain.push(p0) }
+                    growing = true
+                    break
+                }
+            }
+        }
+
+        // Extend backward from head
+        let prefix: Vec<bc_math.Vec3> = []
+        let head = chain[0]
+        let back_growing = true
+        while back_growing {
+            back_growing = false
+            for k in 0..segs.len() {
+                if used[k] { continue }
+                let (p0, p1) = segs[k]
+                if p1.dist(head) <= merge_tol {
+                    used[k] = true
+                    if p0.dist(head) > 1.0e-8 {
+                        prefix.push(p0)
+                        head = p0
+                    }
+                    back_growing = true
+                    break
+                } else if p0.dist(head) <= merge_tol {
+                    used[k] = true
+                    if p1.dist(head) > 1.0e-8 {
+                        prefix.push(p1)
+                        head = p1
+                    }
+                    back_growing = true
+                    break
+                }
+            }
+        }
+
+        let poly = Vec.with_capacity<bc_math.Vec3>(prefix.len() + chain.len())
+        let pi = prefix.len()
+        while pi > 0 {
+            pi -= 1
+            poly.push(prefix[pi])
+        }
+        for ci in 0..chain.len() { poly.push(chain[ci]) }
+
+        if poly.len() == 2 {
+            out.push(.Line(Line3.new(poly[0], poly[1])))
+        } else if poly.len() >= 3 {
+            let deg = if poly.len() >= 4 { 3u64 } else { 2u64 }
+            let fitted = try { NurbsCurve3.from_points_fit(poly.view_of(), deg)? } catch {
+                GeomError { .. } => {
+                    out.push(.Line(Line3.new(poly[0], poly[poly.len() - 1])))
+                    continue
+                }
+            }
+            out.push(.Nurbs(fitted))
+        }
+    }
+    out
+}
+
+/// Computes the intersection curve(s) between `surf` and `cut_plane`.
+/// Exact analytic solutions for Plane/Sphere/Cylinder; general marching-squares + NURBS fit for Cone/Torus/NURBS.
+pub fn intersect_surface_plane(surf: Surface3D, cut_plane: bc_math.Plane) -> Vec<Curve3D> {
+    match surf {
+        .Planar(pl) => {
+            match pl.intersect_plane(cut_plane) {
+                .Some(ray) => [.Line(Line3.new(ray.origin, ray.at(1.0)))]
+                .None => []
+            }
+        }
+        .Sphere(sp) => {
+            let d = cut_plane.signed_distance(sp.center)
+            let r = std.f64.abs(sp.radius)
+            if std.f64.abs(d) >= r - 1.0e-9 {
+                return []
+            }
+            let r_cut = std.f64.sqrt(r * r - d * d)
+            let c_cut = sp.center.sub(cut_plane.normal.scale(d))
+            let pl = bc_math.Plane.from_origin_normal(c_cut, cut_plane.normal)
+            [.Circle(Circle3.new(pl, r_cut))]
+        }
+        .Cylinder(cyl) => {
+            let cos_a = cyl.plane.normal.dot(cut_plane.normal)
+            let abs_cos = std.f64.abs(cos_a)
+            if abs_cos >= 1.0 - 1.0e-9 {
+                // Plane perpendicular to cylinder axis -> exact circle
+                let v = cyl.plane.signed_distance(cut_plane.origin)
+                if cyl.height > 0.0 && (v < -1.0e-7 || v > cyl.height + 1.0e-7) {
+                    return []
+                }
+                let origin = cyl.plane.origin.add(cyl.plane.normal.scale(v))
+                let pl = bc_math.Plane { origin, ..cyl.plane }
+                return [.Circle(Circle3.new(pl, cyl.radius))]
+            }
+            if abs_cos <= 1.0e-9 {
+                // Plane parallel to cylinder axis -> 0 or 2 ruling lines
+                let d = cut_plane.signed_distance(cyl.plane.origin)
+                let r = std.f64.abs(cyl.radius)
+                if std.f64.abs(d) >= r - 1.0e-9 {
+                    return []
+                }
+                let h = std.f64.sqrt(r * r - d * d)
+                let base = cyl.plane.origin.sub(cut_plane.normal.scale(d))
+                let dir_t = cyl.plane.normal.cross(cut_plane.normal).normalize()
+                let z0 = 0.0
+                let z1 = if cyl.height > 0.0 { cyl.height } else { 1.0 }
+                let p_a = base.add(dir_t.scale(h))
+                let p_b = base.sub(dir_t.scale(h))
+                return [
+                    .Line(Line3.new(p_a.add(cyl.plane.normal.scale(z0)), p_a.add(cyl.plane.normal.scale(z1)))),
+                    .Line(Line3.new(p_b.add(cyl.plane.normal.scale(z0)), p_b.add(cyl.plane.normal.scale(z1)))),
+                ]
+            }
+            // Oblique plane cut -> exact rational quadratic NURBS ellipse
+            let axis_ray = bc_math.Ray3.new(cyl.plane.origin, cyl.plane.normal)
+            let t_center = match cut_plane.intersect_ray(axis_ray) {
+                .Some(t) => t
+                .None => return []
+            }
+            let center = axis_ray.at(t_center)
+            let e_minor = cyl.plane.normal.cross(cut_plane.normal).normalize()
+            let e_major = cut_plane.normal.cross(e_minor).normalize()
+            let rx = std.f64.abs(cyl.radius) / abs_cos
+            let ry = std.f64.abs(cyl.radius)
+            let e_plane = bc_math.Plane {
+                origin: center
+                normal: cut_plane.normal
+                x_axis: e_major
+                y_axis: e_minor
+            }
+            [.Nurbs(NurbsCurve3.ellipse(e_plane, rx, ry))]
+        }
+        .Cone(cone) => {
+            let v1 = if cone.height > 0.0 { cone.height } else { 1.0 }
+            contour_surface_plane(surf, cut_plane, 0.0, std.f64.TAU, 0.0, v1, 32, 24)
+        }
+        .Torus(_) => {
+            contour_surface_plane(surf, cut_plane, 0.0, std.f64.TAU, 0.0, std.f64.TAU, 32, 32)
+        }
+        .Nurbs(ns) => {
+            let (u0, u1) = ns.domain_u()
+            let (v0, v1) = ns.domain_v()
+            contour_surface_plane(surf, cut_plane, u0, u1, v0, v1, 24, 24)
+        }
+    }
+}

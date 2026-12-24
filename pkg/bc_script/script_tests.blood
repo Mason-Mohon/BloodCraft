@@ -1,0 +1,609 @@
+namespace bc_script
+
+priv struct MockState {
+    priv calls: Vec<(str, str)>
+    priv bodies: u64
+    priv total_volume: f64
+    priv force_fail_ok: bool
+}
+
+priv fn new_mock_state() -> Shared<Mutex<MockState>> {
+    Shared.new_mutex(MockState {
+        calls: []
+        bodies: 0
+        total_volume: 0.0
+        force_fail_ok: false
+    })
+}
+
+priv fn mock_exec_impl(state: view Shared<Mutex<MockState>>, cmd_id: str, params_json: str) -> str fails { ScriptError } {
+    let params: ScriptVal = from_json(params_json)?
+    let out: str = state.with_mutex { mut st =>
+        st.calls.push((cmd_id.clone(), params_json.clone()))
+        if st.force_fail_ok {
+            return "{\"ok\":false,\"error\":\"forced failure\",\"bodies\":0,\"volume\":0}"
+        }
+        if cmd_id == "solid.box" {
+            let l: f64 = (params.obj_get("length") ?? .Num(0.0)).as_num() ?? 0.0
+            let w: f64 = (params.obj_get("width") ?? .Num(0.0)).as_num() ?? 0.0
+            let h: f64 = (params.obj_get("height") ?? .Num(0.0)).as_num() ?? 0.0
+            let vol: f64 = l * w * h
+            st.bodies += 1
+            st.total_volume += vol
+            let reply: ScriptVal = .Obj([
+                ("ok", .Bool(true)),
+                ("bodies", .Num(st.bodies.to_f64())),
+                ("volume", .Num(st.total_volume)),
+                ("body", .Str("Body${st.bodies}"))
+            ])
+            return to_json(reply)
+        }
+        if cmd_id == "solid.cylinder" {
+            let r: f64 = (params.obj_get("radius") ?? .Num(0.0)).as_num() ?? 0.0
+            let h: f64 = (params.obj_get("height") ?? .Num(0.0)).as_num() ?? 0.0
+            let vol: f64 = std.f64.PI * r * r * h
+            let op: str = (params.obj_get("operation") ?? .Str("new")).as_str() ?? "new"
+            if op == "cut" {
+                st.total_volume = st.total_volume - vol
+            } else {
+                st.bodies += 1
+                st.total_volume += vol
+            }
+            let reply: ScriptVal = .Obj([
+                ("ok", .Bool(true)),
+                ("bodies", .Num(st.bodies.to_f64())),
+                ("volume", .Num(st.total_volume))
+            ])
+            return to_json(reply)
+        }
+        let reply: ScriptVal = .Obj([
+            ("ok", .Bool(true)),
+            ("cmd", .Str(cmd_id.clone())),
+            ("bodies", .Num(st.bodies.to_f64())),
+            ("volume", .Num(st.total_volume))
+        ])
+        to_json(reply)
+    }
+    out
+}
+
+priv fn mock_measure_impl(state: view Shared<Mutex<MockState>>, body_opt: Option<str>) -> str {
+    state.with_mutex { mut st =>
+        let tag: str = if body_opt is .Some(b) { b.clone() } else { "*" }
+        st.calls.push(("measure", tag.clone()))
+        let reply: ScriptVal = .Obj([
+            ("ok", .Bool(true)),
+            ("body", .Str(move tag)),
+            ("bodies", .Num(st.bodies.to_f64())),
+            ("volume", .Num(st.total_volume))
+        ])
+        to_json(reply)
+    }
+}
+
+priv layer CommandDispatch.Mock(move state: Shared<Mutex<MockState>>): CommandDispatch {
+    fn exec(cmd_id: str, params_json: str) -> str fails { ScriptError } {
+        mock_exec_impl(state, cmd_id, params_json)?
+    }
+    fn measure(body_opt: Option<str>) -> str fails { ScriptError } {
+        mock_measure_impl(state, body_opt)
+    }
+}
+
+priv fn run_mock(source: str) -> ScriptResult fails { ScriptError } {
+    let st: Shared<Mutex<MockState>> = new_mock_state()
+    provide { CommandDispatch.Mock(move st) } {
+        run(source, ScriptLimits.default())?
+    }
+}
+
+priv fn run_mock_with_limits(source: str, limits: ScriptLimits) -> ScriptResult fails { ScriptError } {
+    let st: Shared<Mutex<MockState>> = new_mock_state()
+    provide { CommandDispatch.Mock(move st) } {
+        run(source, limits)?
+    }
+}
+
+test "value helpers and json roundtrip" {
+    assert !ScriptVal.Null.is_truthy()
+    assert !ScriptVal.Bool(false).is_truthy()
+    assert ScriptVal.Bool(true).is_truthy()
+    assert !ScriptVal.Num(0.0).is_truthy()
+    assert !ScriptVal.Num(std.f64.NAN).is_truthy()
+    assert ScriptVal.Num(-1.5).is_truthy()
+    assert !ScriptVal.Str("").is_truthy()
+    assert ScriptVal.Str("ok").is_truthy()
+    assert ScriptVal.Arr([]).is_truthy()
+    assert ScriptVal.Obj([]).is_truthy()
+
+    assert ScriptVal.Num(42.5).as_num() == .Some(42.5)
+    assert ScriptVal.Str("hi").as_num() == .None
+    assert ScriptVal.Str("cad").as_str() == .Some("cad")
+    assert ScriptVal.Bool(true).as_bool() == .Some(true)
+
+    let obj: ScriptVal = .Obj([])
+    obj.obj_set("width", .Num(40.0))
+    obj.obj_set("name", .Str("plate"))
+    obj.obj_set("width", .Num(50.0))
+    assert (obj.obj_get("width") ?? .Null).as_num() == .Some(50.0)
+    assert (obj.obj_get("name") ?? .Null).as_str() == .Some("plate")
+    assert obj.obj_get("missing").is_none()
+
+    let encoded: str = to_json(obj)
+    assert encoded == "{\"width\":50,\"name\":\"plate\"}"
+    let decoded: ScriptVal = from_json(encoded)?
+    assert val_strict_eq(obj, decoded)
+
+    // Non-finite numbers serialize as JSON null.
+    assert to_json(.Num(std.f64.NAN)) == "null"
+    assert to_json(.Num(std.f64.INFINITY)) == "null"
+
+    // Invalid JSON fails cleanly.
+    assert (try from_json("")).is_err()
+    assert (try from_json("{\"a\":1} trailing")).is_err()
+    assert (try from_json("{bad}")).is_err()
+}
+
+test "typescript annotations comments and operators" {
+    let src: str = """
+        // Single-line comment
+        /* Multi-line
+           block comment */
+        type Dim = number | null;
+        interface PlateSpec {
+            length: number;
+            width: number;
+        }
+        export const scale: number = 2;
+        let a: number = 3 + 4 * 5;
+        let p: number = 2 ** 3 ** 2;
+        let negp: number = -2 ** 2;
+        let inv: number = 2 ** -3;
+        let t: string = typeof "hello";
+        let bits: number = (~5) + ((1 << 4) | 3) + (32 >> 2);
+        let inc: number = 10;
+        let post: number = inc++;
+        let pre: number = ++inc;
+        let cond: number = (a === 23 && scale !== 3) ? (null ?? 7) : 0;
+        let cast_val: number = (a as number) + scale;
+        let meta: Record<string, Array<number>> = { nums: [1, 2] };
+        ({ a, p, negp, inv, t, bits, post, pre, inc, cond, cast_val, first: meta.nums[0] })
+    """
+    let res: ScriptResult = run_mock(src)?
+    assert (res.value.obj_get("a") ?? .Null).as_num() == .Some(23.0)
+    assert (res.value.obj_get("p") ?? .Null).as_num() == .Some(512.0)
+    assert (res.value.obj_get("negp") ?? .Null).as_num() == .Some(-4.0)
+    assert (res.value.obj_get("inv") ?? .Null).as_num() == .Some(0.125)
+    assert (res.value.obj_get("t") ?? .Null).as_str() == .Some("string")
+    assert (res.value.obj_get("bits") ?? .Null).as_num() == .Some(21.0)
+    assert (res.value.obj_get("post") ?? .Null).as_num() == .Some(10.0)
+    assert (res.value.obj_get("pre") ?? .Null).as_num() == .Some(12.0)
+    assert (res.value.obj_get("inc") ?? .Null).as_num() == .Some(12.0)
+    assert (res.value.obj_get("cond") ?? .Null).as_num() == .Some(7.0)
+    assert (res.value.obj_get("cast_val") ?? .Null).as_num() == .Some(25.0)
+    assert (res.value.obj_get("first") ?? .Null).as_num() == .Some(1.0)
+}
+
+test "control flow loops break continue and return" {
+    let src: str = """
+        let sum = 0;
+        for (let i: number = 0; i < 10; i++) {
+            if (i % 2 === 0) continue;
+            if (i > 7) break;
+            sum += i;
+        }
+        let w = 0;
+        let k = 4;
+        while (k > 0) {
+            w += k;
+            k--;
+        }
+        const items: number[] = [10, 20, 30];
+        let total = 0;
+        for (const x of items) {
+            total += x;
+        }
+        let grade = "";
+        if (total < 50) {
+            grade = "low";
+        } else if (total === 60) {
+            grade = "exact";
+        } else {
+            grade = "high";
+        }
+        return { sum, w, total, grade };
+    """
+    let res: ScriptResult = run_mock(src)?
+    assert (res.value.obj_get("sum") ?? .Null).as_num() == .Some(16.0)
+    assert (res.value.obj_get("w") ?? .Null).as_num() == .Some(10.0)
+    assert (res.value.obj_get("total") ?? .Null).as_num() == .Some(60.0)
+    assert (res.value.obj_get("grade") ?? .Null).as_str() == .Some("exact")
+}
+
+test "functions recursion hoisting and lexical closures" {
+    let src: str = """
+        // Hoisted call before declaration.
+        const f10 = fib(10);
+
+        function fib(n: number): number {
+            if (n <= 1) return n;
+            return fib(n - 1) + fib(n - 2);
+        }
+
+        function withDefault(a: number, b: number = 5): number {
+            return a + b;
+        }
+
+        function runOuter(base: number): number {
+            let acc = base;
+            function addToAcc(delta: number): void {
+                acc += delta;
+            }
+            addToAcc(3);
+            addToAcc(7);
+            return acc;
+        }
+
+        const scale = (x: number): number => x * 3;
+        const nums = [1, 2, 3, 4, 5];
+        const offset = 10;
+        const mapped = nums.map(x => scale(x) + offset);
+        const evens = nums.filter(x => x % 2 === 0);
+        const sumAll = nums.reduce((a, b) => a + b, 0);
+
+        ({
+            f10,
+            def1: withDefault(4),
+            def2: withDefault(4, 9),
+            outer: runOuter(100),
+            mapped,
+            evens,
+            sumAll
+        })
+    """
+    let res: ScriptResult = run_mock(src)?
+    assert (res.value.obj_get("f10") ?? .Null).as_num() == .Some(55.0)
+    assert (res.value.obj_get("def1") ?? .Null).as_num() == .Some(9.0)
+    assert (res.value.obj_get("def2") ?? .Null).as_num() == .Some(13.0)
+    assert (res.value.obj_get("outer") ?? .Null).as_num() == .Some(110.0)
+    assert to_json(res.value.obj_get("mapped") ?? .Null) == "[13,16,19,22,25]"
+    assert to_json(res.value.obj_get("evens") ?? .Null) == "[2,4]"
+    assert (res.value.obj_get("sumAll") ?? .Null).as_num() == .Some(15.0)
+}
+
+test "arrays strings template literals math and builtins" {
+    let src: str = r#"
+        const arr: number[] = [1, 2];
+        const lenAfterPush = arr.push(3, 4);
+        const popped = arr.pop();
+        const sliced = arr.slice(1, 3);
+        const joined = sliced.join("-");
+        const hasTwo = arr.includes(2);
+
+        const raw = "  BloodCraft CAD  ";
+        const trimmed = raw.trim();
+        const lower = trimmed.toLowerCase();
+        const upper = trimmed.toUpperCase();
+        const starts = lower.startsWith("blood");
+        const ends = upper.endsWith("CAD");
+        const inc = trimmed.includes("Craft");
+        const sub = trimmed.slice(0, 5);
+
+        const w = 40;
+        const h = 30;
+        const label = `plate ${w}x${h} area=${w * h} nested=${`ok:${1 + 1}`}`;
+
+        const trig = Math.round(Math.sin(Math.PI / 2) * 1000) / 1000;
+        const hyp = Math.hypot(3, 4);
+        const mn = Math.min(9, -2, 4);
+        const mx = Math.max(9, -2, 4);
+        const cb = Math.cbrt(27);
+        const lg = Math.round(Math.log(Math.E) * 1000) / 1000;
+
+        const obj = { "a-b": 1, c: 2 };
+        obj.d = 3;
+        const keys = Object.keys(obj);
+        const parsed = JSON.parse(JSON.stringify({ x: [1, true, null] }));
+        const isArr = Array.isArray(parsed.x);
+
+        console.log("label:", label);
+        print("hyp", hyp);
+        assert(hyp === 5, "3-4-5 triangle");
+
+        ({
+            lenAfterPush, popped, joined, hasTwo,
+            trimmed, lower, upper, starts, ends, inc, sub, slen: trimmed.length,
+            label, trig, hyp, mn, mx, cb, lg,
+            numConv: Number(" 12.5 "), strConv: String(99), boolConv: Boolean(0),
+            keys, isArr
+        })
+    "#
+    let res: ScriptResult = run_mock(src)?
+    assert (res.value.obj_get("lenAfterPush") ?? .Null).as_num() == .Some(4.0)
+    assert (res.value.obj_get("popped") ?? .Null).as_num() == .Some(4.0)
+    assert (res.value.obj_get("joined") ?? .Null).as_str() == .Some("2-3")
+    assert (res.value.obj_get("hasTwo") ?? .Null).as_bool() == .Some(true)
+    assert (res.value.obj_get("trimmed") ?? .Null).as_str() == .Some("BloodCraft CAD")
+    assert (res.value.obj_get("lower") ?? .Null).as_str() == .Some("bloodcraft cad")
+    assert (res.value.obj_get("upper") ?? .Null).as_str() == .Some("BLOODCRAFT CAD")
+    assert (res.value.obj_get("starts") ?? .Null).as_bool() == .Some(true)
+    assert (res.value.obj_get("ends") ?? .Null).as_bool() == .Some(true)
+    assert (res.value.obj_get("inc") ?? .Null).as_bool() == .Some(true)
+    assert (res.value.obj_get("sub") ?? .Null).as_str() == .Some("Blood")
+    assert (res.value.obj_get("slen") ?? .Null).as_num() == .Some(14.0)
+    assert (res.value.obj_get("label") ?? .Null).as_str() == .Some("plate 40x30 area=1200 nested=ok:2")
+    assert (res.value.obj_get("trig") ?? .Null).as_num() == .Some(1.0)
+    assert (res.value.obj_get("hyp") ?? .Null).as_num() == .Some(5.0)
+    assert (res.value.obj_get("mn") ?? .Null).as_num() == .Some(-2.0)
+    assert (res.value.obj_get("mx") ?? .Null).as_num() == .Some(9.0)
+    assert (res.value.obj_get("cb") ?? .Null).as_num() == .Some(3.0)
+    assert (res.value.obj_get("lg") ?? .Null).as_num() == .Some(1.0)
+    assert (res.value.obj_get("numConv") ?? .Null).as_num() == .Some(12.5)
+    assert (res.value.obj_get("strConv") ?? .Null).as_str() == .Some("99")
+    assert (res.value.obj_get("boolConv") ?? .Null).as_bool() == .Some(false)
+    assert to_json(res.value.obj_get("keys") ?? .Null) == "[\"a-b\",\"c\",\"d\"]"
+    assert (res.value.obj_get("isArr") ?? .Null).as_bool() == .Some(true)
+    assert res.logs.len() == 2
+    assert res.logs[0] == "label: plate 40x30 area=1200 nested=ok:2"
+    assert res.logs[1] == "hyp 5"
+}
+
+test "cad command dispatch recording and parametric bolt plate" {
+    let st: Shared<Mutex<MockState>> = new_mock_state()
+    let st_reader: Shared<Mutex<MockState>> = st.share()
+    defer Shared.release_mutex(move st_reader)
+
+    let src: str = """
+        const L: number = 40;
+        const W: number = 30;
+        const H: number = 10;
+        const base = solid.box(
+            { length: L, width: W, height: H },
+            { expect: { ok: true, bodies: 1, volume: { approx: 12000, tol: 1e-3, min: 11999, max: 12001 } } }
+        );
+        const holeR: number = 2;
+        const boltRing: number = 10;
+        for (let i = 0; i < 4; i++) {
+            const ang = i * (Math.TAU / 4);
+            solid.cylinder({
+                radius: holeR,
+                height: H,
+                base: [boltRing * Math.cos(ang), boltRing * Math.sin(ang), 0],
+                operation: "cut"
+            }, { expect: { ok: true, bodies: 1 } });
+        }
+        sketch.line({ points: [[0, 0], [10, 0], [0, 10]], closed: true });
+        sketch.constraint.fix({ entity: "L1" });
+        call("solid.fillet", { radius: 1.5 }, { expect: { ok: true } });
+        const m = measure("Body1");
+        ({ body: base.body, vol: m.volume, bodies: m.bodies })
+    """
+
+    let res: ScriptResult = provide { CommandDispatch.Mock(move st) } {
+        run(src, ScriptLimits.default())?
+    }
+
+    assert res.commands_run == 9
+    assert (res.value.obj_get("body") ?? .Null).as_str() == .Some("Body1")
+    assert (res.value.obj_get("bodies") ?? .Null).as_num() == .Some(1.0)
+    let expected_vol: f64 = 12000.0 - 4.0 * (std.f64.PI * 4.0 * 10.0)
+    let got_vol: f64 = (res.value.obj_get("vol") ?? .Null).as_num() ?? 0.0
+    assert std.f64.abs(got_vol - expected_vol) < 1e-6
+
+    let recorded_cmds: Vec<str> = st_reader.with_mutex { mut s =>
+        let names: Vec<str> = []
+        for i in 0..s.calls.len() {
+            names.push(s.calls[i].0.clone())
+        }
+        names
+    }
+    assert recorded_cmds.len() == 9
+    assert recorded_cmds[0] == "solid.box"
+    assert recorded_cmds[5] == "sketch.line"
+    assert recorded_cmds[6] == "sketch.constraint.fix"
+    assert recorded_cmds[7] == "solid.fillet"
+    assert recorded_cmds[8] == "measure"
+}
+
+test "expect failures report exact script line numbers" {
+    // Line 3 triggers expect.bodies mismatch.
+    let src_bodies: str = "const x = 1;\nconst y = 2;\nsolid.box({ length: 10, width: 10, height: 10 }, { expect: { bodies: 2 } });\n"
+    let r1: Result<ScriptResult, ScriptError> = try run_mock(src_bodies)
+    match r1 {
+        .Err(e) => {
+            assert e.line == 3
+            assert e.message.contains("expect.bodies failed")
+        }
+        .Ok(_) => assert false
+    }
+
+    // Line 4 triggers expect.volume.approx mismatch.
+    let src_vol: str = "// line 1\n// line 2\nconst h = 10;\nsolid.box({ length: 10, width: 10, height: h }, { expect: { volume: { approx: 999, tol: 0.5 } } });\n"
+    let r2: Result<ScriptResult, ScriptError> = try run_mock(src_vol)
+    match r2 {
+        .Err(e) => {
+            assert e.line == 4
+            assert e.message.contains("expect.volume.approx failed")
+        }
+        .Ok(_) => assert false
+    }
+
+    // Line 2 triggers expect.ok mismatch when command reports ok: false.
+    let st: Shared<Mutex<MockState>> = new_mock_state()
+    st.with_mutex { mut s => s.force_fail_ok = true }
+    let src_ok: str = "const a = 1;\nsolid.box({ length: 5, width: 5, height: 5 }, { expect: { ok: true } });\n"
+    let r3: Result<ScriptResult, ScriptError> = try {
+        provide { CommandDispatch.Mock(move st) } {
+            run(src_ok, ScriptLimits.default())?
+        }
+    }
+    match r3 {
+        .Err(e) => {
+            assert e.line == 2
+            assert e.message.contains("expect.ok failed")
+        }
+        .Ok(_) => assert false
+    }
+}
+
+test "sandbox traps step depth and command limits" {
+    // Infinite loop trapped by max_steps with exact line number.
+    let inf_loop: str = "let i = 0;\nwhile (true) {\n  i++;\n}\n"
+    let lim_steps: ScriptLimits = ScriptLimits { max_steps: 200, max_call_depth: 64, max_commands: 100 }
+    let r_step: Result<ScriptResult, ScriptError> = try run_mock_with_limits(inf_loop, lim_steps)
+    match r_step {
+        .Err(e) => {
+            assert e.line >= 2 && e.line <= 3
+            assert e.message.contains("step limit")
+        }
+        .Ok(_) => assert false
+    }
+
+    // Infinite recursion trapped by max_call_depth.
+    let inf_rec: str = "function boom(n: number): number {\n  return boom(n + 1);\n}\nboom(0);\n"
+    let lim_depth: ScriptLimits = ScriptLimits { max_steps: 50_000, max_call_depth: 12, max_commands: 100 }
+    let r_depth: Result<ScriptResult, ScriptError> = try run_mock_with_limits(inf_rec, lim_depth)
+    match r_depth {
+        .Err(e) => {
+            assert e.line == 2
+            assert e.message.contains("call depth")
+        }
+        .Ok(_) => assert false
+    }
+
+    // Command flood trapped by max_commands.
+    let cmd_flood: str = "for (let i = 0; i < 20; i++) {\n  solid.box({ length: 1, width: 1, height: 1 });\n}\n"
+    let lim_cmds: ScriptLimits = ScriptLimits { max_steps: 50_000, max_call_depth: 64, max_commands: 5 }
+    let r_cmd: Result<ScriptResult, ScriptError> = try run_mock_with_limits(cmd_flood, lim_cmds)
+    match r_cmd {
+        .Err(e) => {
+            assert e.line == 2
+            assert e.message.contains("command limit")
+        }
+        .Ok(_) => assert false
+    }
+}
+
+test "hostile and malformed scripts fail cleanly" {
+    // Unterminated literals & comments.
+    assert (try run_mock("let s = \"unterminated")).is_err()
+    assert (try run_mock("/* unterminated comment")).is_err()
+    assert (try run_mock(r#"let t = `unterminated ${1 + 2"#)).is_err()
+
+    // Invalid syntax and assignment targets.
+    assert (try run_mock("1 = 2;")).is_err()
+    assert (try run_mock("const x = 1; x = 2;")).is_err()
+    assert (try run_mock("function f( { return 1; }")).is_err()
+    assert (try run_mock("break;")).is_err()
+    assert (try run_mock("JSON.parse(\"not json\")")).is_err()
+
+    // Deeply nested parentheses rejected cleanly without stack overflow.
+    let deep: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0..200 { deep.push_byte('(') }
+    deep.push_byte('1')
+    for _ in 0..200 { deep.push_byte(')') }
+    let deep_src: str = deep.to_str() ?? ""
+    let r_deep: Result<ScriptResult, ScriptError> = try run_mock(deep_src)
+    match r_deep {
+        .Err(e) => assert e.message.contains("nesting depth")
+        .Ok(_) => assert false
+    }
+
+    // Hostile huge sparse array write rejected cleanly without OOM.
+    assert (try run_mock("let a = []; a[1000000000] = 1;")).is_err()
+
+    // Assert failure reports exact line number.
+    let r_assert: Result<ScriptResult, ScriptError> = try run_mock("let a = 1;\nassert(a === 2, \"bad a\");\n")
+    match r_assert {
+        .Err(e) => {
+            assert e.line == 2
+            assert e.message == "bad a"
+        }
+        .Ok(_) => assert false
+    }
+}
+
+test "nested mutations math functions numeric and escape literals" {
+    let src: str = r#"
+        const nested = { count: 10, items: [2, 4, 6] };
+        nested.count += 5;
+        nested.items[1] *= 3;
+        nested.items[0]++;
+        nested.items.push(9);
+        nested["extra"] = 100;
+        nested["extra"] -= 25;
+
+        const sci = 1.5e2 + 5e-1;
+        const hex = 0xff;
+        const bin = 0b1010;
+        const oct = 0o77;
+        const esc = 'A\t\x42\u0043\u{44}';
+
+        const m_cos = Math.round(Math.cos(0) * 1000) / 1000;
+        const m_tan = Math.round(Math.tan(0) * 1000) / 1000;
+        const m_asin = Math.round(Math.asin(1) * 1000) / 1000;
+        const m_acos = Math.round(Math.acos(1) * 1000) / 1000;
+        const m_atan = Math.round(Math.atan(1) * 1000) / 1000;
+        const m_atan2 = Math.round(Math.atan2(1, 1) * 1000) / 1000;
+        const m_sqrt = Math.sqrt(81);
+        const m_abs = Math.abs(-7.5);
+        const m_floor = Math.floor(3.9);
+        const m_ceil = Math.ceil(3.1);
+        const m_pow = Math.pow(2, 10);
+        const m_exp = Math.round(Math.exp(0) * 1000) / 1000;
+        const m_tau = Math.abs(Math.TAU - 2 * Math.PI) < 1e-12;
+
+        ({
+            count: nested.count,
+            items: nested.items,
+            extra: nested.extra,
+            sci, hex, bin, oct, esc,
+            m_cos, m_tan, m_asin, m_acos, m_atan, m_atan2,
+            m_sqrt, m_abs, m_floor, m_ceil, m_pow, m_exp, m_tau
+        })
+    "#
+    let res: ScriptResult = run_mock(src)?
+    assert (res.value.obj_get("count") ?? .Null).as_num() == .Some(15.0)
+    assert to_json(res.value.obj_get("items") ?? .Null) == "[3,12,6,9]"
+    assert (res.value.obj_get("extra") ?? .Null).as_num() == .Some(75.0)
+    assert (res.value.obj_get("sci") ?? .Null).as_num() == .Some(150.5)
+    assert (res.value.obj_get("hex") ?? .Null).as_num() == .Some(255.0)
+    assert (res.value.obj_get("bin") ?? .Null).as_num() == .Some(10.0)
+    assert (res.value.obj_get("oct") ?? .Null).as_num() == .Some(63.0)
+    assert (res.value.obj_get("esc") ?? .Null).as_str() == .Some("A\tBCD")
+    assert (res.value.obj_get("m_cos") ?? .Null).as_num() == .Some(1.0)
+    assert (res.value.obj_get("m_tan") ?? .Null).as_num() == .Some(0.0)
+    assert (res.value.obj_get("m_asin") ?? .Null).as_num() == .Some(1.571)
+    assert (res.value.obj_get("m_acos") ?? .Null).as_num() == .Some(0.0)
+    assert (res.value.obj_get("m_atan") ?? .Null).as_num() == .Some(0.785)
+    assert (res.value.obj_get("m_atan2") ?? .Null).as_num() == .Some(0.785)
+    assert (res.value.obj_get("m_sqrt") ?? .Null).as_num() == .Some(9.0)
+    assert (res.value.obj_get("m_abs") ?? .Null).as_num() == .Some(7.5)
+    assert (res.value.obj_get("m_floor") ?? .Null).as_num() == .Some(3.0)
+    assert (res.value.obj_get("m_ceil") ?? .Null).as_num() == .Some(4.0)
+    assert (res.value.obj_get("m_pow") ?? .Null).as_num() == .Some(1024.0)
+    assert (res.value.obj_get("m_exp") ?? .Null).as_num() == .Some(1.0)
+    assert (res.value.obj_get("m_tau") ?? .Null).as_bool() == .Some(true)
+}
+
+test "expect volume min and max failures report exact lines" {
+    let src_min: str = "const s = 10;\nsolid.box({ length: s, width: s, height: s }, { expect: { volume: { min: 1500 } } });\n"
+    let r_min: Result<ScriptResult, ScriptError> = try run_mock(src_min)
+    match r_min {
+        .Err(e) => {
+            assert e.line == 2
+            assert e.message.contains("expect.volume.min failed")
+        }
+        .Ok(_) => assert false
+    }
+
+    let src_max: str = "\n\nsolid.box({ length: 10, width: 10, height: 10 }, { expect: { volume: { max: 500 } } });\n"
+    let r_max: Result<ScriptResult, ScriptError> = try run_mock(src_max)
+    match r_max {
+        .Err(e) => {
+            assert e.line == 3
+            assert e.message.contains("expect.volume.max failed")
+        }
+        .Ok(_) => assert false
+    }
+}

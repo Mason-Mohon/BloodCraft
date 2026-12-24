@@ -1,0 +1,342 @@
+namespace bc_standards
+
+// Reference geometry uses mm, dimensionless profile shift and degrees.
+// External profiles start with a tooth centred on +X and close CCW.
+// The bore is a separate cut. Invalid or excessive sampling returns [].
+
+priv fn polar(radius: f64, angle: f64) -> (f64, f64) {
+    (radius * std.f64.cos(angle), radius * std.f64.sin(angle))
+}
+
+/// Backlash removes this much circular tooth thickness on the pitch circle.
+@derive(Copy, Eq, Show)
+pub struct SpurGearParams {
+    pub module_mm: f64,
+    pub teeth: u64,
+    pub pressure_angle_deg: f64 = 20.0,
+    pub profile_shift: f64 = 0.0,
+    pub backlash_mm: f64 = 0.0,
+    pub bore_dia_mm: f64 = 0.0,
+}
+
+/// Addendum and dedendum are radial heights. The corresponding diameters
+/// are tip and root respectively. All dimensions are for an external tooth.
+@derive(Copy, Eq, Show)
+pub struct GearDimensions {
+    pub pitch_dia_mm: f64,
+    pub base_dia_mm: f64,
+    pub tip_dia_mm: f64,
+    pub root_dia_mm: f64,
+    pub addendum_mm: f64,
+    pub dedendum_mm: f64,
+    pub circular_pitch_mm: f64,
+    pub tooth_thickness_mm: f64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct GearMesh {
+    pub center_distance_mm: f64,
+    pub working_pressure_angle_deg: f64,
+    pub contact_ratio: f64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum SplineStandard { Din5480, AnsiB921 }
+
+/// Basic 30 degree side-fit shaft. For ANSI P/2P use module = 25.4/P.
+/// For DIN reference diameter dB use shift = (dB/module - teeth - 1.1)/2.
+@derive(Copy, Eq, Show)
+pub struct SplineParams {
+    pub standard: SplineStandard,
+    pub module_mm: f64,
+    pub teeth: u64,
+    pub profile_shift: f64 = 0.0,
+    pub backlash_mm: f64 = 0.0,
+}
+
+priv fn radians(degrees: f64) -> f64 {
+    degrees * (std.f64.PI / 180.0)
+}
+
+/// Involute function of the pressure angle, in radians.
+pub fn involute(angle_rad: f64) -> f64 {
+    std.f64.tan(angle_rad) - angle_rad
+}
+
+priv fn dimensions(p: SpurGearParams, add: f64, ded: f64) -> Option<GearDimensions> {
+    let m = p.module_mm
+    if !(m > 0.0 && m <= 1000.0 && p.teeth >= 3 && p.teeth <= 100000 &&
+        p.pressure_angle_deg > 1.0 && p.pressure_angle_deg <= 50.0 &&
+        p.backlash_mm >= 0.0 && p.bore_dia_mm >= 0.0) { return .None }
+    let a = radians(p.pressure_angle_deg)
+    let d = m * p.teeth.to_f64()
+    let base = d * std.f64.cos(a)
+    let ha = m * (add + p.profile_shift)
+    let hf = m * (ded - p.profile_shift)
+    let tip = d + 2.0 * ha
+    let root = d - 2.0 * hf
+    let pitch = std.f64.PI * m
+    let width = pitch * 0.5 + 2.0 * p.profile_shift * m * std.f64.tan(a) - p.backlash_mm
+    if !(ha > 0.0 && hf > 0.0 && root > p.bore_dia_mm && width > 0.0 && width < pitch && base > 0.0) { return .None }
+    if !(width / d + involute(a) > involute(std.f64.acos(base / tip))) { return .None }
+    .Some(GearDimensions {
+        pitch_dia_mm: d, base_dia_mm: base, tip_dia_mm: tip, root_dia_mm: root,
+        addendum_mm: ha, dedendum_mm: hf, circular_pitch_mm: pitch, tooth_thickness_mm: width,
+    })
+}
+
+/// Full-depth rack with 0.25 module radial clearance.
+pub fn spur_gear_dimensions(p: SpurGearParams) -> Option<GearDimensions> {
+    dimensions(p, 1.0, 1.25)
+}
+
+priv fn spline_gear(p: SplineParams) -> SpurGearParams {
+    SpurGearParams {
+        module_mm: p.module_mm, teeth: p.teeth, pressure_angle_deg: 30.0,
+        profile_shift: p.profile_shift, backlash_mm: p.backlash_mm,
+    }
+}
+
+/// DIN 5480 hobbed shaft or ANSI B92.1 flat-root shaft at basic size.
+pub fn spline_dimensions(p: SplineParams) -> Option<GearDimensions> {
+    let gear = spline_gear(p)
+    match p.standard {
+        .Din5480 => dimensions(gear, 0.45, 0.65),
+        .AnsiB921 => {
+            if p.profile_shift != 0.0 { return .None }
+            let depth = if p.module_mm <= 25.4 / 16.0 { 0.6 } else { 0.675 }
+            dimensions(gear, 0.5, depth)
+        },
+    }
+}
+
+// The operating angle solves inv(aw) = inv(a) + 2 tan(a) sum(x)/sum(z).
+// Backlash is tooth thinning at this spacing, not additional centre distance.
+priv fn operating_angle(a: f64, shift: f64, teeth: f64) -> Option<f64> {
+    if shift == 0.0 { return .Some(a) }
+    let target = involute(a) + 2.0 * std.f64.tan(a) * shift / teeth
+    if target <= 0.0 { return .None }
+    let lo = 0.0
+    let hi = std.f64.HALF_PI
+    for _ in 0..60 {
+        let mid = (lo + hi) / 2.0
+        if involute(mid) > target { hi = mid } else { lo = mid }
+    }
+    .Some(0.5 * (lo + hi))
+}
+
+/// Theoretical transverse contact ratio for compatible external gears.
+/// This uses the tip and base circles, before trimming by cutter undercut.
+pub fn spur_gear_mesh(a: SpurGearParams, b: SpurGearParams) -> Option<GearMesh> {
+    if a.module_mm != b.module_mm || a.pressure_angle_deg != b.pressure_angle_deg { return .None }
+    let .Some(g) = spur_gear_dimensions(a) else { return .None }
+    let .Some(h) = spur_gear_dimensions(b) else { return .None }
+    let alpha = radians(a.pressure_angle_deg)
+    let .Some(aw) = operating_angle(alpha, a.profile_shift + b.profile_shift, (a.teeth + b.teeth).to_f64()) else { return .None }
+    let center = 0.5 * (g.base_dia_mm + h.base_dia_mm) / std.f64.cos(aw)
+    let reach1 = std.f64.sqrt(g.tip_dia_mm * g.tip_dia_mm - g.base_dia_mm * g.base_dia_mm)
+    let reach2 = std.f64.sqrt(h.tip_dia_mm * h.tip_dia_mm - h.base_dia_mm * h.base_dia_mm)
+    let path = (reach1 + reach2) * 0.5 - center * std.f64.sin(aw)
+    if !(path > 0.0 && 2.0 * center > std.f64.max(g.tip_dia_mm + h.root_dia_mm, h.tip_dia_mm + g.root_dia_mm)) { return .None }
+    .Some(GearMesh {
+        center_distance_mm: center, working_pressure_angle_deg: aw * 180.0 / std.f64.PI,
+        contact_ratio: path / (g.circular_pitch_mm * std.f64.cos(alpha)),
+    })
+}
+
+// One rounded rack corner. The centre (u,v) rolls along the pitch line.
+// The envelope normal passes through the instantaneous pitch point.
+@derive(Copy)
+priv struct Cutter {
+    priv pitch: f64,
+    priv u: f64,
+    priv v: f64,
+    priv rho: f64,
+}
+
+priv fn fillet_point(c: Cutter, roll: f64) -> (f64, f64) {
+    let w = c.pitch * roll - c.u
+    let scale = 1.0 + c.rho / std.f64.hypot(w, c.v)
+    let x = c.pitch + c.v * scale
+    let y = -w * scale
+    let co = std.f64.cos(roll)
+    let si = std.f64.sin(roll)
+    (x * co - y * si, x * si + y * co)
+}
+
+// For small tooth counts the trochoid intersects the useful branch of
+// the involute before reaching its tangent on the returning branch.
+priv fn undercut_join(c: Cutter, end: f64, rb: f64, half: f64) -> f64 {
+    let lo = c.u / c.pitch
+    let hi = end
+    for _ in 0..64 {
+        let mid = (lo + hi) * 0.5
+        let (x, y) = fillet_point(c, mid)
+        let r = std.f64.hypot(x, y)
+        if r >= rb && std.f64.atan2(y, x) >= half - involute(std.f64.acos(rb / r)) {
+            hi = mid
+        } else {
+            lo = mid
+        }
+    }
+    hi
+}
+
+// Rotate one pitch of points about the shaft. Copy the first point
+// exactly at closure to avoid a tiny seam at 2 pi.
+priv fn repeat_pitch(points: Vec<(f64, f64)>, teeth: u64) -> Vec<(f64, f64)> {
+    if points.len() == 0 || teeth == 0 || points.len() > 1000000 / teeth { return [] }
+    let all = Vec.with_capacity<(f64, f64)>(points.len() * teeth + 1)
+    for i in 0..teeth {
+        let angle = std.f64.TAU * i.to_f64() / teeth.to_f64()
+        let c = std.f64.cos(angle)
+        let s = std.f64.sin(angle)
+        for pt in points {
+            let (x, y) = pt
+            all.push((x * c - y * s, x * s + y * c))
+        }
+    }
+    let first = all[0]
+    all.push(first)
+    all
+}
+
+priv fn external_profile(g: GearDimensions, p: SpurGearParams, n: u64, tool_radius: f64) -> Vec<(f64, f64)> {
+    if n < 2 || n > 4096 || 6 * n * p.teeth > 1000000 { return [] }
+    let r = 0.5 * g.pitch_dia_mm
+    let rb = 0.5 * g.base_dia_mm
+    let ra = 0.5 * g.tip_dia_mm
+    let rf = 0.5 * g.root_dia_mm
+    let step = std.f64.TAU / p.teeth.to_f64()
+    let alpha = radians(p.pressure_angle_deg)
+    let si = std.f64.sin(alpha)
+    let co = std.f64.cos(alpha)
+    let half = g.tooth_thickness_mm / g.pitch_dia_mm + involute(alpha)
+    // Steeper pressure angles reduce the room left between neighbouring
+    // cutters. Limit the round so the rack still has a positive tip land.
+    let room = 0.5 * (g.circular_pitch_mm - g.tooth_thickness_mm) * co - g.dedendum_mm * si
+    if room <= 0.0 { return [] }
+    let max_radius = std.f64.min(0.99 * room / (1.0 - si), g.dedendum_mm * 0.8)
+    let rho = std.f64.min(tool_radius * p.module_mm, max_radius)
+    let v = rho - g.dedendum_mm
+    let u = 0.5 * g.tooth_thickness_mm + (rho - v * si) / co
+    let c = Cutter { pitch: r, u, v, rho }
+    let root_angle = u / r
+    if !(root_angle < 0.5 * step) { return [] }
+    let join = (u - v * co / si) / r
+    if v - rho * si < -r * si * si { join = undercut_join(c, join, rb, half) }
+    let (jx, jy) = fillet_point(c, join)
+    let start = std.f64.hypot(jx, jy)
+    if !(start >= rb * (1.0 - 0.000000000001) && start < ra) { return [] }
+    let t0 = std.f64.sqrt(std.f64.max(0.0, start * start - rb * rb)) / rb
+    let t1 = std.f64.sqrt(ra * ra - rb * rb) / rb
+    let tip_angle = half - (t1 - std.f64.atan(t1))
+    if !(tip_angle > 0.0 && std.f64.abs(std.f64.atan2(jy, jx) - (half - t0 + std.f64.atan(t0))) < 0.00000001) { return [] }
+
+    let side = Vec.with_capacity<(f64, f64)>(2 * n)
+    let count = n.to_f64()
+    for i in 0..n {
+        let pt = fillet_point(c, root_angle + (join - root_angle) * i.to_f64() / count)
+        let (x, y) = pt
+        if !(y > 0.0 && std.f64.atan2(y, x) < step * 0.5) { return [] }
+        side.push(pt)
+    }
+    // t is the unwound tangent length divided by base radius.
+    for i in 0..n {
+        let t = t0 + (t1 - t0) * i.to_f64() / (count - 1.0)
+        side.push(polar(rb * std.f64.sqrt(1.0 + t * t), half - t + std.f64.atan(t)))
+    }
+    let tooth = Vec.with_capacity<(f64, f64)>(6 * n)
+    for pt in side {
+        let (x, y) = pt
+        tooth.push((x, -y))
+    }
+    for i in 1..n {
+        tooth.push(polar(ra, tip_angle * (2.0 * i.to_f64() / count - 1.0)))
+    }
+    for i in 0..side.len() { tooth.push(side[side.len() - i - 1]) }
+    for i in 1..n {
+        tooth.push(polar(rf, root_angle + (step - 2.0 * root_angle) * i.to_f64() / count))
+    }
+    repeat_pitch(tooth, p.teeth)
+}
+
+/// Samples the analytic involutes, rolling cutter roots and circular lands.
+/// Uses up to a 0.3 module rack corner and 2..4096 points per involute flank.
+pub fn generate_spur_gear_profile(p: SpurGearParams, pts_per_flank: u64) -> Vec<(f64, f64)> {
+    let .Some(g) = spur_gear_dimensions(p) else { return [] }
+    external_profile(g, p, pts_per_flank, 0.3)
+}
+
+/// Basic external splines, without fit tolerances or tooth end chamfers.
+pub fn generate_involute_spline_profile(p: SplineParams, pts_per_flank: u64) -> Vec<(f64, f64)> {
+    let .Some(g) = spline_dimensions(p) else { return [] }
+    let tool = if p.standard == .Din5480 { 0.16 } else { 0.0 }
+    external_profile(g, spline_gear(p), pts_per_flank, tool)
+}
+
+@derive(Copy, Eq, Show)
+pub enum KeywaySide { Shaft, Hub }
+
+@derive(Copy, Eq, Show)
+pub struct ParallelKey {
+    pub width_mm: f64,
+    pub height_mm: f64,
+    pub shaft_depth_mm: f64,
+    pub hub_depth_mm: f64,
+}
+
+// DIN 6885-1, shaft diameter upper limit inclusive, b, h, t1 and t2.
+priv const KEYS: [(f64, f64, f64, f64, f64); 15] = [
+    (8.0, 2.0, 2.0, 1.2, 1.0), (10.0, 3.0, 3.0, 1.8, 1.4),
+    (12.0, 4.0, 4.0, 2.5, 1.8), (17.0, 5.0, 5.0, 3.0, 2.3),
+    (22.0, 6.0, 6.0, 3.5, 2.8), (30.0, 8.0, 7.0, 4.0, 3.3),
+    (38.0, 10.0, 8.0, 5.0, 3.3), (44.0, 12.0, 8.0, 5.0, 3.3),
+    (50.0, 14.0, 9.0, 5.5, 3.8), (58.0, 16.0, 10.0, 6.0, 4.3),
+    (65.0, 18.0, 11.0, 7.0, 4.4), (75.0, 20.0, 12.0, 7.5, 4.9),
+    (85.0, 22.0, 14.0, 9.0, 5.4), (95.0, 25.0, 14.0, 9.0, 5.4),
+    (110.0, 28.0, 16.0, 10.0, 6.4),
+]
+
+pub fn parallel_key(diameter_mm: f64) -> Option<ParallelKey> {
+    if diameter_mm <= 6.0 { return .None }
+    for row in KEYS {
+        let (limit, b, h, t1, t2) = row
+        if diameter_mm <= limit {
+            return .Some(ParallelKey { width_mm: b, height_mm: h, shaft_depth_mm: t1, hub_depth_mm: t2 })
+        }
+    }
+    .None
+}
+
+/// Closed keyed shaft (CCW) or matching hub bore (CW), with the key at +X.
+pub fn generate_parallel_keyway_profile(diameter_mm: f64, side: KeywaySide, segments: u64) -> Vec<(f64, f64)> {
+    let .Some(k) = parallel_key(diameter_mm) else { return [] }
+    if segments < 8 || segments > 65536 { return [] }
+    let r = diameter_mm * 0.5
+    let b = k.width_mm * 0.5
+    let a = std.f64.asin(b / r)
+    let sign = if side == .Shaft { 1.0 } else { -1.0 }
+    let end = if side == .Shaft { r - k.shaft_depth_mm } else { r + k.hub_depth_mm }
+    let points = Vec.with_capacity<(f64, f64)>(segments + 4)
+    for i in 0..=segments {
+        points.push(polar(r, sign * (a + (std.f64.TAU - 2.0 * a) * i.to_f64() / segments.to_f64())))
+    }
+    points.push((end, -sign * b))
+    points.push((end, sign * b))
+    let first = points[0]
+    points.push(first)
+    points
+}
+
+/// Clockwise bore for the gear's separate inner loop. A solid gear has no bore.
+pub fn generate_spur_gear_bore(p: SpurGearParams, segments: u64) -> Vec<(f64, f64)> {
+    if p.bore_dia_mm <= 0.0 || segments < 3 || segments > 65536 { return [] }
+    if spur_gear_dimensions(p) is .None { return [] }
+    let points = Vec.with_capacity<(f64, f64)>(segments + 1)
+    for i in 0..segments {
+        points.push(polar(p.bore_dia_mm * 0.5, -std.f64.TAU * i.to_f64() / segments.to_f64()))
+    }
+    points.push((p.bore_dia_mm * 0.5, 0.0))
+    points
+}

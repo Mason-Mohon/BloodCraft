@@ -1,0 +1,170 @@
+/// Deterministic, escaping-safe JSON builder and RFC 4648 base64 codec for `bc_mcp_proto`.
+namespace bc_mcp_proto
+
+/// Growable JSON text buffer wrapping `std.bytes.Bytes`.
+///
+/// String literals and keys are escaped strictly per RFC 8259 using `std.json.push_str`,
+/// floats are formatted deterministically via `std.json.put_f64` (mapping NaN/Inf to `null`),
+/// and `finish` transfers the underlying UTF-8 bytes into a `str`.
+pub struct JsonBuf {
+    priv buf: std.bytes.Bytes
+}
+
+/// Creates an empty `JsonBuf`.
+pub fn JsonBuf.new() -> JsonBuf {
+    JsonBuf { buf: std.bytes.Bytes.new() }
+}
+
+/// Creates an empty `JsonBuf` with pre-allocated capacity for `cap` bytes.
+pub fn JsonBuf.with_capacity(cap: u64) -> JsonBuf {
+    JsonBuf { buf: std.bytes.Bytes.with_capacity(cap) }
+}
+
+/// Returns the current byte length written into `b`.
+pub fn JsonBuf.len(b: JsonBuf) -> u64 {
+    b.buf.len()
+}
+
+/// Returns `true` when no bytes have been written into `b`.
+pub fn JsonBuf.is_empty(b: JsonBuf) -> bool {
+    b.buf.is_empty()
+}
+
+/// Resets `b` to empty while retaining allocated buffer capacity.
+pub fn JsonBuf.clear(mut b: JsonBuf) {
+    b.buf.clear()
+}
+
+/// Appends a single ASCII byte (such as `{`, `}`, `[`, `]`, or `,`) verbatim.
+pub fn JsonBuf.push_byte(mut b: JsonBuf, ch: u8) {
+    b.buf.push_byte(ch)
+}
+
+/// Appends `s` as a quoted, RFC 8259 escaped JSON string literal.
+pub fn JsonBuf.push_str_lit(mut b: JsonBuf, s: str) {
+    std.json.push_str(mut b.buf, s)
+}
+
+/// Appends an escaped JSON object key followed by `:` (for example `"name":`).
+pub fn JsonBuf.push_key(mut b: JsonBuf, key: str) {
+    std.json.push_str(mut b.buf, key)
+    b.buf.push_byte(':')
+}
+
+/// Appends `v` as a deterministic RFC 8259 JSON number (`null` for NaN or infinities).
+pub fn JsonBuf.push_f64(mut b: JsonBuf, v: f64) {
+    let scratch: [u8; 32] = [0u8; 32]
+    let at: u64 = 0
+    std.json.put_f64(mut scratch, mut at, v)
+    let n = if at <= 32 { at } else { 32 }
+    b.buf.push_bytes(scratch[0..n])
+}
+
+/// Appends signed 64-bit integer `v` as a JSON decimal integer.
+pub fn JsonBuf.push_i64(mut b: JsonBuf, v: i64) {
+    b.buf.push_i64(v)
+}
+
+/// Appends unsigned 64-bit integer `v` as a JSON decimal integer.
+pub fn JsonBuf.push_u64(mut b: JsonBuf, v: u64) {
+    b.buf.push_u64(v)
+}
+
+/// Appends JSON boolean literal `true` or `false`.
+pub fn JsonBuf.push_bool(mut b: JsonBuf, v: bool) {
+    if v {
+        b.buf.push_str("true")
+    } else {
+        b.buf.push_str("false")
+    }
+}
+
+/// Appends the JSON literal `null`.
+pub fn JsonBuf.push_null(mut b: JsonBuf) {
+    b.buf.push_str("null")
+}
+
+/// Appends raw JSON text `raw` verbatim without escaping.
+pub fn JsonBuf.push_raw(mut b: JsonBuf, raw: str) {
+    b.buf.push_str(raw)
+}
+
+/// Appends raw bytes verbatim without escaping.
+pub fn JsonBuf.push_raw_bytes(mut b: JsonBuf, raw: [u8]) {
+    b.buf.push_bytes(raw)
+}
+
+/// Consumes `b` and returns its accumulated JSON text as an owned `str`.
+pub fn JsonBuf.finish(move b: JsonBuf) -> str {
+    b.buf.into_str_lossy()
+}
+
+/// Consumes `b` and returns its accumulated bytes as an owned `Vec<u8>`.
+pub fn JsonBuf.into_bytes(move b: JsonBuf) -> Vec<u8> {
+    b.buf.into_vec()
+}
+
+/// Encodes `bytes` into standard RFC 4648 padded base64 (for MCP image/binary blocks).
+pub fn base64_encode(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, .Standard)
+}
+
+/// Decodes strict RFC 4648 standard padded base64 text `s` into raw bytes.
+///
+/// Fails with `McpError` (`ERR_INVALID_PARAMS`) on invalid characters, bad padding,
+/// or non-zero unused trailing bits.
+pub fn base64_decode(s: str) -> Vec<u8> fails { McpError } {
+    std.enc.base64_decode_vec(s, .Standard) catch {
+        std.Malformed { at } => fail McpError.invalid_params("invalid base64 at byte $at"),
+    }
+}
+
+/// Returns `true` when `raw` contains exactly one strictly valid RFC 8259 JSON value.
+priv fn is_valid_json_value(raw: str) -> bool {
+    if raw.is_empty() {
+        return false
+    }
+    let c = std.json.Cursor.new(raw)
+    try {
+        c.skip_value()?
+        c.at_end()
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+/// Validates `raw` as a single RFC 8259 JSON value and appends a compact single-line form
+/// (free of unescaped CR/LF bytes) into `jb`. Returns `false` without writing if `raw` is invalid.
+priv fn push_compact_json_if_valid(mut jb: JsonBuf, raw: str) -> bool {
+    if !is_valid_json_value(raw) {
+        return false
+    }
+    let src: [u8] = raw
+    let n = src.len()
+    let in_str = false
+    let escaped = false
+    let run_start: u64 = 0
+    for i in 0..n {
+        let ch = src[i]
+        if in_str {
+            if escaped {
+                escaped = false
+            } else if ch == '\\' {
+                escaped = true
+            } else if ch == '"' {
+                in_str = false
+            }
+        } else if ch == '"' {
+            in_str = true
+        } else if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' {
+            if i > run_start {
+                jb.push_raw_bytes(src[run_start..i])
+            }
+            run_start = i + 1
+        }
+    }
+    if run_start < n {
+        jb.push_raw_bytes(src[run_start..n])
+    }
+    true
+}

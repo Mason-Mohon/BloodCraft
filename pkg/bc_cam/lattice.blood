@@ -1,0 +1,542 @@
+namespace bc_cam
+
+/// Supported TPMS, strut, and Voronoi cell-grid lattice geometries.
+@derive(Copy, Eq, Show)
+pub enum LatticeKind {
+    Gyroid,
+    SchwarzP,
+    SchwarzD,
+    Lidinoid,
+    SplitP,
+    CubicStrut,
+    OctetTruss,
+    Voronoi,
+}
+
+priv const LATTICE_EPS: f64 = 1.0e-12
+priv const GRAD_FLOOR: f64 = 0.5
+priv const MAX_VOL_SAMPLES: u64 = 200000
+
+priv fn dist_point_segment(
+    px: f64,
+    py: f64,
+    pz: f64,
+    ax: f64,
+    ay: f64,
+    az: f64,
+    bx: f64,
+    by: f64,
+    bz: f64,
+) -> f64 {
+    let abx = bx - ax
+    let aby = by - ay
+    let abz = bz - az
+    let apx = px - ax
+    let apy = py - ay
+    let apz = pz - az
+    let denom = abx * abx + aby * aby + abz * abz
+    let t = if denom <= LATTICE_EPS {
+        0.0
+    } else {
+        std.f64.clamp((apx * abx + apy * aby + apz * abz) / denom, 0.0, 1.0)
+    }
+    let dx = apx - abx * t
+    let dy = apy - aby * t
+    let dz = apz - abz * t
+    std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+}
+
+priv fn tpms_sheet_sdf(f_val: f64, gx: f64, gy: f64, gz: f64, k: f64, wall_thickness: f64) -> f64 {
+    let g_norm = std.f64.max(std.f64.sqrt(gx * gx + gy * gy + gz * gz), GRAD_FLOOR)
+    std.f64.abs(f_val) / (k * g_norm) - 0.5 * wall_thickness
+}
+
+priv fn eval_cubic_strut_sdf(x: f64, y: f64, z: f64, cell: f64, radius: f64) -> f64 {
+    let fx = std.f64.rem_euclid(x, cell)
+    let fy = std.f64.rem_euclid(y, cell)
+    let fz = std.f64.rem_euclid(z, cell)
+    let ax = std.f64.min(fx, cell - fx)
+    let ay = std.f64.min(fy, cell - fy)
+    let az = std.f64.min(fz, cell - fz)
+    let d_x = std.f64.hypot(ay, az)
+    let d_y = std.f64.hypot(ax, az)
+    let d_z = std.f64.hypot(ax, ay)
+    std.f64.min(d_x, std.f64.min(d_y, d_z)) - radius
+}
+
+priv fn eval_octet_truss_sdf(x: f64, y: f64, z: f64, cell: f64, radius: f64) -> f64 {
+    let fx = std.f64.rem_euclid(x, cell)
+    let fy = std.f64.rem_euclid(y, cell)
+    let fz = std.f64.rem_euclid(z, cell)
+    // Fold by cubic symmetry into the first octant [0, cell / 2]^3.
+    let px = std.f64.min(fx, cell - fx)
+    let py = std.f64.min(fy, cell - fy)
+    let pz = std.f64.min(fz, cell - fz)
+    let h = 0.5 * cell
+
+    let d0 = dist_point_segment(px, py, pz, 0.0, 0.0, 0.0, h, h, 0.0)
+    let d1 = dist_point_segment(px, py, pz, 0.0, 0.0, 0.0, h, 0.0, h)
+    let d2 = dist_point_segment(px, py, pz, 0.0, 0.0, 0.0, 0.0, h, h)
+    let d3 = dist_point_segment(px, py, pz, h, h, 0.0, h, 0.0, h)
+    let d4 = dist_point_segment(px, py, pz, h, h, 0.0, 0.0, h, h)
+    let d5 = dist_point_segment(px, py, pz, h, 0.0, h, 0.0, h, h)
+    let d_min = std.f64.min(
+        std.f64.min(std.f64.min(d0, d1), std.f64.min(d2, d3)),
+        std.f64.min(d4, d5),
+    )
+    d_min - radius
+}
+
+priv fn voronoi_seed(idx: u64) -> (f64, f64, f64) {
+    // Four deterministic, well-spaced seeds inside the unit cell [0, 1)^3.
+    match idx {
+        0 => (0.19, 0.23, 0.27)
+        1 => (0.71, 0.29, 0.77)
+        2 => (0.27, 0.79, 0.69)
+        _ => (0.79, 0.73, 0.21)
+    }
+}
+
+priv fn eval_voronoi_sdf(x: f64, y: f64, z: f64, cell: f64, wall_thickness: f64) -> f64 {
+    let qx = std.f64.rem_euclid(x / cell, 1.0)
+    let qy = std.f64.rem_euclid(y / cell, 1.0)
+    let qz = std.f64.rem_euclid(z / cell, 1.0)
+
+    let d1_sq = 1.0e30
+    let p1x = 0.0
+    let p1y = 0.0
+    let p1z = 0.0
+
+    for ox in 0..3 {
+        let sx_off = ox.to_f64() - 1.0
+        for oy in 0..3 {
+            let sy_off = oy.to_f64() - 1.0
+            for oz in 0..3 {
+                let sz_off = oz.to_f64() - 1.0
+                for si in 0..4 {
+                    let s = voronoi_seed(si)
+                    let px = s.0 + sx_off
+                    let py = s.1 + sy_off
+                    let pz = s.2 + sz_off
+                    let dx = px - qx
+                    let dy = py - qy
+                    let dz = pz - qz
+                    let d2 = dx * dx + dy * dy + dz * dz
+                    if d2 < d1_sq {
+                        d1_sq = d2
+                        p1x = px
+                        p1y = py
+                        p1z = pz
+                    }
+                }
+            }
+        }
+    }
+
+    // Compute exact Euclidean distance to the nearest Voronoi bisector plane.
+    let min_wall = 1.0e30
+    for ox in 0..3 {
+        let sx_off = ox.to_f64() - 1.0
+        for oy in 0..3 {
+            let sy_off = oy.to_f64() - 1.0
+            for oz in 0..3 {
+                let sz_off = oz.to_f64() - 1.0
+                for si in 0..4 {
+                    let s = voronoi_seed(si)
+                    let px = s.0 + sx_off
+                    let py = s.1 + sy_off
+                    let pz = s.2 + sz_off
+                    let vx = px - p1x
+                    let vy = py - p1y
+                    let vz = pz - p1z
+                    let vlen = std.f64.sqrt(vx * vx + vy * vy + vz * vz)
+                    if vlen <= 1.0e-9 {
+                        continue
+                    }
+                    let mx = 0.5 * (p1x + px) - qx
+                    let my = 0.5 * (p1y + py) - qy
+                    let mz = 0.5 * (p1z + pz) - qz
+                    let plane_d = (mx * vx + my * vy + mz * vz) / vlen
+                    if plane_d < min_wall {
+                        min_wall = plane_d
+                    }
+                }
+            }
+        }
+    }
+
+    min_wall * cell - 0.5 * wall_thickness
+}
+
+/// Evaluates the implicit signed distance function (mm) of a lattice at `(x, y, z)`.
+/// Values `<= 0.0` lie inside the solid material and values `> 0.0` lie in void.
+pub fn eval_tpms(
+    kind: LatticeKind,
+    x: f64,
+    y: f64,
+    z: f64,
+    cell_size_mm: f64,
+    wall_thickness: f64,
+) -> f64 {
+    if cell_size_mm <= LATTICE_EPS {
+        return 0.0
+    }
+    let w_thick = std.f64.max(wall_thickness, 0.0)
+    match kind {
+        .CubicStrut => return eval_cubic_strut_sdf(x, y, z, cell_size_mm, 0.5 * w_thick)
+        .OctetTruss => return eval_octet_truss_sdf(x, y, z, cell_size_mm, 0.5 * w_thick)
+        .Voronoi => return eval_voronoi_sdf(x, y, z, cell_size_mm, w_thick)
+        _ => {}
+    }
+
+    let k = std.f64.TAU / cell_size_mm
+    let u = k * x
+    let v = k * y
+    let w = k * z
+    let su = std.f64.sin(u)
+    let cu = std.f64.cos(u)
+    let sv = std.f64.sin(v)
+    let cv = std.f64.cos(v)
+    let sw = std.f64.sin(w)
+    let cw = std.f64.cos(w)
+
+    match kind {
+        .Gyroid => {
+            let f = su * cv + sv * cw + sw * cu
+            let gx = cu * cv - sw * su
+            let gy = -su * sv + cv * cw
+            let gz = -sv * sw + cw * cu
+            tpms_sheet_sdf(f, gx, gy, gz, k, w_thick)
+        }
+        .SchwarzP => {
+            let f = cu + cv + cw
+            tpms_sheet_sdf(f, -su, -sv, -sw, k, w_thick)
+        }
+        .SchwarzD => {
+            let f = su * sv * sw + su * cv * cw + cu * sv * cw + cu * cv * sw
+            let gx = cu * sv * sw + cu * cv * cw - su * sv * cw - su * cv * sw
+            let gy = su * cv * sw - su * sv * cw + cu * cv * cw - cu * sv * sw
+            let gz = su * sv * cw - su * cv * sw - cu * sv * sw + cu * cv * cw
+            tpms_sheet_sdf(f, gx, gy, gz, k, w_thick)
+        }
+        .Lidinoid => {
+            let s2u = std.f64.sin(2.0 * u)
+            let c2u = std.f64.cos(2.0 * u)
+            let s2v = std.f64.sin(2.0 * v)
+            let c2v = std.f64.cos(2.0 * v)
+            let s2w = std.f64.sin(2.0 * w)
+            let c2w = std.f64.cos(2.0 * w)
+            let f = 0.5 * (s2u * cv * sw + s2v * cw * su + s2w * cu * sv)
+                - 0.5 * (c2u * c2v + c2v * c2w + c2w * c2u)
+                + 0.15
+            let gx = 0.5 * (2.0 * c2u * cv * sw + s2v * cw * cu - s2w * su * sv)
+                + s2u * (c2v + c2w)
+            let gy = 0.5 * (-s2u * sv * sw + 2.0 * c2v * cw * su + s2w * cu * cv)
+                + s2v * (c2w + c2u)
+            let gz = 0.5 * (s2u * cv * cw - s2v * sw * su + 2.0 * c2w * cu * sv)
+                + s2w * (c2u + c2v)
+            tpms_sheet_sdf(f, gx, gy, gz, k, w_thick)
+        }
+        .SplitP => {
+            let s2u = std.f64.sin(2.0 * u)
+            let c2u = std.f64.cos(2.0 * u)
+            let s2v = std.f64.sin(2.0 * v)
+            let c2v = std.f64.cos(2.0 * v)
+            let s2w = std.f64.sin(2.0 * w)
+            let c2w = std.f64.cos(2.0 * w)
+            let f = 1.1 * (s2u * sw * cv + s2v * su * cw + s2w * sv * cu)
+                - 0.2 * (c2u * c2v + c2v * c2w + c2w * c2u)
+                - 0.4 * (c2u + c2v + c2w)
+            let gx = 1.1 * (2.0 * c2u * sw * cv + s2v * cu * cw - s2w * sv * su)
+                + 0.4 * s2u * (c2v + c2w)
+                + 0.8 * s2u
+            let gy = 1.1 * (-s2u * sw * sv + 2.0 * c2v * su * cw + s2w * cv * cu)
+                + 0.4 * s2v * (c2w + c2u)
+                + 0.8 * s2v
+            let gz = 1.1 * (s2u * cw * cv - s2v * su * sw + 2.0 * c2w * sv * cu)
+                + 0.4 * s2w * (c2u + c2v)
+                + 0.8 * s2w
+            tpms_sheet_sdf(f, gx, gy, gz, k, w_thick)
+        }
+        .CubicStrut | .OctetTruss | .Voronoi => 0.0
+    }
+}
+
+/// Estimates the solid volume fraction in `[0.0, 1.0]` over one periodic unit cell.
+/// Values `<= 32` run an `samples^3` midpoint grid; larger values run a 3D quasi-random sequence.
+pub fn lattice_volume_fraction(
+    kind: LatticeKind,
+    cell_size_mm: f64,
+    wall_thickness: f64,
+    samples: u64,
+) -> f64 {
+    if cell_size_mm <= LATTICE_EPS || wall_thickness <= 0.0 || samples == 0 {
+        return 0.0
+    }
+    if samples <= 32 {
+        let n = samples
+        let step = cell_size_mm / n.to_f64()
+        let solid: u64 = 0
+        for ix in 0..n {
+            let x = (ix.to_f64() + 0.5) * step
+            for iy in 0..n {
+                let y = (iy.to_f64() + 0.5) * step
+                for iz in 0..n {
+                    let z = (iz.to_f64() + 0.5) * step
+                    if eval_tpms(kind, x, y, z, cell_size_mm, wall_thickness) <= 0.0 {
+                        solid += 1
+                    }
+                }
+            }
+        }
+        let total = n * n * n
+        return solid.to_f64() / total.to_f64()
+    }
+
+    // Generalized plastic constant R3 low-discrepancy sequence.
+    let count = if samples > MAX_VOL_SAMPLES { MAX_VOL_SAMPLES } else { samples }
+    let a1: f64 = 0.8191725133961644
+    let a2: f64 = 0.6710436067037893
+    let a3: f64 = 0.5497004779019703
+    let solid: u64 = 0
+    for i in 0..count {
+        let fi = (i + 1).to_f64()
+        let x = std.f64.rem_euclid(0.5 + fi * a1, 1.0) * cell_size_mm
+        let y = std.f64.rem_euclid(0.5 + fi * a2, 1.0) * cell_size_mm
+        let z = std.f64.rem_euclid(0.5 + fi * a3, 1.0) * cell_size_mm
+        if eval_tpms(kind, x, y, z, cell_size_mm, wall_thickness) <= 0.0 {
+            solid += 1
+        }
+    }
+    solid.to_f64() / count.to_f64()
+}
+
+priv fn push_face_diagonals_z(
+    mut segs: Vec<(f64, f64, f64, f64, f64, f64)>,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    z: f64,
+) {
+    let xm = 0.5 * (x0 + x1)
+    let ym = 0.5 * (y0 + y1)
+    segs.push((xm, ym, z, x0, y0, z))
+    segs.push((xm, ym, z, x1, y0, z))
+    segs.push((xm, ym, z, x1, y1, z))
+    segs.push((xm, ym, z, x0, y1, z))
+}
+
+priv fn push_face_diagonals_y(
+    mut segs: Vec<(f64, f64, f64, f64, f64, f64)>,
+    x0: f64,
+    z0: f64,
+    x1: f64,
+    z1: f64,
+    y: f64,
+) {
+    let xm = 0.5 * (x0 + x1)
+    let zm = 0.5 * (z0 + z1)
+    segs.push((xm, y, zm, x0, y, z0))
+    segs.push((xm, y, zm, x1, y, z0))
+    segs.push((xm, y, zm, x1, y, z1))
+    segs.push((xm, y, zm, x0, y, z1))
+}
+
+priv fn push_face_diagonals_x(
+    mut segs: Vec<(f64, f64, f64, f64, f64, f64)>,
+    y0: f64,
+    z0: f64,
+    y1: f64,
+    z1: f64,
+    x: f64,
+) {
+    let ym = 0.5 * (y0 + y1)
+    let zm = 0.5 * (z0 + z1)
+    segs.push((x, ym, zm, x, y0, z0))
+    segs.push((x, ym, zm, x, y1, z0))
+    segs.push((x, ym, zm, x, y1, z1))
+    segs.push((x, ym, zm, x, y0, z1))
+}
+
+/// Generates deduplicated strut endpoint segments `(x0, y0, z0, x1, y1, z1)` for a cell grid.
+pub fn generate_strut_lattice_segments(
+    kind: LatticeKind,
+    nx: u64,
+    ny: u64,
+    nz: u64,
+    cell_mm: f64,
+) -> Vec<(f64, f64, f64, f64, f64, f64)> {
+    let segs = Vec.with_capacity<(f64, f64, f64, f64, f64, f64)>(64)
+    if nx == 0 || ny == 0 || nz == 0 || cell_mm <= LATTICE_EPS {
+        return segs
+    }
+
+    match kind {
+        .CubicStrut => {
+            for ix in 0..nx {
+                let x0 = ix.to_f64() * cell_mm
+                let x1 = (ix + 1).to_f64() * cell_mm
+                for iy in 0..=ny {
+                    let y = iy.to_f64() * cell_mm
+                    for iz in 0..=nz {
+                        let z = iz.to_f64() * cell_mm
+                        segs.push((x0, y, z, x1, y, z))
+                    }
+                }
+            }
+            for ix in 0..=nx {
+                let x = ix.to_f64() * cell_mm
+                for iy in 0..ny {
+                    let y0 = iy.to_f64() * cell_mm
+                    let y1 = (iy + 1).to_f64() * cell_mm
+                    for iz in 0..=nz {
+                        let z = iz.to_f64() * cell_mm
+                        segs.push((x, y0, z, x, y1, z))
+                    }
+                }
+            }
+            for ix in 0..=nx {
+                let x = ix.to_f64() * cell_mm
+                for iy in 0..=ny {
+                    let y = iy.to_f64() * cell_mm
+                    for iz in 0..nz {
+                        let z0 = iz.to_f64() * cell_mm
+                        let z1 = (iz + 1).to_f64() * cell_mm
+                        segs.push((x, y, z0, x, y, z1))
+                    }
+                }
+            }
+        }
+        .OctetTruss => {
+            for ix in 0..nx {
+                let x0 = ix.to_f64() * cell_mm
+                let x1 = (ix + 1).to_f64() * cell_mm
+                let xm = 0.5 * (x0 + x1)
+                for iy in 0..ny {
+                    let y0 = iy.to_f64() * cell_mm
+                    let y1 = (iy + 1).to_f64() * cell_mm
+                    let ym = 0.5 * (y0 + y1)
+                    for iz in 0..nz {
+                        let z0 = iz.to_f64() * cell_mm
+                        let z1 = (iz + 1).to_f64() * cell_mm
+                        let zm = 0.5 * (z0 + z1)
+
+                        // Twelve internal octahedron struts linking the six face centers.
+                        segs.push((xm, ym, z0, x0, ym, zm))
+                        segs.push((xm, ym, z0, x1, ym, zm))
+                        segs.push((xm, ym, z0, xm, y0, zm))
+                        segs.push((xm, ym, z0, xm, y1, zm))
+
+                        segs.push((xm, ym, z1, x0, ym, zm))
+                        segs.push((xm, ym, z1, x1, ym, zm))
+                        segs.push((xm, ym, z1, xm, y0, zm))
+                        segs.push((xm, ym, z1, xm, y1, zm))
+
+                        segs.push((x0, ym, zm, xm, y0, zm))
+                        segs.push((xm, y0, zm, x1, ym, zm))
+                        segs.push((x1, ym, zm, xm, y1, zm))
+                        segs.push((xm, y1, zm, x0, ym, zm))
+
+                        // Face diagonals emitted once per shared face.
+                        push_face_diagonals_z(mut segs, x0, y0, x1, y1, z0)
+                        if iz + 1 == nz {
+                            push_face_diagonals_z(mut segs, x0, y0, x1, y1, z1)
+                        }
+                        push_face_diagonals_y(mut segs, x0, z0, x1, z1, y0)
+                        if iy + 1 == ny {
+                            push_face_diagonals_y(mut segs, x0, z0, x1, z1, y1)
+                        }
+                        push_face_diagonals_x(mut segs, y0, z0, y1, z1, x0)
+                        if ix + 1 == nx {
+                            push_face_diagonals_x(mut segs, y0, z0, y1, z1, x1)
+                        }
+                    }
+                }
+            }
+        }
+        .Voronoi => {
+            // Connect the four deterministic Voronoi seeds in each cell and across adjacent cells.
+            for ix in 0..nx {
+                let bx = ix.to_f64() * cell_mm
+                for iy in 0..ny {
+                    let by = iy.to_f64() * cell_mm
+                    for iz in 0..nz {
+                        let bz = iz.to_f64() * cell_mm
+                        let s0 = voronoi_seed(0)
+                        let s1 = voronoi_seed(1)
+                        let s2 = voronoi_seed(2)
+                        let s3 = voronoi_seed(3)
+                        let p0x = bx + s0.0 * cell_mm
+                        let p0y = by + s0.1 * cell_mm
+                        let p0z = bz + s0.2 * cell_mm
+                        let p1x = bx + s1.0 * cell_mm
+                        let p1y = by + s1.1 * cell_mm
+                        let p1z = bz + s1.2 * cell_mm
+                        let p2x = bx + s2.0 * cell_mm
+                        let p2y = by + s2.1 * cell_mm
+                        let p2z = bz + s2.2 * cell_mm
+                        let p3x = bx + s3.0 * cell_mm
+                        let p3y = by + s3.1 * cell_mm
+                        let p3z = bz + s3.2 * cell_mm
+
+                        segs.push((p0x, p0y, p0z, p1x, p1y, p1z))
+                        segs.push((p0x, p0y, p0z, p2x, p2y, p2z))
+                        segs.push((p0x, p0y, p0z, p3x, p3y, p3z))
+                        segs.push((p1x, p1y, p1z, p2x, p2y, p2z))
+                        segs.push((p1x, p1y, p1z, p3x, p3y, p3z))
+                        segs.push((p2x, p2y, p2z, p3x, p3y, p3z))
+
+                        if ix + 1 < nx {
+                            let nx0 = (ix + 1).to_f64() * cell_mm + s0.0 * cell_mm
+                            let ny0 = by + s0.1 * cell_mm
+                            let nz0 = bz + s0.2 * cell_mm
+                            segs.push((p1x, p1y, p1z, nx0, ny0, nz0))
+                        }
+                        if iy + 1 < ny {
+                            let nx0 = bx + s0.0 * cell_mm
+                            let ny0 = (iy + 1).to_f64() * cell_mm + s0.1 * cell_mm
+                            let nz0 = bz + s0.2 * cell_mm
+                            segs.push((p2x, p2y, p2z, nx0, ny0, nz0))
+                        }
+                        if iz + 1 < nz {
+                            let nx0 = bx + s0.0 * cell_mm
+                            let ny0 = by + s0.1 * cell_mm
+                            let nz0 = (iz + 1).to_f64() * cell_mm + s0.2 * cell_mm
+                            segs.push((p1x, p1y, p1z, nx0, ny0, nz0))
+                        }
+                    }
+                }
+            }
+        }
+        .Gyroid | .SchwarzP | .SchwarzD | .Lidinoid | .SplitP => {
+            // Body-centered cubic (BCC) skeletal struts for TPMS bounding grids.
+            for ix in 0..nx {
+                let x0 = ix.to_f64() * cell_mm
+                let x1 = (ix + 1).to_f64() * cell_mm
+                let xm = 0.5 * (x0 + x1)
+                for iy in 0..ny {
+                    let y0 = iy.to_f64() * cell_mm
+                    let y1 = (iy + 1).to_f64() * cell_mm
+                    let ym = 0.5 * (y0 + y1)
+                    for iz in 0..nz {
+                        let z0 = iz.to_f64() * cell_mm
+                        let z1 = (iz + 1).to_f64() * cell_mm
+                        let zm = 0.5 * (z0 + z1)
+
+                        segs.push((xm, ym, zm, x0, y0, z0))
+                        segs.push((xm, ym, zm, x1, y0, z0))
+                        segs.push((xm, ym, zm, x0, y1, z0))
+                        segs.push((xm, ym, zm, x1, y1, z0))
+                        segs.push((xm, ym, zm, x0, y0, z1))
+                        segs.push((xm, ym, zm, x1, y0, z1))
+                        segs.push((xm, ym, zm, x0, y1, z1))
+                        segs.push((xm, ym, zm, x1, y1, z1))
+                    }
+                }
+            }
+        }
+    }
+
+    segs
+}

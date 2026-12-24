@@ -1,0 +1,303 @@
+namespace bc_script
+
+/// Describes a lex, parse, runtime, or expectation failure with 1-based source coordinates.
+@derive(Eq, Show)
+pub struct ScriptError {
+    pub line: u64
+    pub col: u64
+    pub message: str
+}
+
+/// Builds a `ScriptError` at the given 1-based line and column.
+pub fn ScriptError.new(line: u64, col: u64, message: str) -> ScriptError {
+    ScriptError { line, col, message: message.clone() }
+}
+
+/// Represents a dynamically typed value inside the sandboxed CAD script runtime.
+///
+/// Objects store ordered key-value pairs in a flat `Vec` to ensure deterministic JSON
+/// serialization and avoid unseeded hash-table collision attacks.
+pub enum ScriptVal {
+    Null
+    Bool(bool)
+    Num(f64)
+    Str(str)
+    Arr(Vec<ScriptVal>)
+    Obj(Vec<(str, ScriptVal)>)
+}
+
+/// Returns `true` when `v` is truthy under JavaScript/TypeScript rules.
+pub fn ScriptVal.is_truthy(v: ScriptVal) -> bool {
+    match v {
+        .Null => false
+        .Bool(b) => b
+        .Num(n) => n != 0.0 && !std.f64.is_nan(n)
+        .Str(s) => !s.is_empty()
+        .Arr(_) => true
+        .Obj(_) => true
+    }
+}
+
+/// Extracts the inner `f64` when `v` is `ScriptVal.Num`.
+pub fn ScriptVal.as_num(v: ScriptVal) -> Option<f64> {
+    match v {
+        .Num(n) => .Some(n)
+        _ => .None
+    }
+}
+
+/// Extracts an owned copy of the inner `str` when `v` is `ScriptVal.Str`.
+pub fn ScriptVal.as_str(v: ScriptVal) -> Option<str> {
+    match v {
+        .Str(s) => .Some(s.clone())
+        _ => .None
+    }
+}
+
+/// Extracts the inner `bool` when `v` is `ScriptVal.Bool`.
+pub fn ScriptVal.as_bool(v: ScriptVal) -> Option<bool> {
+    match v {
+        .Bool(b) => .Some(b)
+        _ => .None
+    }
+}
+
+/// Looks up `key` in a `ScriptVal.Obj` and returns a cloned copy of its value.
+pub fn ScriptVal.obj_get(v: ScriptVal, key: str) -> Option<ScriptVal> {
+    match v {
+        .Obj(entries) => {
+            for i in 0..entries.len() {
+                if entries[i].0 == key {
+                    return .Some(entries[i].1.clone())
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// Sets or updates `key` in a `ScriptVal.Obj` in place.
+///
+/// This method is a no-op when `v` is not `ScriptVal.Obj`.
+pub fn ScriptVal.obj_set(mut v: ScriptVal, key: str, move val: ScriptVal) {
+    let owned: ScriptVal = std.mem.replace(mut v, .Null)
+    match move owned {
+        .Obj(entries) => {
+            let mut_entries: Vec<(str, ScriptVal)> = move entries
+            for i in 0..mut_entries.len() {
+                if mut_entries[i].0 == key {
+                    mut_entries[i].1 = move val
+                    v = .Obj(move mut_entries)
+                    return
+                }
+            }
+            mut_entries.push((key.clone(), move val))
+            v = .Obj(move mut_entries)
+        }
+        other => {
+            v = move other
+        }
+    }
+}
+
+/// Formats `v` as a human-readable string for `String(v)`, template interpolation, and logs.
+pub fn ScriptVal.to_display_str(v: ScriptVal) -> str {
+    match v {
+        .Null => "null"
+        .Bool(b) => if b { "true" } else { "false" }
+        .Num(n) => format_script_num(n)
+        .Str(s) => s.clone()
+        .Arr(_) => to_json(v)
+        .Obj(_) => to_json(v)
+    }
+}
+
+/// Formats a script number using compact shortest decimal representation.
+priv fn format_script_num(n: f64) -> str {
+    if std.f64.is_nan(n) { return "NaN" }
+    if std.f64.is_infinite(n) {
+        return if n < 0.0 { "-Infinity" } else { "Infinity" }
+    }
+    if n == 0.0 { return "0" }
+    let out: str = ""
+    std.text.push_f64_shortest_compact(mut out, n)
+    out
+}
+
+/// Compares two `ScriptVal` values for strict structural equality.
+///
+/// Numeric `NaN` values never compare equal.
+pub fn val_strict_eq(a: ScriptVal, b: ScriptVal) -> bool {
+    match a {
+        .Null => b is .Null
+        .Bool(ab) => {
+            if b is .Bool(bb) { ab == bb } else { false }
+        }
+        .Num(an) => {
+            if b is .Num(bn) { an == bn } else { false }
+        }
+        .Str(as_) => {
+            if b is .Str(bs) { as_ == bs } else { false }
+        }
+        .Arr(aa) => {
+            match b {
+                .Arr(ba) => {
+                    if aa.len() != ba.len() { return false }
+                    for i in 0..aa.len() {
+                        if !val_strict_eq(aa[i], ba[i]) { return false }
+                    }
+                    true
+                }
+                _ => false
+            }
+        }
+        .Obj(ao) => {
+            match b {
+                .Obj(bo) => {
+                    if ao.len() != bo.len() { return false }
+                    for i in 0..ao.len() {
+                        if ao[i].0 != bo[i].0 { return false }
+                        if !val_strict_eq(ao[i].1, bo[i].1) { return false }
+                    }
+                    true
+                }
+                _ => false
+            }
+        }
+    }
+}
+
+/// Serializes `v` to deterministic compact JSON text.
+///
+/// Non-finite numbers (`NaN`, `Infinity`, `-Infinity`) serialize as `null`, matching `JSON.stringify`.
+pub fn to_json(v: ScriptVal) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    write_json_val(mut out, v)
+    out.to_str() ?? "null"
+}
+
+priv fn write_json_val(mut out: std.bytes.Bytes, v: ScriptVal) {
+    match v {
+        .Null => out.push_str("null")
+        .Bool(b) => out.push_str(if b { "true" } else { "false" })
+        .Num(n) => {
+            if !std.f64.is_finite(n) {
+                out.push_str("null")
+            } else if n == 0.0 {
+                out.push_byte('0')
+            } else {
+                let s: str = ""
+                std.text.push_f64_shortest_compact(mut s, n)
+                out.push_str(s)
+            }
+        }
+        .Str(s) => std.json.push_str(mut out, s)
+        .Arr(items) => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                write_json_val(mut out, items[i])
+            }
+            out.push_byte(']')
+        }
+        .Obj(entries) => {
+            out.push_byte('{')
+            for i in 0..entries.len() {
+                if i > 0 { out.push_byte(',') }
+                std.json.push_str(mut out, entries[i].0)
+                out.push_byte(':')
+                write_json_val(mut out, entries[i].1)
+            }
+            out.push_byte('}')
+        }
+    }
+}
+
+/// Parses RFC 8259 JSON text into a `ScriptVal` using `std.json.Cursor`.
+///
+/// Rejects empty input, trailing tokens, malformed syntax, and excessive nesting depth.
+pub fn from_json(json_str: str) -> ScriptVal fails { ScriptError } {
+    let root: std.json.Cursor = std.json.Cursor.new(json_str)
+    let doc_opt: Option<std.json.Cursor> = try {
+        root.next_doc()?
+    } catch {
+        e => fail ScriptError { line: 0, col: 0, message: "invalid JSON: ${e.format()}" }
+    }
+    let .Some(doc) = doc_opt else {
+        fail ScriptError { line: 0, col: 0, message: "invalid JSON: empty input" }
+    }
+    let val: ScriptVal = cursor_to_val(doc)?
+    if !root.at_end() {
+        fail ScriptError { line: 0, col: 0, message: "invalid JSON: trailing characters" }
+    }
+    val
+}
+
+priv fn cursor_to_val(c: std.json.Cursor) -> ScriptVal fails { ScriptError } {
+    let kind: std.json.Kind = try {
+        c.kind()?
+    } catch {
+        e => fail ScriptError { line: 0, col: 0, message: "invalid JSON: ${e.format()}" }
+    }
+    match kind {
+        .Null => {
+            try { c.as_null()? } catch {
+                e => fail ScriptError { line: 0, col: 0, message: "invalid JSON: ${e.format()}" }
+            }
+            .Null
+        }
+        .Bool => {
+            let b: bool = try { c.as_bool()? } catch {
+                e => fail ScriptError { line: 0, col: 0, message: "invalid JSON: ${e.format()}" }
+            }
+            .Bool(b)
+        }
+        .Number => {
+            let n: f64 = try { c.as_f64()? } catch {
+                e => fail ScriptError { line: 0, col: 0, message: "invalid JSON: ${e.format()}" }
+            }
+            .Num(n)
+        }
+        .Str => {
+            let s: str = try { c.as_str()? } catch {
+                e => fail ScriptError { line: 0, col: 0, message: "invalid JSON: ${e.format()}" }
+            }
+            .Str(move s)
+        }
+        .Array => {
+            let arr_cur: std.json.Cursor = c
+            let items: Vec<ScriptVal> = []
+            loop {
+                let elem_opt: Option<std.json.Cursor> = try {
+                    arr_cur.next_elem()?
+                } catch {
+                    e => fail ScriptError { line: 0, col: 0, message: "invalid JSON: ${e.format()}" }
+                }
+                let .Some(elem) = elem_opt else { break }
+                items.push(cursor_to_val(elem)?)
+            }
+            .Arr(move items)
+        }
+        .Object => {
+            let obj_cur: std.json.Cursor = c
+            let entries: Vec<(str, ScriptVal)> = []
+            loop {
+                let field_opt: Option<std.json.Field> = try {
+                    obj_cur.next_field()?
+                } catch {
+                    e => fail ScriptError { line: 0, col: 0, message: "invalid JSON: ${e.format()}" }
+                }
+                let .Some(field) = field_opt else { break }
+                let key: str = try {
+                    field.key_str()?
+                } catch {
+                    e => fail ScriptError { line: 0, col: 0, message: "invalid JSON: ${e.format()}" }
+                }
+                let val: ScriptVal = cursor_to_val(field.value)?
+                entries.push((move key, move val))
+            }
+            .Obj(move entries)
+        }
+    }
+}

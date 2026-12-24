@@ -1,0 +1,84 @@
+namespace bc_standards
+
+// Angles measure the turn from flat in radians. Leg lengths run to the
+// outside virtual sharp. K is neutral-axis depth divided by thickness.
+// Rule presets are starting values for calibration with a shop bend chart.
+
+@derive(Copy, Eq, Show)
+pub enum BendFormula { KFactor, BendAllowance, BendDeduction, Din6935 }
+
+@derive(Copy, Eq, Show)
+pub enum ReliefKind { Tear, Round, Obround, Rectangular }
+
+pub struct SheetMetalRule {
+    pub name: str,
+    pub thickness_mm: f64,
+    pub bend_radius_mm: f64,
+    pub k_factor: f64,
+    pub relief_kind: ReliefKind,
+    pub relief_width_mm: f64,
+    pub relief_depth_mm: f64,
+    pub miter_gap_mm: f64,
+}
+
+/// Arc length along the neutral axis, independent of bend direction.
+pub fn bend_allowance(thickness: f64, radius: f64, angle_rad: f64, k_factor: f64) -> f64 {
+    std.f64.abs(angle_rad) * (radius + k_factor * thickness)
+}
+
+/// Distance along either leg from tangency to the virtual sharp, for |turn| < pi.
+pub fn outside_setback(thickness: f64, radius: f64, angle_rad: f64) -> f64 {
+    if std.f64.abs(angle_rad) >= std.f64.PI { return std.f64.NAN }
+    (radius + thickness) * std.f64.tan(0.5 * std.f64.abs(angle_rad))
+}
+
+pub fn bend_deduction(thickness: f64, radius: f64, angle_rad: f64, k_factor: f64) -> f64 {
+    2.0 * outside_setback(thickness, radius, angle_rad) - bend_allowance(thickness, radius, angle_rad, k_factor)
+}
+
+/// DIN 6935 equation 3 uses half thickness as its unit. Divide its
+/// correction factor by two to feed the neutral-axis formulas above.
+pub fn din6935_k_factor(radius: f64, thickness: f64) -> f64 {
+    if !(thickness > 0.0 && radius >= 0.0 && std.f64.is_finite(thickness) && std.f64.is_finite(radius)) {
+        return std.f64.NAN
+    }
+    let ratio = radius / thickness
+    if ratio > 5.0 { return 0.5 }
+    if ratio == 0.0 { return 0.0 }
+    std.f64.max(0.0, 0.325 + 0.25 * std.f64.log10(ratio))
+}
+
+pub fn flat_length_l_bracket(leg1: f64, leg2: f64, thickness: f64, radius: f64, angle_rad: f64, k_factor: f64) -> f64 {
+    leg1 + leg2 - bend_deduction(thickness, radius, angle_rad, k_factor)
+}
+
+/// Convert a shop rule to a fraction of thickness. Length inputs refer to
+/// a 90 degree test coupon. The DIN rule ignores the supplied chart value.
+pub fn resolve_k_factor(formula: BendFormula, value: f64, thickness: f64, radius: f64) -> Option<f64> {
+    if !(thickness > 0.0 && radius >= 0.0 && std.f64.is_finite(thickness) && std.f64.is_finite(radius)) { return .None }
+    let k = match formula {
+        .KFactor => value,
+        .Din6935 => din6935_k_factor(radius, thickness),
+        .BendAllowance => (value / std.f64.HALF_PI - radius) / thickness,
+        .BendDeduction => ((2.0 * (radius + thickness) - value) / std.f64.HALF_PI - radius) / thickness,
+    }
+    if k >= 0.0 && k <= 1.0 { .Some(k) } else { .None }
+}
+
+// SolidCraft relief defaults scale with stock thickness.
+priv fn rule(name: str, t: f64, k: f64) -> SheetMetalRule {
+    SheetMetalRule {
+        name: name.clone(), thickness_mm: t, bend_radius_mm: t, k_factor: k,
+        relief_kind: .Rectangular, relief_width_mm: t, relief_depth_mm: 0.5 * t, miter_gap_mm: t,
+    }
+}
+
+pub fn default_sheet_metal_rules() -> Vec<SheetMetalRule> {
+    [
+        rule("Steel 1mm", 1.0, 0.44), rule("Steel 1.5mm", 1.5, 0.44),
+        rule("Steel 2mm", 2.0, 0.44), rule("Steel 3mm", 3.0, 0.44),
+        rule("Aluminum 1.5mm", 1.5, 0.33), rule("Aluminum 2mm", 2.0, 0.33),
+        rule("Aluminum 3mm", 3.0, 0.33), rule("Stainless 1mm", 1.0, 0.45),
+        rule("Stainless 2mm", 2.0, 0.45),
+    ]
+}

@@ -1,0 +1,91 @@
+namespace bc_color
+
+test "metric dimensions scale by the power of length" {
+    let u = default_metric()
+    assert format_length_mm(12.5, u) == "12.50 mm"
+    assert format_area_mm2(12.5, u) == "12.50 mm²"
+    assert format_volume_mm3(12.5, u) == "12.50 mm³"
+    u.length = .Cm
+    assert format_length_mm(125.0, u) == "12.50 cm"
+    assert format_area_mm2(125.0, u) == "1.25 cm²"
+    assert format_volume_mm3(1250.0, u) == "1.25 cm³"
+    u.length = .M
+    assert format_length_mm(12500.0, u) == "12.50 m"
+    assert format_area_mm2(1000000.0, u) == "1.00 m²"
+    assert format_volume_mm3(1000000000.0, u) == "1.00 m³"
+}
+
+test "inch precision retains significant digits and ignores noise" {
+    let u = default_imperial()
+    assert format_length_mm(25.4, u) == "1.000 in"
+    assert format_area_mm2(645.16, u) == "1.000 in²"
+    assert format_volume_mm3(16387.064, u) == "1.000 in³"
+    u.precision = 0
+    assert format_length_mm(25.4 * 1.234, u) == "1.234 in"
+    assert format_length_mm(-25.4 * 1.2345, u) == "-1.2345 in"
+    assert format_length_mm(25.4 * (1.0 + 1e-12), u) == "1.000 in"
+    u.precision = 5
+    assert format_length_mm(25.4, u) == "1.00000 in"
+    u.length = .Ft
+    u.precision = 2
+    assert format_length_mm(3810.0, u) == "12.50 ft"
+    assert format_area_mm2(92903.04, u) == "1.00 ft²"
+    assert format_volume_mm3(28316846.592, u) == "1.00 ft³"
+}
+
+test "formatter handles precision limits ties signed zero and nonfinite numbers" {
+    let u = default_metric()
+    u.precision = 0
+    assert format_length_mm(12.5, u) == "12 mm"
+    assert format_length_mm(-13.5, u) == "-14 mm"
+    u.precision = 255
+    assert format_length_mm(-0.0, u) == "-0.00000000 mm"
+    assert format_length_mm(std.f64.NAN, u) == "NaN mm"
+    assert format_mass_g(std.f64.INFINITY, u) == "inf g"
+    assert format_length_mm(std.f64.NEG_INFINITY, u) == "-inf mm"
+}
+
+test "mass and angle labels respect independent display choices" {
+    let u = default_metric()
+    assert format_mass_g(1.2, u) == "1.20 g"
+    assert format_angle_rad(std.f64.HALF_PI, u) == "90.00°"
+    u.mass = .Kg
+    assert format_mass_g(1050.0, u) == "1.05 kg"
+    u = default_imperial()
+    assert format_mass_g(453.59237, u) == "1.000 lb"
+    assert format_angle_rad(-std.f64.TAU, u) == "-360.000°"
+    u.mass = .Oz
+    u.angle = .Rad
+    assert format_mass_g(453.59237, u) == "16.000 oz"
+    assert format_angle_rad(std.f64.PI, u) == "3.142 rad"
+}
+
+test "unit parsers recognize aliases and reject other dimensions" {
+    assert parse_length_unit(" mm ") == .Some(.Mm)
+    assert parse_length_unit("Centimetres") == .Some(.Cm)
+    assert parse_length_unit("M") == .Some(.M)
+    assert parse_length_unit("inches") == .Some(.In)
+    assert parse_length_unit("\"") == .Some(.In)
+    assert parse_length_unit("FEET") == .Some(.Ft)
+    assert parse_length_unit("′") == .Some(.Ft)
+    assert parse_mass_unit("g") == .Some(.G)
+    assert parse_mass_unit(" Kilograms ") == .Some(.Kg)
+    assert parse_mass_unit("LBS") == .Some(.Lb)
+    assert parse_mass_unit("ounce") == .Some(.Oz)
+    for invalid in ["", " ", "1mm", "mm²", "rad", "k g", "🟥"] {
+        assert parse_length_unit(invalid).is_none()
+        assert parse_mass_unit(invalid).is_none()
+    }
+    assert parse_mass_unit("ft").is_none()
+    assert parse_length_unit("kg").is_none()
+}
+
+test "length rounding follows SolidCraft units per millimetre at binary ties" {
+    let u = default_metric()
+    u.length = .Cm
+    assert format_length_mm(0.45, u) == "0.05 cm"
+    u.length = .M
+    assert format_length_mm(175.0, u) == "0.18 m"
+    u.length = .Ft
+    assert format_length_mm(7.62, u) == "0.03 ft"
+}

@@ -1,0 +1,201 @@
+namespace bc_catalog
+
+/// Metadata and JSON input schema for a registered BloodCraft command.
+pub struct CommandMeta {
+    pub id: str
+    pub label: str
+    pub tab: str
+    pub panel: str
+    pub shortcut: str
+    pub icon: str
+    pub params_doc: str
+    pub input_schema: str
+}
+
+/// Scored search hit returned by `find_commands`.
+pub struct CommandHit {
+    pub score: u64
+    pub meta: CommandMeta
+}
+
+/// Returns all 1,223 BloodCraft commands (full SolidCraft v0.71.0 command registry parity).
+pub fn all_commands() -> Vec<CommandMeta> {
+    let out = Vec.with_capacity<CommandMeta>(1250)
+    push_shard_0(mut out)
+    push_shard_1(mut out)
+    push_shard_2(mut out)
+    push_shard_3(mut out)
+    out
+}
+
+/// Total number of registered commands.
+pub fn command_count() -> u64 {
+    all_commands().len()
+}
+
+/// Finds a command by exact ID.
+pub fn find_by_id(id: str) -> Option<CommandMeta> {
+    let cmds = all_commands()
+    for i in 0..cmds.len() {
+        if cmds[i].id == id {
+            return .Some(cmds[i].clone())
+        }
+    }
+    .None
+}
+
+/// ASCII lowercase helper (allocation-light for query matching).
+pub fn to_ascii_lower(s: str) -> str {
+    let bytes: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn score_command(c: CommandMeta, q_lower: str, tokens: [str]) -> u64 {
+    if q_lower.is_empty() { return 100 }
+    let id_l = to_ascii_lower(c.id)
+    if id_l == q_lower { return 10000 }
+    if id_l.starts_with(q_lower) { return 6000 }
+    let label_l = to_ascii_lower(c.label)
+    if label_l == q_lower { return 5500 }
+    let score: u64 = 0
+    if id_l.contains(q_lower) { score += 3000 }
+    if label_l.contains(q_lower) { score += 2000 }
+    let tab_l = to_ascii_lower(c.tab)
+    let panel_l = to_ascii_lower(c.panel)
+    let doc_l = to_ascii_lower(c.params_doc)
+    let matched_tokens: u64 = 0
+    for i in 0..tokens.len() {
+        let tok = tokens[i]
+        if tok.is_empty() { continue }
+        let hit = false
+        if id_l.contains(tok) { score += 500; hit = true }
+        if label_l.contains(tok) { score += 350; hit = true }
+        if tab_l.contains(tok) || panel_l.contains(tok) { score += 150; hit = true }
+        if doc_l.contains(tok) { score += 50; hit = true }
+        if hit { matched_tokens += 1 }
+    }
+    if tokens.len() > 1 && matched_tokens == tokens.len() {
+        score += 1000
+    }
+    score
+}
+
+/// Fuzzy-searches the command catalog by query words, returning up to `limit` hits sorted by score desc.
+pub fn find_commands(query: str, limit: u64) -> Vec<CommandHit> {
+    let q_lower = to_ascii_lower(query.trim())
+    let raw_tokens = q_lower.split(" ")
+    let tokens: Vec<str> = []
+    for i in 0..raw_tokens.len() {
+        let t = raw_tokens[i].trim()
+        if !t.is_empty() { tokens.push(move t) }
+    }
+    let cmds = all_commands()
+    let hits: Vec<CommandHit> = []
+    for i in 0..cmds.len() {
+        let sc = score_command(cmds[i], q_lower, tokens.view_of())
+        if sc > 0 {
+            hits.push(CommandHit { score: sc, meta: cmds[i].clone() })
+        }
+    }
+    hits.sort_by { a, b =>
+        if a.score > b.score { Ordering.Less }
+        else if a.score < b.score { Ordering.Greater }
+        else { a.meta.id.cmp(b.meta.id) }
+    }
+    let max_n = if limit == 0 || limit > hits.len() { hits.len() } else { limit }
+    hits.truncate(max_n)
+    hits
+}
+
+/// Lists commands matching an optional case-insensitive ID substring filter.
+pub fn list_commands(filter: Option<str>) -> Vec<CommandMeta> {
+    let cmds = all_commands()
+    let .Some(f) = filter else { return cmds }
+    let fl = to_ascii_lower(f.trim())
+    if fl.is_empty() { return cmds }
+    let out: Vec<CommandMeta> = []
+    for i in 0..cmds.len() {
+        if to_ascii_lower(cmds[i].id).contains(fl) {
+            out.push(cmds[i].clone())
+        }
+    }
+    out
+}
+
+/// Returns all commands belonging to a ribbon workspace tab (e.g. "SOLID", "SKETCH", "SURFACE").
+pub fn commands_for_tab(tab_name: str) -> Vec<CommandMeta> {
+    let target = to_ascii_lower(tab_name.trim())
+    let cmds = all_commands()
+    let out: Vec<CommandMeta> = []
+    for i in 0..cmds.len() {
+        if to_ascii_lower(cmds[i].tab) == target {
+            out.push(cmds[i].clone())
+        }
+    }
+    out
+}
+
+/// Escapes a string as a JSON string literal into `out`.
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let bytes: [u8] = s
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == '"' { out.push_str("\\\"") }
+        else if b == '\\' { out.push_str("\\\\") }
+        else if b == '\n' { out.push_str("\\n") }
+        else if b == '\r' { out.push_str("\\r") }
+        else if b == '\t' { out.push_str("\\t") }
+        else if b < 32 { out.push_str(" ") }
+        else { out.push_byte(b) }
+    }
+    out.push_byte('"')
+}
+
+/// Formats one `CommandMeta` as deterministic JSON.
+pub fn format_command_json(c: CommandMeta, include_schema: bool) -> str {
+    let b = std.bytes.Bytes.with_capacity(256)
+    b.push_str("{\"id\":")
+    push_json_str(mut b, c.id)
+    b.push_str(",\"label\":")
+    push_json_str(mut b, c.label)
+    b.push_str(",\"tab\":")
+    push_json_str(mut b, c.tab)
+    b.push_str(",\"panel\":")
+    push_json_str(mut b, c.panel)
+    b.push_str(",\"shortcut\":")
+    push_json_str(mut b, c.shortcut)
+    b.push_str(",\"icon\":")
+    push_json_str(mut b, c.icon)
+    b.push_str(",\"params\":")
+    push_json_str(mut b, c.params_doc)
+    b.push_str(",\"enabled\":true,\"state\":\"implemented\"")
+    if include_schema {
+        b.push_str(",\"input\":")
+        if c.input_schema.is_empty() { b.push_str("null") } else { b.push_str(c.input_schema) }
+    }
+    b.push_byte('}')
+    b.to_str() ?? "{}"
+}
+
+/// Formats the filtered command registry as a deterministic JSON array.
+pub fn commands_json(filter: Option<str>, include_schemas: bool) -> str {
+    let cmds = list_commands(filter)
+    let b = std.bytes.Bytes.with_capacity(cmds.len() * 160)
+    b.push_byte('[')
+    for i in 0..cmds.len() {
+        if i > 0 { b.push_byte(',') }
+        b.push_str(format_command_json(cmds[i], include_schemas))
+    }
+    b.push_byte(']')
+    b.to_str() ?? "[]"
+}

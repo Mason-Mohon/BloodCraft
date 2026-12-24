@@ -1,0 +1,14 @@
+Workspace {
+    members: [
+        "pkg/bc_math"
+        "pkg/bc_color"
+        "pkg/bc_expr"
+        "pkg/bc_catalog"
+        "pkg/bc_plugin"
+        "pkg/bc_script"
+        "pkg/bc_mcp_proto"
+        "pkg/bc_cam"
+        "pkg/bc_standards"
+        "pkg/bc_geom"
+    ]
+}

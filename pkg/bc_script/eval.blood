@@ -1,0 +1,1835 @@
+namespace bc_script
+
+/// Dispatches CAD commands and measurements invoked by a script.
+///
+/// Callers supply a concrete layer via `provide { ... }` for live CAD execution,
+/// headless CLI runs, or deterministic mock tests.
+pub service CommandDispatch {
+    fn exec(cmd_id: str, params_json: str) -> str fails { ScriptError }
+    fn measure(body_opt: Option<str>) -> str fails { ScriptError }
+}
+
+/// Resource limits enforced during sandboxed script execution.
+@derive(Copy, Eq, Show)
+pub struct ScriptLimits {
+    pub max_steps: u64 = 200_000
+    pub max_call_depth: u64 = 64
+    pub max_commands: u64 = 5000
+}
+
+impl std.Default for ScriptLimits {
+    fn default() -> ScriptLimits {
+        ScriptLimits {
+            max_steps: 200_000
+            max_call_depth: 64
+            max_commands: 5000
+        }
+    }
+}
+
+/// Result returned when a script finishes without error.
+pub struct ScriptResult {
+    pub value: ScriptVal
+    pub logs: Vec<str>
+    pub commands_run: u64
+    pub steps: u64
+}
+
+priv struct VarSlot {
+    priv name: str
+    priv val: ScriptVal
+    priv is_const: bool
+}
+
+priv struct FnDef {
+    priv name: str
+    priv params: Vec<str>
+    priv defaults: Vec<u32>
+    priv expr_body: u32
+    priv block_body: Vec<u32>
+    priv is_block: bool
+    priv def_scope: u64
+}
+
+priv struct Scope {
+    priv parent: Option<u64>
+    priv vars: Vec<VarSlot>
+    priv fns: Vec<FnDef>
+}
+
+priv enum Flow {
+    Normal(ScriptVal)
+    Return(ScriptVal)
+    Break
+    Continue
+}
+
+priv enum PlaceStep {
+    Field(str)
+    Index(u64)
+}
+
+priv struct Place {
+    priv scope_idx: u64
+    priv slot_idx: u64
+    priv steps: Vec<PlaceStep>
+}
+
+priv struct Env {
+    priv prog: Program
+    priv limits: ScriptLimits
+    priv steps: u64
+    priv commands_run: u64
+    priv call_depth: u64
+    priv logs: Vec<str>
+    priv scopes: Vec<Scope>
+}
+
+/// Parses and executes `source` under `limits`, dispatching CAD commands through `CommandDispatch`.
+pub fn run(source: str, limits: ScriptLimits) -> ScriptResult needs { CommandDispatch } fails { ScriptError } {
+    let prog: Program = parse_program(source)?
+    let top_stmts: Vec<u32> = prog.top_stmts.clone()
+    let env: Env = Env {
+        prog: move prog
+        limits
+        steps: 0
+        commands_run: 0
+        call_depth: 0
+        logs: []
+        scopes: [Scope { parent: .None, vars: [], fns: [] }]
+    }
+
+    let flow: Flow = eval_stmt_list(mut env, top_stmts)?
+    let final_val: ScriptVal = match move flow {
+        .Normal(v) => move v
+        .Return(v) => move v
+        .Break => fail ScriptError.new(0, 0, "'break' used outside of a loop")
+        .Continue => fail ScriptError.new(0, 0, "'continue' used outside of a loop")
+    }
+
+    ScriptResult {
+        value: move final_val
+        logs: move env.logs
+        commands_run: env.commands_run
+        steps: env.steps
+    }
+}
+
+priv fn tick(mut env: Env, line: u64, col: u64) fails { ScriptError } {
+    env.steps += 1
+    if env.steps > env.limits.max_steps {
+        fail ScriptError.new(line, col, "script step limit exceeded (${env.limits.max_steps} steps)")
+    }
+}
+
+priv fn push_scope(mut env: Env, parent: Option<u64>) {
+    env.scopes.push(Scope { parent, vars: [], fns: [] })
+}
+
+priv fn cur_scope_idx(env: Env) -> u64 {
+    env.scopes.len() - 1
+}
+
+priv fn lookup_var(env: Env, name: str) -> Option<(u64, u64)> {
+    let cur_opt: Option<u64> = .Some(cur_scope_idx(env))
+    while cur_opt is .Some(sidx) {
+        let vars: view Vec<VarSlot> = env.scopes[sidx].vars
+        for i in 0..vars.len() {
+            if vars[i].name == name {
+                return .Some((sidx, i))
+            }
+        }
+        cur_opt = env.scopes[sidx].parent
+    }
+    .None
+}
+
+priv fn lookup_fn(env: Env, name: str) -> Option<FnDef> {
+    let cur_opt: Option<u64> = .Some(cur_scope_idx(env))
+    while cur_opt is .Some(sidx) {
+        let fns: view Vec<FnDef> = env.scopes[sidx].fns
+        for i in 0..fns.len() {
+            if fns[i].name == name {
+                return .Some(fns[i].clone())
+            }
+        }
+        cur_opt = env.scopes[sidx].parent
+    }
+    .None
+}
+
+priv fn define_var(mut env: Env, name: str, move val: ScriptVal, is_const: bool) {
+    let sidx: u64 = cur_scope_idx(env)
+    let len: u64 = env.scopes[sidx].vars.len()
+    for i in 0..len {
+        if env.scopes[sidx].vars[i].name == name {
+            env.scopes[sidx].vars[i].val = move val
+            env.scopes[sidx].vars[i].is_const = is_const
+            return
+        }
+    }
+    env.scopes[sidx].vars.push(VarSlot { name: name.clone(), val: move val, is_const })
+}
+
+priv fn define_fn(mut env: Env, move fdef: FnDef) {
+    let sidx: u64 = cur_scope_idx(env)
+    let len: u64 = env.scopes[sidx].fns.len()
+    for i in 0..len {
+        if env.scopes[sidx].fns[i].name == fdef.name {
+            env.scopes[sidx].fns[i] = move fdef
+            return
+        }
+    }
+    env.scopes[sidx].fns.push(move fdef)
+}
+
+priv fn val_to_num(v: ScriptVal) -> f64 {
+    match v {
+        .Null => 0.0
+        .Bool(b) => if b { 1.0 } else { 0.0 }
+        .Num(n) => n
+        .Str(s) => {
+            let trimmed: str = s.trim()
+            if trimmed.is_empty() { return 0.0 }
+            std.num.parse_f64(trimmed) ?? std.f64.NAN
+        }
+        .Arr(_) => std.f64.NAN
+        .Obj(_) => std.f64.NAN
+    }
+}
+
+priv fn f64_to_i32(n: f64) -> i32 {
+    if !std.f64.is_finite(n) || n == 0.0 { return 0 }
+    n.to_i64().to_i32()
+}
+
+priv fn val_loose_eq(a: ScriptVal, b: ScriptVal) -> bool {
+    match a {
+        .Null => b is .Null
+        .Bool(_) => {
+            if b is .Bool(_) { val_strict_eq(a, b) }
+            else if b is .Num(_) | .Str(_) { val_to_num(a) == val_to_num(b) }
+            else { false }
+        }
+        .Num(_) => {
+            if b is .Num(_) { val_strict_eq(a, b) }
+            else if b is .Bool(_) | .Str(_) { val_to_num(a) == val_to_num(b) }
+            else { false }
+        }
+        .Str(_) => {
+            if b is .Str(_) { val_strict_eq(a, b) }
+            else if b is .Num(_) | .Bool(_) { val_to_num(a) == val_to_num(b) }
+            else { false }
+        }
+        .Arr(_) => val_strict_eq(a, b)
+        .Obj(_) => val_strict_eq(a, b)
+    }
+}
+
+priv fn eval_stmt_list(mut env: Env, stmts: Vec<u32>) -> Flow needs { CommandDispatch } fails { ScriptError } {
+    // Hoist function declarations in the current lexical scope so mutually recursive helpers work.
+    let sidx: u64 = cur_scope_idx(env)
+    for i in 0..stmts.len() {
+        let sid: u64 = stmts[i].to_u64()
+        match env.prog.stmts[sid].kind {
+            .FnDecl { name, params, defaults, body } => {
+                define_fn(mut env, FnDef {
+                    name: name.clone()
+                    params: params.clone()
+                    defaults: defaults.clone()
+                    expr_body: NONE_ID
+                    block_body: body.clone()
+                    is_block: true
+                    def_scope: sidx
+                })
+            }
+            _ => {}
+        }
+    }
+
+    let last_val: ScriptVal = .Null
+    for i in 0..stmts.len() {
+        let flow: Flow = eval_stmt(mut env, stmts[i])?
+        match move flow {
+            .Normal(v) => { last_val = move v }
+            .Return(v) => { return .Return(move v) }
+            .Break => { return .Break }
+            .Continue => { return .Continue }
+        }
+    }
+    .Normal(move last_val)
+}
+
+priv fn eval_stmt(mut env: Env, stmt_id: u32) -> Flow needs { CommandDispatch } fails { ScriptError } {
+    let idx: u64 = stmt_id.to_u64()
+    let line: u64 = env.prog.stmts[idx].line
+    let col: u64 = env.prog.stmts[idx].col
+    tick(mut env, line, col)?
+
+    let kind: StmtKind = env.prog.stmts[idx].kind.clone()
+    match move kind {
+        .Empty => .Normal(.Null)
+        .FnDecl { .. } => .Normal(.Null)
+        .ExprStmt { expr } => {
+            let v: ScriptVal = eval_expr(mut env, expr)?
+            .Normal(move v)
+        }
+        .VarDecl { name, is_const, init } => {
+            if init != NONE_ID {
+                let ekind: ExprKind = env.prog.exprs[init.to_u64()].kind.clone()
+                if ekind is .ArrowFn { params, defaults, expr_body, block_body, is_block } {
+                    let sidx: u64 = cur_scope_idx(env)
+                    define_fn(mut env, FnDef {
+                        name: name.clone()
+                        params: move params
+                        defaults: move defaults
+                        expr_body
+                        block_body: move block_body
+                        is_block
+                        def_scope: sidx
+                    })
+                    return .Normal(.Null)
+                }
+            }
+            let val: ScriptVal = if init != NONE_ID {
+                eval_expr(mut env, init)?
+            } else {
+                .Null
+            }
+            define_var(mut env, name, move val, is_const)
+            .Normal(.Null)
+        }
+        .Block { stmts } => {
+            let saved: u64 = env.scopes.len()
+            let parent: u64 = cur_scope_idx(env)
+            push_scope(mut env, .Some(parent))
+            let res: Flow = try {
+                eval_stmt_list(mut env, stmts)?
+            } catch {
+                e => {
+                    env.scopes.truncate(saved)
+                    fail e
+                }
+            }
+            env.scopes.truncate(saved)
+            res
+        }
+        .If { cond, then_stmt, else_stmt } => {
+            let cval: ScriptVal = eval_expr(mut env, cond)?
+            if cval.is_truthy() {
+                eval_stmt(mut env, then_stmt)?
+            } else if else_stmt != NONE_ID {
+                eval_stmt(mut env, else_stmt)?
+            } else {
+                .Normal(.Null)
+            }
+        }
+        .While { cond, body } => {
+            let last: ScriptVal = .Null
+            loop {
+                tick(mut env, line, col)?
+                let cval: ScriptVal = eval_expr(mut env, cond)?
+                if !cval.is_truthy() { break }
+                let flow: Flow = eval_stmt(mut env, body)?
+                match move flow {
+                    .Normal(v) => { last = move v }
+                    .Return(v) => { return .Return(move v) }
+                    .Break => { break }
+                    .Continue => { continue }
+                }
+            }
+            .Normal(move last)
+        }
+        .For { init, cond, step, body } => {
+            let saved: u64 = env.scopes.len()
+            let parent: u64 = cur_scope_idx(env)
+            push_scope(mut env, .Some(parent))
+            let res: Flow = try {
+                eval_for_body(mut env, line, col, init, cond, step, body)?
+            } catch {
+                e => {
+                    env.scopes.truncate(saved)
+                    fail e
+                }
+            }
+            env.scopes.truncate(saved)
+            res
+        }
+        .ForOf { var_name, is_const, iter, body } => {
+            let iter_val: ScriptVal = eval_expr(mut env, iter)?
+            let items: Vec<ScriptVal> = match move iter_val {
+                .Arr(elems) => move elems
+                .Str(s) => {
+                    let chars_out: Vec<ScriptVal> = []
+                    for ch in s.chars() {
+                        let cb: std.bytes.Bytes = std.bytes.Bytes.new()
+                        push_utf8_codepoint(mut cb, ch.to_u64(), line, col)?
+                        let cs: str = cb.to_str() ?? ""
+                        chars_out.push(.Str(move cs))
+                    }
+                    move chars_out
+                }
+                _ => fail ScriptError.new(line, col, "for-of target must be an array or string")
+            }
+            let last: ScriptVal = .Null
+            let saved: u64 = env.scopes.len()
+            let parent: u64 = cur_scope_idx(env)
+            for i in 0..items.len() {
+                tick(mut env, line, col)?
+                push_scope(mut env, .Some(parent))
+                define_var(mut env, var_name, items[i].clone(), is_const)
+                let flow: Flow = try {
+                    eval_stmt(mut env, body)?
+                } catch {
+                    e => {
+                        env.scopes.truncate(saved)
+                        fail e
+                    }
+                }
+                env.scopes.truncate(saved)
+                match move flow {
+                    .Normal(v) => { last = move v }
+                    .Return(v) => { return .Return(move v) }
+                    .Break => { break }
+                    .Continue => { continue }
+                }
+            }
+            .Normal(move last)
+        }
+        .Break => .Break
+        .Continue => .Continue
+        .Return { value } => {
+            let v: ScriptVal = if value != NONE_ID {
+                eval_expr(mut env, value)?
+            } else {
+                .Null
+            }
+            .Return(move v)
+        }
+    }
+}
+
+priv fn eval_for_body(mut env: Env, line: u64, col: u64, init: u32, cond: u32, step: u32, body: u32) -> Flow needs { CommandDispatch } fails { ScriptError } {
+    if init != NONE_ID {
+        let init_flow: Flow = eval_stmt(mut env, init)?
+        match move init_flow {
+            .Return(v) => { return .Return(move v) }
+            .Break => { return .Normal(.Null) }
+            _ => {}
+        }
+    }
+    let last: ScriptVal = .Null
+    loop {
+        tick(mut env, line, col)?
+        if cond != NONE_ID {
+            let cval: ScriptVal = eval_expr(mut env, cond)?
+            if !cval.is_truthy() { break }
+        }
+        let flow: Flow = eval_stmt(mut env, body)?
+        match move flow {
+            .Normal(v) => { last = move v }
+            .Return(v) => { return .Return(move v) }
+            .Break => { break }
+            .Continue => {}
+        }
+        if step != NONE_ID {
+            let _ = eval_expr(mut env, step)?
+        }
+    }
+    .Normal(move last)
+}
+
+priv fn resolve_place(mut env: Env, expr_id: u32) -> Place needs { CommandDispatch } fails { ScriptError } {
+    let idx: u64 = expr_id.to_u64()
+    let line: u64 = env.prog.exprs[idx].line
+    let col: u64 = env.prog.exprs[idx].col
+    let kind: ExprKind = env.prog.exprs[idx].kind.clone()
+
+    match move kind {
+        .Ident(name) => {
+            let .Some((sidx, slot)) = lookup_var(env, name) else {
+                fail ScriptError.new(line, col, "undefined variable '$name'")
+            }
+            Place { scope_idx: sidx, slot_idx: slot, steps: [] }
+        }
+        .Member { object, field } => {
+            let place: Place = resolve_place(mut env, object)?
+            place.steps.push(.Field(move field))
+            place
+        }
+        .Index { object, index } => {
+            let place: Place = resolve_place(mut env, object)?
+            let idx_val: ScriptVal = eval_expr(mut env, index)?
+            match move idx_val {
+                .Str(k) => place.steps.push(.Field(move k))
+                .Num(n) => {
+                    if !std.f64.is_finite(n) || n < 0.0 || std.f64.trunc(n) != n {
+                        fail ScriptError.new(line, col, "array index must be a non-negative integer")
+                    }
+                    place.steps.push(.Index(n.to_u64()))
+                }
+                _ => fail ScriptError.new(line, col, "invalid index type")
+            }
+            place
+        }
+        _ => fail ScriptError.new(line, col, "invalid assignment target")
+    }
+}
+
+priv fn read_place(env: Env, place: Place, line: u64, col: u64) -> ScriptVal fails { ScriptError } {
+    let cur: ScriptVal = env.scopes[place.scope_idx].vars[place.slot_idx].val.clone()
+    for i in 0..place.steps.len() {
+        match place.steps[i] {
+            .Field(key) => {
+                cur = eval_member_val(cur, key, line, col)?
+            }
+            .Index(idx) => {
+                cur = match move cur {
+                    .Arr(items) => {
+                        if idx < items.len() { items[idx].clone() } else { .Null }
+                    }
+                    .Obj(entries) => {
+                        let key_str: str = "$idx"
+                        let found: ScriptVal = .Null
+                        for k in 0..entries.len() {
+                            if entries[k].0 == key_str {
+                                found = entries[k].1.clone()
+                                break
+                            }
+                        }
+                        move found
+                    }
+                    _ => fail ScriptError.new(line, col, "cannot index non-array value")
+                }
+            }
+        }
+    }
+    cur
+}
+
+priv fn write_at_steps(mut cur: ScriptVal, steps: [PlaceStep], step_i: u64, move new_val: ScriptVal, line: u64, col: u64) fails { ScriptError } {
+    if step_i >= steps.len() {
+        cur = move new_val
+        return
+    }
+    match steps[step_i] {
+        .Field(key) => {
+            let owned: ScriptVal = std.mem.replace(mut cur, .Null)
+            match move owned {
+                .Obj(entries) => {
+                    let mut_entries: Vec<(str, ScriptVal)> = move entries
+                    let found_idx: Option<u64> = .None
+                    for i in 0..mut_entries.len() {
+                        if mut_entries[i].0 == key {
+                            found_idx = .Some(i)
+                            break
+                        }
+                    }
+                    if found_idx is .Some(fi) {
+                        let err: Option<ScriptError> = try {
+                            write_at_steps(mut mut_entries[fi].1, steps, step_i + 1, move new_val, line, col)?
+                            .None
+                        } catch {
+                            e => .Some(move e)
+                        }
+                        cur = .Obj(move mut_entries)
+                        if err is .Some(e) { fail e }
+                    } else if step_i + 1 == steps.len() {
+                        mut_entries.push((key.clone(), move new_val))
+                        cur = .Obj(move mut_entries)
+                    } else {
+                        cur = .Obj(move mut_entries)
+                        fail ScriptError.new(line, col, "cannot assign nested property on missing key '$key'")
+                    }
+                }
+                other => {
+                    cur = move other
+                    fail ScriptError.new(line, col, "cannot set property '$key' on non-object")
+                }
+            }
+        }
+        .Index(arr_i) => {
+            let owned: ScriptVal = std.mem.replace(mut cur, .Null)
+            match move owned {
+                .Arr(items) => {
+                    let mut_items: Vec<ScriptVal> = move items
+                    if arr_i < mut_items.len() {
+                        let err: Option<ScriptError> = try {
+                            write_at_steps(mut mut_items[arr_i], steps, step_i + 1, move new_val, line, col)?
+                            .None
+                        } catch {
+                            e => .Some(move e)
+                        }
+                        cur = .Arr(move mut_items)
+                        if err is .Some(e) { fail e }
+                    } else if step_i + 1 == steps.len() && arr_i <= mut_items.len() + 1024 {
+                        mut_items.reserve((arr_i - mut_items.len()) + 1)
+                        while mut_items.len() < arr_i {
+                            mut_items.push(.Null)
+                        }
+                        mut_items.push(move new_val)
+                        cur = .Arr(move mut_items)
+                    } else {
+                        cur = .Arr(move mut_items)
+                        fail ScriptError.new(line, col, "array index $arr_i out of bounds")
+                    }
+                }
+                .Obj(entries) => {
+                    let key_str: str = "$arr_i"
+                    let mut_entries: Vec<(str, ScriptVal)> = move entries
+                    let found_idx: Option<u64> = .None
+                    for i in 0..mut_entries.len() {
+                        if mut_entries[i].0 == key_str {
+                            found_idx = .Some(i)
+                            break
+                        }
+                    }
+                    if found_idx is .Some(fi) {
+                        let err: Option<ScriptError> = try {
+                            write_at_steps(mut mut_entries[fi].1, steps, step_i + 1, move new_val, line, col)?
+                            .None
+                        } catch {
+                            e => .Some(move e)
+                        }
+                        cur = .Obj(move mut_entries)
+                        if err is .Some(e) { fail e }
+                    } else if step_i + 1 == steps.len() {
+                        mut_entries.push((move key_str, move new_val))
+                        cur = .Obj(move mut_entries)
+                    } else {
+                        cur = .Obj(move mut_entries)
+                        fail ScriptError.new(line, col, "cannot assign nested property on missing index")
+                    }
+                }
+                other => {
+                    cur = move other
+                    fail ScriptError.new(line, col, "cannot assign index on non-array")
+                }
+            }
+        }
+    }
+}
+
+priv fn write_place(mut env: Env, place: Place, move new_val: ScriptVal, line: u64, col: u64, allow_const_mutate: bool) fails { ScriptError } {
+    if place.steps.is_empty() {
+        if !allow_const_mutate && env.scopes[place.scope_idx].vars[place.slot_idx].is_const {
+            let vname: str = env.scopes[place.scope_idx].vars[place.slot_idx].name.clone()
+            fail ScriptError.new(line, col, "cannot reassign const variable '$vname'")
+        }
+        env.scopes[place.scope_idx].vars[place.slot_idx].val = move new_val
+        return
+    }
+    let steps_vec: Vec<PlaceStep> = place.steps.clone()
+    let steps_slice: [PlaceStep] = steps_vec.view_of()
+    write_at_steps(
+        mut env.scopes[place.scope_idx].vars[place.slot_idx].val,
+        steps_slice,
+        0,
+        move new_val,
+        line,
+        col
+    )?
+}
+
+priv fn eval_member_val(obj: ScriptVal, field: str, line: u64, col: u64) -> ScriptVal fails { ScriptError } {
+    match obj {
+        .Obj(entries) => {
+            for i in 0..entries.len() {
+                if entries[i].0 == field {
+                    return entries[i].1.clone()
+                }
+            }
+            .Null
+        }
+        .Arr(items) => {
+            if field == "length" {
+                .Num(items.len().to_f64())
+            } else {
+                .Null
+            }
+        }
+        .Str(s) => {
+            if field == "length" {
+                .Num(std.text.char_count(s).to_f64())
+            } else {
+                .Null
+            }
+        }
+        .Null => fail ScriptError.new(line, col, "cannot read property '$field' of null")
+        _ => .Null
+    }
+}
+
+priv fn eval_math_prop(field: str, line: u64, col: u64) -> ScriptVal fails { ScriptError } {
+    match field {
+        "PI" => .Num(std.f64.PI)
+        "TAU" => .Num(std.f64.TAU)
+        "E" => .Num(std.f64.E)
+        "SQRT2" => .Num(std.f64.sqrt(2.0))
+        "LN2" => .Num(std.f64.ln(2.0))
+        "LN10" => .Num(std.f64.ln(10.0))
+        _ => fail ScriptError.new(line, col, "unknown Math property '$field'")
+    }
+}
+
+priv fn eval_expr(mut env: Env, expr_id: u32) -> ScriptVal needs { CommandDispatch } fails { ScriptError } {
+    let idx: u64 = expr_id.to_u64()
+    let line: u64 = env.prog.exprs[idx].line
+    let col: u64 = env.prog.exprs[idx].col
+    tick(mut env, line, col)?
+
+    let kind: ExprKind = env.prog.exprs[idx].kind.clone()
+    match move kind {
+        .Null => .Null
+        .Bool(b) => .Bool(b)
+        .Num(n) => .Num(n)
+        .Str(s) => .Str(move s)
+        .Ident(name) => {
+            if name == "NaN" { return .Num(std.f64.NAN) }
+            if name == "Infinity" { return .Num(std.f64.INFINITY) }
+            let .Some((sidx, slot)) = lookup_var(env, name) else {
+                fail ScriptError.new(line, col, "undefined variable '$name'")
+            }
+            env.scopes[sidx].vars[slot].val.clone()
+        }
+        .Array { elems } => {
+            let out: Vec<ScriptVal> = Vec.with_capacity<ScriptVal>(elems.len())
+            for i in 0..elems.len() {
+                out.push(eval_expr(mut env, elems[i])?)
+            }
+            .Arr(move out)
+        }
+        .Object { keys, vals } => {
+            let entries: Vec<(str, ScriptVal)> = Vec.with_capacity<(str, ScriptVal)>(keys.len())
+            for i in 0..keys.len() {
+                let v: ScriptVal = eval_expr(mut env, vals[i])?
+                // Overwrite duplicate key in place to keep object keys unique.
+                let found_idx: Option<u64> = .None
+                for j in 0..entries.len() {
+                    if entries[j].0 == keys[i] {
+                        found_idx = .Some(j)
+                        break
+                    }
+                }
+                if found_idx is .Some(j) {
+                    entries[j].1 = move v
+                } else {
+                    entries.push((keys[i].clone(), move v))
+                }
+            }
+            .Obj(move entries)
+        }
+        .Template { parts, exprs } => {
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            for i in 0..parts.len() {
+                out.push_str(parts[i])
+                if i < exprs.len() {
+                    let v: ScriptVal = eval_expr(mut env, exprs[i])?
+                    out.push_str(v.to_display_str())
+                }
+            }
+            .Str(out.to_str() ?? "")
+        }
+        .Unary { op, operand } => {
+            let v: ScriptVal = eval_expr(mut env, operand)?
+            match op {
+                .Not => .Bool(!v.is_truthy())
+                .Neg => .Num(-val_to_num(v))
+                .Pos => .Num(val_to_num(v))
+                .BitNot => .Num((~f64_to_i32(val_to_num(v))).to_f64())
+                .Typeof => {
+                    let tname: str = match v {
+                        .Null => "object"
+                        .Bool(_) => "boolean"
+                        .Num(_) => "number"
+                        .Str(_) => "string"
+                        .Arr(_) => "object"
+                        .Obj(_) => "object"
+                    }
+                    .Str(move tname)
+                }
+            }
+        }
+        .Update { op, target, is_prefix } => {
+            let place: Place = resolve_place(mut env, target)?
+            let old_val: ScriptVal = read_place(env, place, line, col)?
+            let old_num: f64 = val_to_num(old_val)
+            let new_num: f64 = match op {
+                .Inc => old_num + 1.0
+                .Dec => old_num - 1.0
+            }
+            write_place(mut env, place, .Num(new_num), line, col, false)?
+            if is_prefix { .Num(new_num) } else { .Num(old_num) }
+        }
+        .Binary { op, left, right } => {
+            eval_binary(mut env, op, left, right)?
+        }
+        .Ternary { cond, then_expr, else_expr } => {
+            let cval: ScriptVal = eval_expr(mut env, cond)?
+            if cval.is_truthy() {
+                eval_expr(mut env, then_expr)?
+            } else {
+                eval_expr(mut env, else_expr)?
+            }
+        }
+        .Assign { op, target, value } => {
+            let place: Place = resolve_place(mut env, target)?
+            let new_val: ScriptVal = match op {
+                .Assign => eval_expr(mut env, value)?
+                .AddAssign => {
+                    let lhs: ScriptVal = read_place(env, place, line, col)?
+                    let rhs: ScriptVal = eval_expr(mut env, value)?
+                    apply_add(lhs, rhs)
+                }
+                .SubAssign => {
+                    let lhs: f64 = val_to_num(read_place(env, place, line, col)?)
+                    let rhs: f64 = val_to_num(eval_expr(mut env, value)?)
+                    .Num(lhs - rhs)
+                }
+                .MulAssign => {
+                    let lhs: f64 = val_to_num(read_place(env, place, line, col)?)
+                    let rhs: f64 = val_to_num(eval_expr(mut env, value)?)
+                    .Num(lhs * rhs)
+                }
+                .DivAssign => {
+                    let lhs: f64 = val_to_num(read_place(env, place, line, col)?)
+                    let rhs: f64 = val_to_num(eval_expr(mut env, value)?)
+                    .Num(lhs / rhs)
+                }
+                .ModAssign => {
+                    let lhs: f64 = val_to_num(read_place(env, place, line, col)?)
+                    let rhs: f64 = val_to_num(eval_expr(mut env, value)?)
+                    .Num(f64_rem(lhs, rhs))
+                }
+                .PowAssign => {
+                    let lhs: f64 = val_to_num(read_place(env, place, line, col)?)
+                    let rhs: f64 = val_to_num(eval_expr(mut env, value)?)
+                    .Num(std.f64.pow(lhs, rhs))
+                }
+            }
+            let ret: ScriptVal = new_val.clone()
+            write_place(mut env, place, move new_val, line, col, false)?
+            ret
+        }
+        .Member { object, field } => {
+            if env.prog.exprs[object.to_u64()].kind is .Ident(root_name) {
+                if root_name == "Math" && lookup_var(env, "Math").is_none() {
+                    return eval_math_prop(field, line, col)?
+                }
+            }
+            let obj_val: ScriptVal = eval_expr(mut env, object)?
+            eval_member_val(obj_val, field, line, col)?
+        }
+        .Index { object, index } => {
+            let obj_val: ScriptVal = eval_expr(mut env, object)?
+            let idx_val: ScriptVal = eval_expr(mut env, index)?
+            eval_index_val(obj_val, idx_val, line, col)?
+        }
+        .Call { callee, args } => {
+            eval_call(mut env, callee, move args, line, col)?
+        }
+        .ArrowFn { .. } => {
+            fail ScriptError.new(line, col, "function values cannot be used directly as data values")
+        }
+    }
+}
+
+priv fn f64_rem(a: f64, b: f64) -> f64 {
+    if b == 0.0 || !std.f64.is_finite(a) || std.f64.is_nan(b) {
+        return std.f64.NAN
+    }
+    if std.f64.is_infinite(b) {
+        return a
+    }
+    a - std.f64.trunc(a / b) * b
+}
+
+priv fn apply_add(lhs: ScriptVal, rhs: ScriptVal) -> ScriptVal {
+    if (lhs is .Str(_)) || (rhs is .Str(_)) {
+        let out: str = lhs.to_display_str()
+        out.push(rhs.to_display_str())
+        .Str(move out)
+    } else {
+        .Num(val_to_num(lhs) + val_to_num(rhs))
+    }
+}
+
+priv fn eval_binary(mut env: Env, op: BinOp, left_id: u32, right_id: u32) -> ScriptVal needs { CommandDispatch } fails { ScriptError } {
+    // Short-circuiting logical and nullish operators.
+    if op is .And {
+        let lhs: ScriptVal = eval_expr(mut env, left_id)?
+        if !lhs.is_truthy() { return lhs }
+        return eval_expr(mut env, right_id)?
+    }
+    if op is .Or {
+        let lhs: ScriptVal = eval_expr(mut env, left_id)?
+        if lhs.is_truthy() { return lhs }
+        return eval_expr(mut env, right_id)?
+    }
+    if op is .Nullish {
+        let lhs: ScriptVal = eval_expr(mut env, left_id)?
+        if !(lhs is .Null) { return lhs }
+        return eval_expr(mut env, right_id)?
+    }
+
+    let lhs: ScriptVal = eval_expr(mut env, left_id)?
+    let rhs: ScriptVal = eval_expr(mut env, right_id)?
+
+    match op {
+        .Add => apply_add(lhs, rhs)
+        .Sub => .Num(val_to_num(lhs) - val_to_num(rhs))
+        .Mul => .Num(val_to_num(lhs) * val_to_num(rhs))
+        .Div => .Num(val_to_num(lhs) / val_to_num(rhs))
+        .Mod => .Num(f64_rem(val_to_num(lhs), val_to_num(rhs)))
+        .Pow => .Num(std.f64.pow(val_to_num(lhs), val_to_num(rhs)))
+        .BitOr => .Num((f64_to_i32(val_to_num(lhs)) | f64_to_i32(val_to_num(rhs))).to_f64())
+        .BitXor => .Num((f64_to_i32(val_to_num(lhs)) ^ f64_to_i32(val_to_num(rhs))).to_f64())
+        .BitAnd => .Num((f64_to_i32(val_to_num(lhs)) & f64_to_i32(val_to_num(rhs))).to_f64())
+        .Shl => {
+            let l: i32 = f64_to_i32(val_to_num(lhs))
+            let sh: i32 = f64_to_i32(val_to_num(rhs)) & 31
+            .Num((l << sh).to_f64())
+        }
+        .Shr => {
+            let l: i32 = f64_to_i32(val_to_num(lhs))
+            let sh: i32 = f64_to_i32(val_to_num(rhs)) & 31
+            .Num((l >> sh).to_f64())
+        }
+        .StrictEq => .Bool(val_strict_eq(lhs, rhs))
+        .StrictNeq => .Bool(!val_strict_eq(lhs, rhs))
+        .Eq => .Bool(val_loose_eq(lhs, rhs))
+        .Neq => .Bool(!val_loose_eq(lhs, rhs))
+        .Lt => eval_compare(lhs, rhs, -1, false)
+        .Lte => eval_compare(lhs, rhs, -1, true)
+        .Gt => eval_compare(lhs, rhs, 1, false)
+        .Gte => eval_compare(lhs, rhs, 1, true)
+        .And | .Or | .Nullish => .Null
+    }
+}
+
+priv fn eval_compare(lhs: ScriptVal, rhs: ScriptVal, dir: i64, allow_eq: bool) -> ScriptVal {
+    if (lhs is .Str(ls)) && (rhs is .Str(rs)) {
+        let res: bool = if dir < 0 {
+            if allow_eq { ls <= rs } else { ls < rs }
+        } else {
+            if allow_eq { ls >= rs } else { ls > rs }
+        }
+        return .Bool(res)
+    }
+    let ln: f64 = val_to_num(lhs)
+    let rn: f64 = val_to_num(rhs)
+    let res: bool = if dir < 0 {
+        if allow_eq { ln <= rn } else { ln < rn }
+    } else {
+        if allow_eq { ln >= rn } else { ln > rn }
+    }
+    .Bool(res)
+}
+
+priv fn char_byte_offset(s: str, char_idx: u64) -> u64 {
+    let at: u64 = 0
+    let count: u64 = 0
+    let len: u64 = s.len()
+    while at < len && count < char_idx {
+        let d: std.text.Decoded = std.text.decode_char(s, at)
+        at += d.len
+        count += 1
+    }
+    at
+}
+
+priv fn eval_index_val(obj: ScriptVal, idx_val: ScriptVal, line: u64, col: u64) -> ScriptVal fails { ScriptError } {
+    match obj {
+        .Arr(items) => {
+            if idx_val is .Str(key) {
+                if key == "length" { return .Num(items.len().to_f64()) }
+                return .Null
+            }
+            let n: f64 = val_to_num(idx_val)
+            if !std.f64.is_finite(n) || n < 0.0 || std.f64.trunc(n) != n {
+                return .Null
+            }
+            let i: u64 = n.to_u64()
+            if i < items.len() { items[i].clone() } else { .Null }
+        }
+        .Obj(entries) => {
+            let key: str = idx_val.to_display_str()
+            for i in 0..entries.len() {
+                if entries[i].0 == key {
+                    return entries[i].1.clone()
+                }
+            }
+            .Null
+        }
+        .Str(s) => {
+            let n: f64 = val_to_num(idx_val)
+            if !std.f64.is_finite(n) || n < 0.0 || std.f64.trunc(n) != n {
+                return .Null
+            }
+            let ci: u64 = n.to_u64()
+            let total: u64 = std.text.char_count(s)
+            if ci >= total { return .Null }
+            let start: u64 = char_byte_offset(s, ci)
+            let d: std.text.Decoded = std.text.decode_char(s, start)
+            let sub: view str = s[start..(start + d.len)]
+            .Str(sub.to_owned())
+        }
+        .Null => fail ScriptError.new(line, col, "cannot index null")
+        _ => .Null
+    }
+}
+
+/// Extracts a dotted identifier path such as `["solid", "box"]` if `expr_id` is a pure member chain.
+priv fn collect_dotted_path(prog: Program, expr_id: u32, mut parts: Vec<str>) -> bool {
+    match prog.exprs[expr_id.to_u64()].kind {
+        .Ident(name) => {
+            parts.push(name.clone())
+            true
+        }
+        .Member { object, field } => {
+            if !collect_dotted_path(prog, object, mut parts) { return false }
+            parts.push(field.clone())
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn eval_args(mut env: Env, arg_ids: Vec<u32>) -> Vec<ScriptVal> needs { CommandDispatch } fails { ScriptError } {
+    let out: Vec<ScriptVal> = Vec.with_capacity<ScriptVal>(arg_ids.len())
+    for i in 0..arg_ids.len() {
+        out.push(eval_expr(mut env, arg_ids[i])?)
+    }
+    out
+}
+
+priv fn eval_call(mut env: Env, callee_id: u32, move arg_ids: Vec<u32>, line: u64, col: u64) -> ScriptVal needs { CommandDispatch } fails { ScriptError } {
+    let ckind: ExprKind = env.prog.exprs[callee_id.to_u64()].kind.clone()
+
+    // Direct identifier call: user function or global built-in.
+    if ckind is .Ident(name) {
+        if lookup_fn(env, name) is .Some(fdef) {
+            let args: Vec<ScriptVal> = eval_args(mut env, arg_ids)?
+            return invoke_user_fn(mut env, move fdef, move args, line, col)?
+        }
+        let args: Vec<ScriptVal> = eval_args(mut env, arg_ids)?
+        return eval_global_builtin(mut env, name, move args, line, col)?
+    }
+
+    // Dotted call: built-in namespace, method on a value, or CAD command dispatch.
+    if ckind is .Member { object, field } {
+        let dotted: Vec<str> = []
+        let is_dotted: bool = collect_dotted_path(env.prog, callee_id, mut dotted)
+        if is_dotted && dotted.len() >= 2 {
+            let root: str = dotted[0].clone()
+            let root_is_bound: bool = lookup_var(env, root).is_some()
+
+            // Built-in namespaces when not shadowed by a user variable.
+            if !root_is_bound {
+                if root == "Math" && dotted.len() == 2 {
+                    let args: Vec<ScriptVal> = eval_args(mut env, arg_ids)?
+                    return eval_math_call(field, move args, line, col)?
+                }
+                if root == "Array" && dotted.len() == 2 {
+                    let args: Vec<ScriptVal> = eval_args(mut env, arg_ids)?
+                    return eval_array_static(field, move args, line, col)?
+                }
+                if root == "Object" && dotted.len() == 2 {
+                    let args: Vec<ScriptVal> = eval_args(mut env, arg_ids)?
+                    return eval_object_static(field, move args, line, col)?
+                }
+                if root == "JSON" && dotted.len() == 2 {
+                    let args: Vec<ScriptVal> = eval_args(mut env, arg_ids)?
+                    return eval_json_static(field, move args, line, col)?
+                }
+                if root == "console" && dotted.len() == 2 {
+                    let args: Vec<ScriptVal> = eval_args(mut env, arg_ids)?
+                    return eval_console_call(mut env, field, move args, line, col)?
+                }
+                // Unbound dotted path dispatches as a SolidCraft CAD command (e.g. `solid.box`, `sketch.constraint.fix`).
+                let cmd_id: str = std.text.join(dotted, ".")
+                let args: Vec<ScriptVal> = eval_args(mut env, arg_ids)?
+                let params: ScriptVal = if !args.is_empty() { args[0].clone() } else { .Obj([]) }
+                let opts: Option<ScriptVal> = if args.len() >= 2 { .Some(args[1].clone()) } else { .None }
+                return dispatch_cad_command(mut env, cmd_id, move params, move opts, line, col)?
+            }
+        }
+
+        // Value method call (arrays and strings).
+        return eval_method_call(mut env, object, field, move arg_ids, line, col)?
+    }
+
+    fail ScriptError.new(line, col, "callee is not callable")
+}
+
+priv fn invoke_user_fn(mut env: Env, move fdef: FnDef, move args: Vec<ScriptVal>, line: u64, col: u64) -> ScriptVal needs { CommandDispatch } fails { ScriptError } {
+    if env.call_depth >= env.limits.max_call_depth {
+        fail ScriptError.new(line, col, "maximum call depth exceeded (${env.limits.max_call_depth})")
+    }
+    env.call_depth += 1
+    let saved_scopes: u64 = env.scopes.len()
+    push_scope(mut env, .Some(fdef.def_scope))
+
+    let res: Result<ScriptVal, ScriptError> = try {
+        for i in 0..fdef.params.len() {
+            let pval: ScriptVal = if i < args.len() {
+                args[i].clone()
+            } else if fdef.defaults[i] != NONE_ID {
+                eval_expr(mut env, fdef.defaults[i])?
+            } else {
+                .Null
+            }
+            define_var(mut env, fdef.params[i], move pval, false)
+        }
+        if fdef.is_block {
+            let flow: Flow = eval_stmt_list(mut env, fdef.block_body)?
+            match move flow {
+                .Normal(_) => .Null
+                .Return(v) => move v
+                .Break => fail ScriptError.new(line, col, "'break' used outside of a loop")
+                .Continue => fail ScriptError.new(line, col, "'continue' used outside of a loop")
+            }
+        } else {
+            eval_expr(mut env, fdef.expr_body)?
+        }
+    }
+
+    env.scopes.truncate(saved_scopes)
+    env.call_depth -= 1
+
+    match move res {
+        .Ok(v) => move v
+        .Err(e) => fail e
+    }
+}
+
+priv fn eval_global_builtin(mut env: Env, name: str, move args: Vec<ScriptVal>, line: u64, col: u64) -> ScriptVal needs { CommandDispatch } fails { ScriptError } {
+    if name == "Number" {
+        if args.is_empty() { return .Num(0.0) }
+        return .Num(val_to_num(args[0]))
+    }
+    if name == "String" {
+        if args.is_empty() { return .Str("") }
+        return .Str(args[0].to_display_str())
+    }
+    if name == "Boolean" {
+        if args.is_empty() { return .Bool(false) }
+        return .Bool(args[0].is_truthy())
+    }
+    if name == "isNaN" {
+        if args.is_empty() { return .Bool(true) }
+        return .Bool(std.f64.is_nan(val_to_num(args[0])))
+    }
+    if name == "isFinite" {
+        if args.is_empty() { return .Bool(false) }
+        return .Bool(std.f64.is_finite(val_to_num(args[0])))
+    }
+    if name == "parseFloat" {
+        if args.is_empty() { return .Num(std.f64.NAN) }
+        let s: str = args[0].to_display_str().trim()
+        return .Num(std.num.parse_f64(s) ?? std.f64.NAN)
+    }
+    if name == "parseInt" {
+        if args.is_empty() { return .Num(std.f64.NAN) }
+        let s: str = args[0].to_display_str().trim()
+        let i_opt: Option<i64> = try std.num.parse_i64(s)
+        if i_opt is .Some(n) {
+            return .Num(n.to_f64())
+        }
+        if (try std.num.parse_f64(s)) is .Ok(f) {
+            return .Num(std.f64.trunc(f))
+        }
+        return .Num(std.f64.NAN)
+    }
+    if name == "print" {
+        push_log_line(mut env, args)
+        return .Null
+    }
+    if name == "assert" {
+        let ok: bool = if args.is_empty() { false } else { args[0].is_truthy() }
+        if !ok {
+            let msg: str = if args.len() >= 2 {
+                args[1].to_display_str()
+            } else {
+                "assertion failed"
+            }
+            fail ScriptError.new(line, col, msg)
+        }
+        return .Null
+    }
+    if name == "call" {
+        if args.is_empty() {
+            fail ScriptError.new(line, col, "call() requires a command id string")
+        }
+        let .Some(cmd_id) = args[0].as_str() else {
+            fail ScriptError.new(line, col, "call() first argument must be a string")
+        }
+        let params: ScriptVal = if args.len() >= 2 { args[1].clone() } else { .Obj([]) }
+        let opts: Option<ScriptVal> = if args.len() >= 3 { .Some(args[2].clone()) } else { .None }
+        return dispatch_cad_command(mut env, cmd_id, move params, move opts, line, col)?
+    }
+    if name == "measure" {
+        let body_opt: Option<str> = .None
+        let opts: Option<ScriptVal> = .None
+        if !args.is_empty() {
+            if args[0] is .Str(bname) {
+                body_opt = .Some(bname.clone())
+                if args.len() >= 2 { opts = .Some(args[1].clone()) }
+            } else if args[0] is .Obj(_) {
+                if args[0].obj_get("body") is .Some(bv) {
+                    body_opt = bv.as_str()
+                }
+                if args[0].obj_get("expect").is_some() {
+                    opts = .Some(args[0].clone())
+                } else if args.len() >= 2 {
+                    opts = .Some(args[1].clone())
+                }
+            }
+        }
+        return dispatch_measure(mut env, move body_opt, move opts, line, col)?
+    }
+
+    fail ScriptError.new(line, col, "undefined function '$name'")
+}
+
+priv fn push_log_line(mut env: Env, args: Vec<ScriptVal>) {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..args.len() {
+        if i > 0 { out.push_byte(' ') }
+        out.push_str(args[i].to_display_str())
+    }
+    env.logs.push(out.to_str() ?? "")
+}
+
+priv fn eval_console_call(mut env: Env, method: str, move args: Vec<ScriptVal>, line: u64, col: u64) -> ScriptVal fails { ScriptError } {
+    if method == "log" || method == "info" || method == "warn" || method == "error" {
+        push_log_line(mut env, args)
+        return .Null
+    }
+    fail ScriptError.new(line, col, "unknown console method '$method'")
+}
+
+priv fn eval_math_call(method: str, move args: Vec<ScriptVal>, line: u64, col: u64) -> ScriptVal fails { ScriptError } {
+    let a0: f64 = if !args.is_empty() { val_to_num(args[0]) } else { std.f64.NAN }
+    let a1: f64 = if args.len() >= 2 { val_to_num(args[1]) } else { std.f64.NAN }
+
+    match method {
+        "sin" => .Num(std.f64.sin(a0))
+        "cos" => .Num(std.f64.cos(a0))
+        "tan" => .Num(std.f64.tan(a0))
+        "asin" => .Num(std.f64.asin(a0))
+        "acos" => .Num(std.f64.acos(a0))
+        "atan" => .Num(std.f64.atan(a0))
+        "atan2" => .Num(std.f64.atan2(a0, a1))
+        "sqrt" => .Num(std.f64.sqrt(a0))
+        "cbrt" => .Num(std.f64.cbrt(a0))
+        "abs" => .Num(std.f64.abs(a0))
+        "floor" => .Num(std.f64.floor(a0))
+        "ceil" => .Num(std.f64.ceil(a0))
+        "round" => .Num(std.f64.round(a0))
+        "trunc" => .Num(std.f64.trunc(a0))
+        "sign" => {
+            if std.f64.is_nan(a0) || a0 == 0.0 { .Num(a0) }
+            else if a0 > 0.0 { .Num(1.0) }
+            else { .Num(-1.0) }
+        }
+        "pow" => .Num(std.f64.pow(a0, a1))
+        "exp" => .Num(std.f64.exp(a0))
+        "log" => .Num(std.f64.ln(a0))
+        "log2" => .Num(std.f64.log2(a0))
+        "log10" => .Num(std.f64.log10(a0))
+        "min" => {
+            if args.is_empty() { return .Num(std.f64.INFINITY) }
+            let acc: f64 = val_to_num(args[0])
+            for i in 1..args.len() {
+                let x: f64 = val_to_num(args[i])
+                if std.f64.is_nan(acc) || std.f64.is_nan(x) {
+                    acc = std.f64.NAN
+                } else if x < acc {
+                    acc = x
+                }
+            }
+            .Num(acc)
+        }
+        "max" => {
+            if args.is_empty() { return .Num(std.f64.NEG_INFINITY) }
+            let acc: f64 = val_to_num(args[0])
+            for i in 1..args.len() {
+                let x: f64 = val_to_num(args[i])
+                if std.f64.is_nan(acc) || std.f64.is_nan(x) {
+                    acc = std.f64.NAN
+                } else if x > acc {
+                    acc = x
+                }
+            }
+            .Num(acc)
+        }
+        "hypot" => {
+            if args.is_empty() { return .Num(0.0) }
+            let acc: f64 = std.f64.abs(val_to_num(args[0]))
+            for i in 1..args.len() {
+                acc = std.f64.hypot(acc, val_to_num(args[i]))
+            }
+            .Num(acc)
+        }
+        _ => fail ScriptError.new(line, col, "unknown Math method '$method'")
+    }
+}
+
+priv fn eval_array_static(method: str, move args: Vec<ScriptVal>, line: u64, col: u64) -> ScriptVal fails { ScriptError } {
+    if method == "isArray" {
+        if args.is_empty() { return .Bool(false) }
+        return .Bool(args[0] is .Arr(_))
+    }
+    fail ScriptError.new(line, col, "unknown Array method '$method'")
+}
+
+priv fn eval_object_static(method: str, move args: Vec<ScriptVal>, line: u64, col: u64) -> ScriptVal fails { ScriptError } {
+    if method == "keys" {
+        if args.is_empty() { return .Arr([]) }
+        match args[0] {
+            .Obj(entries) => {
+                let out: Vec<ScriptVal> = Vec.with_capacity<ScriptVal>(entries.len())
+                for i in 0..entries.len() {
+                    out.push(.Str(entries[i].0.clone()))
+                }
+                return .Arr(move out)
+            }
+            _ => return .Arr([])
+        }
+    }
+    if method == "values" {
+        if args.is_empty() { return .Arr([]) }
+        match args[0] {
+            .Obj(entries) => {
+                let out: Vec<ScriptVal> = Vec.with_capacity<ScriptVal>(entries.len())
+                for i in 0..entries.len() {
+                    out.push(entries[i].1.clone())
+                }
+                return .Arr(move out)
+            }
+            _ => return .Arr([])
+        }
+    }
+    if method == "entries" {
+        if args.is_empty() { return .Arr([]) }
+        match args[0] {
+            .Obj(entries) => {
+                let out: Vec<ScriptVal> = Vec.with_capacity<ScriptVal>(entries.len())
+                for i in 0..entries.len() {
+                    out.push(.Arr([.Str(entries[i].0.clone()), entries[i].1.clone()]))
+                }
+                return .Arr(move out)
+            }
+            _ => return .Arr([])
+        }
+    }
+    fail ScriptError.new(line, col, "unknown Object method '$method'")
+}
+
+priv fn eval_json_static(method: str, move args: Vec<ScriptVal>, line: u64, col: u64) -> ScriptVal fails { ScriptError } {
+    if method == "stringify" {
+        let v: ScriptVal = if args.is_empty() { .Null } else { args[0].clone() }
+        return .Str(to_json(v))
+    }
+    if method == "parse" {
+        if args.is_empty() {
+            fail ScriptError.new(line, col, "JSON.parse requires a string argument")
+        }
+        let .Some(s) = args[0].as_str() else {
+            fail ScriptError.new(line, col, "JSON.parse argument must be a string")
+        }
+        let parsed: ScriptVal = try {
+            from_json(s)?
+        } catch {
+            e => fail ScriptError.new(line, col, e.message)
+        }
+        return parsed
+    }
+    fail ScriptError.new(line, col, "unknown JSON method '$method'")
+}
+
+priv fn clamp_slice_idx(raw: f64, len: u64) -> u64 {
+    if std.f64.is_nan(raw) { return 0 }
+    if raw < 0.0 {
+        let adj: f64 = len.to_f64() + std.f64.trunc(raw)
+        if adj <= 0.0 { 0 } else { adj.to_u64() }
+    } else {
+        let idx: u64 = std.f64.trunc(raw).to_u64()
+        if idx > len { len } else { idx }
+    }
+}
+
+priv fn extract_callback(env: Env, arg_id: u32, line: u64, col: u64) -> FnDef fails { ScriptError } {
+    match env.prog.exprs[arg_id.to_u64()].kind {
+        .ArrowFn { params, defaults, expr_body, block_body, is_block } => {
+            FnDef {
+                name: "<arrow>"
+                params: params.clone()
+                defaults: defaults.clone()
+                expr_body
+                block_body: block_body.clone()
+                is_block
+                def_scope: cur_scope_idx(env)
+            }
+        }
+        .Ident(fname) => {
+            let .Some(fdef) = lookup_fn(env, fname) else {
+                fail ScriptError.new(line, col, "expected callback function, got '$fname'")
+            }
+            move fdef
+        }
+        _ => fail ScriptError.new(line, col, "expected callback function")
+    }
+}
+
+priv fn eval_method_call(mut env: Env, recv_id: u32, method: str, move arg_ids: Vec<u32>, line: u64, col: u64) -> ScriptVal needs { CommandDispatch } fails { ScriptError } {
+    // Handle mutating array methods (`push`, `pop`, `reverse`) on assignable places.
+    if method == "push" || method == "pop" || method == "reverse" {
+        let place_opt: Option<Place> = match env.prog.exprs[recv_id.to_u64()].kind {
+            .Ident(_) | .Member { .. } | .Index { .. } => .Some(resolve_place(mut env, recv_id)?)
+            _ => .None
+        }
+        let args: Vec<ScriptVal> = eval_args(mut env, arg_ids)?
+        if place_opt is .Some(place) {
+            let recv_val: ScriptVal = read_place(env, place, line, col)?
+            match move recv_val {
+                .Arr(items) => {
+                    let mut_items: Vec<ScriptVal> = move items
+                    if method == "push" {
+                        for i in 0..args.len() {
+                            mut_items.push(args[i].clone())
+                        }
+                        let new_len: f64 = mut_items.len().to_f64()
+                        write_place(mut env, place, .Arr(move mut_items), line, col, true)?
+                        return .Num(new_len)
+                    }
+                    if method == "pop" {
+                        let popped: ScriptVal = if mut_items.is_empty() {
+                            .Null
+                        } else {
+                            let last_i: u64 = mut_items.len() - 1
+                            let v: ScriptVal = mut_items[last_i].clone()
+                            mut_items.truncate(last_i)
+                            move v
+                        }
+                        write_place(mut env, place, .Arr(move mut_items), line, col, true)?
+                        return popped
+                    }
+                    mut_items.reverse()
+                    let res_arr: ScriptVal = .Arr(mut_items.clone())
+                    write_place(mut env, place, .Arr(move mut_items), line, col, true)?
+                    return res_arr
+                }
+                _ => fail ScriptError.new(line, col, "method '$method' requires an array receiver")
+            }
+        }
+        let recv_val: ScriptVal = eval_expr(mut env, recv_id)?
+        match move recv_val {
+            .Arr(items) => {
+                let mut_items: Vec<ScriptVal> = move items
+                if method == "push" {
+                    return .Num((mut_items.len() + args.len()).to_f64())
+                }
+                if method == "pop" {
+                    if mut_items.is_empty() { return .Null }
+                    return mut_items[mut_items.len() - 1].clone()
+                }
+                mut_items.reverse()
+                return .Arr(move mut_items)
+            }
+            _ => fail ScriptError.new(line, col, "method '$method' requires an array receiver")
+        }
+    }
+
+    // Handle higher-order array methods before eagerly evaluating callback AST arguments.
+    if method == "map" || method == "filter" || method == "forEach" || method == "reduce" || method == "some" || method == "every" || method == "find" {
+        let recv_val: ScriptVal = eval_expr(mut env, recv_id)?
+        let .Arr(items) = move recv_val else {
+            fail ScriptError.new(line, col, "method '$method' requires an array receiver")
+        }
+        if arg_ids.is_empty() {
+            fail ScriptError.new(line, col, "method '$method' requires a callback function")
+        }
+        let cb: FnDef = extract_callback(env, arg_ids[0], line, col)?
+        if method == "map" {
+            let out: Vec<ScriptVal> = Vec.with_capacity<ScriptVal>(items.len())
+            for i in 0..items.len() {
+                let r: ScriptVal = invoke_user_fn(mut env, cb.clone(), [items[i].clone(), .Num(i.to_f64())], line, col)?
+                out.push(move r)
+            }
+            return .Arr(move out)
+        }
+        if method == "filter" {
+            let out: Vec<ScriptVal> = []
+            for i in 0..items.len() {
+                let keep: ScriptVal = invoke_user_fn(mut env, cb.clone(), [items[i].clone(), .Num(i.to_f64())], line, col)?
+                if keep.is_truthy() { out.push(items[i].clone()) }
+            }
+            return .Arr(move out)
+        }
+        if method == "forEach" {
+            for i in 0..items.len() {
+                let _ = invoke_user_fn(mut env, cb.clone(), [items[i].clone(), .Num(i.to_f64())], line, col)?
+            }
+            return .Null
+        }
+        if method == "some" {
+            for i in 0..items.len() {
+                let hit: ScriptVal = invoke_user_fn(mut env, cb.clone(), [items[i].clone(), .Num(i.to_f64())], line, col)?
+                if hit.is_truthy() { return .Bool(true) }
+            }
+            return .Bool(false)
+        }
+        if method == "every" {
+            for i in 0..items.len() {
+                let ok: ScriptVal = invoke_user_fn(mut env, cb.clone(), [items[i].clone(), .Num(i.to_f64())], line, col)?
+                if !ok.is_truthy() { return .Bool(false) }
+            }
+            return .Bool(true)
+        }
+        if method == "find" {
+            for i in 0..items.len() {
+                let hit: ScriptVal = invoke_user_fn(mut env, cb.clone(), [items[i].clone(), .Num(i.to_f64())], line, col)?
+                if hit.is_truthy() { return items[i].clone() }
+            }
+            return .Null
+        }
+        // `reduce(cb, initial?)`
+        let has_init: bool = arg_ids.len() >= 2
+        if !has_init && items.is_empty() {
+            fail ScriptError.new(line, col, "reduce of empty array with no initial value")
+        }
+        let acc: ScriptVal = if has_init {
+            eval_expr(mut env, arg_ids[1])?
+        } else {
+            items[0].clone()
+        }
+        let start_i: u64 = if has_init { 0 } else { 1 }
+        for i in start_i..items.len() {
+            acc = invoke_user_fn(mut env, cb.clone(), [move acc, items[i].clone(), .Num(i.to_f64())], line, col)?
+        }
+        return acc
+    }
+
+    let recv: ScriptVal = eval_expr(mut env, recv_id)?
+    let args: Vec<ScriptVal> = eval_args(mut env, arg_ids)?
+
+    match recv {
+        .Arr(items) => eval_array_method(items, method, args, line, col)?
+        .Str(s) => eval_string_method(s, method, args, line, col)?
+        _ => fail ScriptError.new(line, col, "unknown method '$method'")
+    }
+}
+
+priv fn eval_array_method(items: Vec<ScriptVal>, method: str, args: Vec<ScriptVal>, line: u64, col: u64) -> ScriptVal fails { ScriptError } {
+    if method == "slice" {
+        let len: u64 = items.len()
+        let start: u64 = if !args.is_empty() && !(args[0] is .Null) {
+            clamp_slice_idx(val_to_num(args[0]), len)
+        } else {
+            0
+        }
+        let end: u64 = if args.len() >= 2 && !(args[1] is .Null) {
+            clamp_slice_idx(val_to_num(args[1]), len)
+        } else {
+            len
+        }
+        let out: Vec<ScriptVal> = []
+        if start < end {
+            for i in start..end {
+                out.push(items[i].clone())
+            }
+        }
+        return .Arr(move out)
+    }
+    if method == "join" {
+        let sep: str = if !args.is_empty() && !(args[0] is .Null) {
+            args[0].to_display_str()
+        } else {
+            ","
+        }
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        for i in 0..items.len() {
+            if i > 0 { out.push_str(sep) }
+            if !(items[i] is .Null) {
+                out.push_str(items[i].to_display_str())
+            }
+        }
+        return .Str(out.to_str() ?? "")
+    }
+    if method == "includes" {
+        let needle: ScriptVal = if args.is_empty() { .Null } else { args[0].clone() }
+        for i in 0..items.len() {
+            if val_strict_eq(items[i], needle) { return .Bool(true) }
+        }
+        return .Bool(false)
+    }
+    if method == "indexOf" {
+        let needle: ScriptVal = if args.is_empty() { .Null } else { args[0].clone() }
+        for i in 0..items.len() {
+            if val_strict_eq(items[i], needle) { return .Num(i.to_f64()) }
+        }
+        return .Num(-1.0)
+    }
+    if method == "concat" {
+        let out: Vec<ScriptVal> = items.clone()
+        for i in 0..args.len() {
+            match args[i] {
+                .Arr(more) => {
+                    for j in 0..more.len() {
+                        out.push(more[j].clone())
+                    }
+                }
+                other => out.push(other.clone())
+            }
+        }
+        return .Arr(move out)
+    }
+    fail ScriptError.new(line, col, "unknown array method '$method'")
+}
+
+priv fn eval_string_method(s: str, method: str, args: Vec<ScriptVal>, line: u64, col: u64) -> ScriptVal fails { ScriptError } {
+    if method == "slice" {
+        let total: u64 = std.text.char_count(s)
+        let start: u64 = if !args.is_empty() && !(args[0] is .Null) {
+            clamp_slice_idx(val_to_num(args[0]), total)
+        } else {
+            0
+        }
+        let end: u64 = if args.len() >= 2 && !(args[1] is .Null) {
+            clamp_slice_idx(val_to_num(args[1]), total)
+        } else {
+            total
+        }
+        if start >= end { return .Str("") }
+        let b0: u64 = char_byte_offset(s, start)
+        let b1: u64 = char_byte_offset(s, end)
+        let sub: view str = s[b0..b1]
+        return .Str(sub.to_owned())
+    }
+    if method == "includes" {
+        let needle: str = if args.is_empty() { "" } else { args[0].to_display_str() }
+        return .Bool(s.contains(needle))
+    }
+    if method == "trim" {
+        return .Str(s.trim())
+    }
+    if method == "toLowerCase" {
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        for c in s.chars() {
+            let lc: std.text.Char = std.text.lower_char(c)
+            push_utf8_codepoint(mut out, lc.to_u64(), line, col)?
+        }
+        return .Str(out.to_str() ?? "")
+    }
+    if method == "toUpperCase" {
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        for c in s.chars() {
+            let uc: std.text.Char = std.text.upper_char(c)
+            push_utf8_codepoint(mut out, uc.to_u64(), line, col)?
+        }
+        return .Str(out.to_str() ?? "")
+    }
+    if method == "startsWith" {
+        let prefix: str = if args.is_empty() { "" } else { args[0].to_display_str() }
+        return .Bool(s.starts_with(prefix))
+    }
+    if method == "endsWith" {
+        let suffix: str = if args.is_empty() { "" } else { args[0].to_display_str() }
+        return .Bool(s.ends_with(suffix))
+    }
+    if method == "split" {
+        let sep: str = if args.is_empty() { "" } else { args[0].to_display_str() }
+        let out: Vec<ScriptVal> = []
+        if sep.is_empty() {
+            for c in s.chars() {
+                let cb: std.bytes.Bytes = std.bytes.Bytes.new()
+                push_utf8_codepoint(mut cb, c.to_u64(), line, col)?
+                out.push(.Str(cb.to_str() ?? ""))
+            }
+        } else {
+            let parts: Vec<str> = s.split(sep)
+            for i in 0..parts.len() {
+                out.push(.Str(parts[i].clone()))
+            }
+        }
+        return .Arr(move out)
+    }
+    if method == "replace" {
+        let from: str = if !args.is_empty() { args[0].to_display_str() } else { "" }
+        let to: str = if args.len() >= 2 { args[1].to_display_str() } else { "" }
+        return .Str(s.replace(from, to))
+    }
+    if method == "indexOf" {
+        let needle: str = if args.is_empty() { "" } else { args[0].to_display_str() }
+        if needle.is_empty() { return .Num(0.0) }
+        let byte_pos: u64 = try {
+            s.find(needle)?
+        } catch {
+            NotFound => return .Num(-1.0)
+        }
+        let prefix: view str = s[0..byte_pos]
+        return .Num(std.text.char_count(prefix.to_owned()).to_f64())
+    }
+    fail ScriptError.new(line, col, "unknown string method '$method'")
+}
+
+priv fn dispatch_cad_command(mut env: Env, cmd_id: str, move params: ScriptVal, move opts: Option<ScriptVal>, line: u64, col: u64) -> ScriptVal needs { CommandDispatch } fails { ScriptError } {
+    if env.commands_run >= env.limits.max_commands {
+        fail ScriptError.new(line, col, "script command limit exceeded (${env.limits.max_commands} commands)")
+    }
+    env.commands_run += 1
+    let params_json: str = to_json(params)
+    let reply_json: str = try {
+        CommandDispatch.exec(cmd_id, params_json)?
+    } catch {
+        e => {
+            if e.line == 0 {
+                fail ScriptError.new(line, col, e.message)
+            }
+            fail e
+        }
+    }
+    let reply: ScriptVal = try {
+        from_json(reply_json)?
+    } catch {
+        e => fail ScriptError.new(line, col, "command '$cmd_id' returned invalid JSON: ${e.message}")
+    }
+    if opts is .Some(opts_val) {
+        check_command_expect(cmd_id, reply, opts_val, line, col)?
+    }
+    reply
+}
+
+priv fn dispatch_measure(mut env: Env, move body_opt: Option<str>, move opts: Option<ScriptVal>, line: u64, col: u64) -> ScriptVal needs { CommandDispatch } fails { ScriptError } {
+    if env.commands_run >= env.limits.max_commands {
+        fail ScriptError.new(line, col, "script command limit exceeded (${env.limits.max_commands} commands)")
+    }
+    env.commands_run += 1
+    let reply_json: str = try {
+        CommandDispatch.measure(body_opt)?
+    } catch {
+        e => {
+            if e.line == 0 {
+                fail ScriptError.new(line, col, e.message)
+            }
+            fail e
+        }
+    }
+    let reply: ScriptVal = try {
+        from_json(reply_json)?
+    } catch {
+        e => fail ScriptError.new(line, col, "measure() returned invalid JSON: ${e.message}")
+    }
+    if opts is .Some(opts_val) {
+        check_command_expect("measure", reply, opts_val, line, col)?
+    }
+    reply
+}
+
+priv fn lookup_reply_volume(reply: ScriptVal) -> Option<f64> {
+    if reply.obj_get("volume") is .Some(v) {
+        if v.as_num() is .Some(n) { return .Some(n) }
+    }
+    if reply.obj_get("metrics") is .Some(m) {
+        if m.obj_get("volume") is .Some(v) {
+            if v.as_num() is .Some(n) { return .Some(n) }
+        }
+    }
+    if reply.obj_get("result") is .Some(r) {
+        if r.obj_get("volume") is .Some(v) {
+            if v.as_num() is .Some(n) { return .Some(n) }
+        }
+    }
+    .None
+}
+
+/// Validates `{ expect: { ok?, bodies?, volume?: { min?, max?, approx?, tol? } } }` against `reply`.
+priv fn check_command_expect(cmd_id: str, reply: ScriptVal, opts: ScriptVal, line: u64, col: u64) fails { ScriptError } {
+    let .Some(exp) = opts.obj_get("expect") else { return }
+    if !(exp is .Obj(_)) {
+        fail ScriptError.new(line, col, "expect option for '$cmd_id' must be an object")
+    }
+
+    // Check `expect.ok`.
+    if exp.obj_get("ok") is .Some(want_ok_val) {
+        let .Some(want_ok) = want_ok_val.as_bool() else {
+            fail ScriptError.new(line, col, "expect.ok for '$cmd_id' must be a boolean")
+        }
+        let .Some(got_ok_val) = reply.obj_get("ok") else {
+            fail ScriptError.new(line, col, "expect.ok failed for '$cmd_id': reply missing 'ok' field")
+        }
+        let .Some(got_ok) = got_ok_val.as_bool() else {
+            fail ScriptError.new(line, col, "expect.ok failed for '$cmd_id': reply 'ok' is not boolean")
+        }
+        if got_ok != want_ok {
+            fail ScriptError.new(line, col, "expect.ok failed for '$cmd_id': expected $want_ok, got $got_ok")
+        }
+    }
+
+    // Check `expect.bodies`.
+    if exp.obj_get("bodies") is .Some(want_bodies_val) {
+        let .Some(want_bodies) = want_bodies_val.as_num() else {
+            fail ScriptError.new(line, col, "expect.bodies for '$cmd_id' must be a number")
+        }
+        let .Some(got_bodies_val) = reply.obj_get("bodies") else {
+            fail ScriptError.new(line, col, "expect.bodies failed for '$cmd_id': reply missing 'bodies' field")
+        }
+        let got_bodies: f64 = match got_bodies_val {
+            .Num(n) => n
+            .Arr(items) => items.len().to_f64()
+            _ => fail ScriptError.new(line, col, "expect.bodies failed for '$cmd_id': reply 'bodies' is neither number nor array")
+        }
+        if std.f64.abs(got_bodies - want_bodies) > 1e-9 {
+            fail ScriptError.new(line, col, "expect.bodies failed for '$cmd_id': expected ${format_script_num(want_bodies)}, got ${format_script_num(got_bodies)}")
+        }
+    }
+
+    // Check `expect.volume`.
+    if exp.obj_get("volume") is .Some(want_vol_val) {
+        let .Some(got_vol) = lookup_reply_volume(reply) else {
+            fail ScriptError.new(line, col, "expect.volume failed for '$cmd_id': reply missing numeric 'volume' field")
+        }
+        if want_vol_val is .Num(target) {
+            if std.f64.abs(got_vol - target) > 1e-3 {
+                fail ScriptError.new(line, col, "expect.volume failed for '$cmd_id': expected approx ${format_script_num(target)}, got ${format_script_num(got_vol)}")
+            }
+        } else if want_vol_val is .Obj(_) {
+            if want_vol_val.obj_get("min") is .Some(min_val) {
+                let .Some(lo) = min_val.as_num() else {
+                    fail ScriptError.new(line, col, "expect.volume.min for '$cmd_id' must be a number")
+                }
+                if got_vol < lo {
+                    fail ScriptError.new(line, col, "expect.volume.min failed for '$cmd_id': got ${format_script_num(got_vol)} < ${format_script_num(lo)}")
+                }
+            }
+            if want_vol_val.obj_get("max") is .Some(max_val) {
+                let .Some(hi) = max_val.as_num() else {
+                    fail ScriptError.new(line, col, "expect.volume.max for '$cmd_id' must be a number")
+                }
+                if got_vol > hi {
+                    fail ScriptError.new(line, col, "expect.volume.max failed for '$cmd_id': got ${format_script_num(got_vol)} > ${format_script_num(hi)}")
+                }
+            }
+            if want_vol_val.obj_get("approx") is .Some(approx_val) {
+                let .Some(target) = approx_val.as_num() else {
+                    fail ScriptError.new(line, col, "expect.volume.approx for '$cmd_id' must be a number")
+                }
+                let tol: f64 = if want_vol_val.obj_get("tol") is .Some(tol_val) {
+                    let .Some(t) = tol_val.as_num() else {
+                        fail ScriptError.new(line, col, "expect.volume.tol for '$cmd_id' must be a number")
+                    }
+                    t
+                } else {
+                    1e-3
+                }
+                if std.f64.abs(got_vol - target) > tol {
+                    fail ScriptError.new(line, col, "expect.volume.approx failed for '$cmd_id': expected ${format_script_num(target)} +- ${format_script_num(tol)}, got ${format_script_num(got_vol)}")
+                }
+            }
+        } else {
+            fail ScriptError.new(line, col, "expect.volume for '$cmd_id' must be a number or object")
+        }
+    }
+}

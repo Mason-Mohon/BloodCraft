@@ -1,0 +1,53 @@
+namespace bc_color
+
+test "dark palette uses SolidCraft chrome and uniform viewport" {
+    let t = CadTheme.dark()
+    assert t.kind == .Dark
+    assert to_hex(t.bg_panel) == "#272b34"
+    assert to_hex(t.bg_input) == "#1c1f26"
+    assert to_hex(t.accent) == "#3a88ee"
+    assert to_hex(t.vp_bg_top) == "#2e3440"
+    assert t.vp_bg_top == t.vp_bg_bottom
+    assert t.sketch_constrained == from_u8(232, 234, 238, 255)
+    assert t.sketch_underconstrained == from_u8(64, 130, 255, 255)
+    assert t.vp_grid_major == CadTheme.for_kind(.Dark).vp_grid_major
+    assert luminance(t.vp_grid_major) > luminance(t.vp_grid_minor)
+}
+
+test "light palette uses SolidCraft chrome and gradient viewport" {
+    let t = CadTheme.light()
+    assert t.kind == .Light
+    assert to_hex(t.bg_panel) == "#fafbfc"
+    assert to_hex(t.accent) == "#2678da"
+    assert to_hex(t.vp_bg_top) == "#f0f3f7"
+    assert to_hex(t.vp_bg_bottom) == "#cbd2dd"
+    assert t.sketch_constrained == from_u8(20, 20, 20, 255)
+    assert t.sketch_underconstrained == from_u8(30, 90, 200, 255)
+    assert t.vp_grid_minor == CadTheme.for_kind(.Light).vp_grid_minor
+    assert luminance(t.vp_grid_major) < luminance(t.vp_grid_minor)
+}
+
+test "both palettes preserve contrast and distinguish interaction states" {
+    for k in [ThemeKind.Dark, ThemeKind.Light] {
+        let t = CadTheme.for_kind(k)
+        assert t.kind == k
+        for bg in [t.bg_window, t.bg_panel, t.bg_ribbon, t.bg_elevated, t.bg_input] {
+            assert contrast_ratio(t.text_primary, bg) >= 7.0
+            assert contrast_ratio(t.text_secondary, bg) >= 4.5
+            assert contrast_ratio(t.text_muted, bg) >= 3.0
+        }
+        assert t.border_focus == t.accent && t.border != t.border_focus
+        assert luminance(t.accent_hover) > luminance(t.accent)
+        assert luminance(t.accent) > luminance(t.accent_pressed)
+        assert t.danger != t.warning && t.success != t.warning
+        assert t.danger == t.sketch_error
+        assert t.sketch_construction != t.sketch_underconstrained
+        assert t.edge_visible != t.edge_hidden
+        assert to_hex(t.axis_x) == "#dc3c3c"
+        assert to_hex(t.axis_y) == "#3caa3c"
+        assert to_hex(t.axis_z) == "#3c64e6"
+        assert to_hex(t.selection) == "#007fff"
+        assert to_hex(t.pre_highlight) == "#ff8000"
+        assert to_hex(t.section_cap) == "#d68048"
+    }
+}

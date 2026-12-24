@@ -1,0 +1,766 @@
+namespace bc_cam
+
+/// Supported CNC cutting tool geometries.
+@derive(Copy, Eq, Show)
+pub enum ToolKind {
+    FlatEndMill,
+    BallEndMill,
+    BullNose,
+    Drill,
+    ChamferMill,
+    FaceMill,
+    Tap,
+}
+
+/// Describes one CNC cutting tool and its feed parameters.
+pub struct CuttingTool {
+    pub number: u32,
+    pub name: str,
+    pub kind: ToolKind,
+    pub diameter_mm: f64,
+    pub flute_length_mm: f64,
+    pub flutes: u32,
+    pub rpm: f64,
+    pub feed_mm_min: f64,
+    pub plunge_mm_min: f64,
+}
+
+/// Classifies one motion block in a CNC toolpath.
+@derive(Copy, Eq, Show)
+pub enum MoveKind {
+    Rapid,
+    Linear,
+    ArcCw,
+    ArcCcw,
+    DrillCycle,
+}
+
+/// Stores one toolpath move in machine millimeters.
+/// For arcs, `i` and `j` hold incremental center offsets from the start point.
+/// For drill cycles, `i` holds the retract R plane and `j` holds the peck depth Q.
+@derive(Copy, Eq, Show)
+pub struct ToolMove {
+    pub kind: MoveKind,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub i: f64,
+    pub j: f64,
+    pub feed: f64,
+}
+
+/// Holds a complete CNC operation toolpath and time estimates.
+pub struct Toolpath {
+    pub name: str,
+    pub tool: CuttingTool,
+    pub moves: Vec<ToolMove>,
+    pub est_time_sec: f64,
+    pub total_cut_mm: f64,
+}
+
+/// Supported G-code post-processor controller dialects.
+@derive(Copy, Eq, Show)
+pub enum PostDialect {
+    Grbl,
+    Fanuc,
+    LinuxCnc,
+    Marlin,
+}
+
+priv const RAPID_MM_MIN: f64 = 3000.0
+priv const GEOM_EPS: f64 = 1.0e-9
+priv const MAX_PASSES: u64 = 100000
+
+priv fn safe_cut_feed(tool: CuttingTool) -> f64 {
+    if tool.feed_mm_min > GEOM_EPS { tool.feed_mm_min } else { 100.0 }
+}
+
+priv fn safe_plunge_feed(tool: CuttingTool) -> f64 {
+    if tool.plunge_mm_min > GEOM_EPS { tool.plunge_mm_min } else { safe_cut_feed(tool) * 0.5 }
+}
+
+priv fn rapid_move(x: f64, y: f64, z: f64) -> ToolMove {
+    ToolMove { kind: .Rapid, x, y, z, i: 0.0, j: 0.0, feed: 0.0 }
+}
+
+priv fn linear_move(x: f64, y: f64, z: f64, feed: f64) -> ToolMove {
+    ToolMove { kind: .Linear, x, y, z, i: 0.0, j: 0.0, feed }
+}
+
+priv fn dist3(ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64) -> f64 {
+    let dx = bx - ax
+    let dy = by - ay
+    let dz = bz - az
+    std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+}
+
+priv fn compute_z_levels(z_top: f64, z_bottom: f64, stepdown: f64) -> Vec<f64> {
+    let levels = Vec.with_capacity<f64>(8)
+    if z_bottom > z_top + GEOM_EPS {
+        return levels
+    }
+    if z_top - z_bottom <= GEOM_EPS || stepdown <= GEOM_EPS {
+        levels.push(z_bottom)
+        return levels
+    }
+    let cur = z_top
+    let count: u64 = 0
+    while cur > z_bottom + GEOM_EPS && count < MAX_PASSES {
+        let next = cur - stepdown
+        if next <= z_bottom + GEOM_EPS {
+            levels.push(z_bottom)
+            return levels
+        }
+        levels.push(next)
+        cur = next
+        count += 1
+    }
+    if levels.len() == 0 || std.f64.abs(levels[levels.len() - 1] - z_bottom) > GEOM_EPS {
+        levels.push(z_bottom)
+    }
+    levels
+}
+
+priv fn arc_move_length(ax: f64, ay: f64, az: f64, m: ToolMove) -> f64 {
+    let r = std.f64.hypot(m.i, m.j)
+    let dz = m.z - az
+    if r <= GEOM_EPS {
+        return dist3(ax, ay, az, m.x, m.y, m.z)
+    }
+    let cx = ax + m.i
+    let cy = ay + m.j
+    let a0 = std.f64.atan2(ay - cy, ax - cx)
+    let a1 = std.f64.atan2(m.y - cy, m.x - cx)
+    let same_xy = std.f64.hypot(m.x - ax, m.y - ay) <= 1.0e-7
+    let sweep = if same_xy {
+        std.f64.TAU
+    } else if m.kind == .ArcCw {
+        let d = std.f64.rem_euclid(a0 - a1, std.f64.TAU)
+        if d <= 1.0e-9 { std.f64.TAU } else { d }
+    } else {
+        let d = std.f64.rem_euclid(a1 - a0, std.f64.TAU)
+        if d <= 1.0e-9 { std.f64.TAU } else { d }
+    }
+    std.f64.hypot(r * sweep, dz)
+}
+
+priv fn finalize_toolpath(name: str, tool: CuttingTool, move moves: Vec<ToolMove>) -> Toolpath {
+    let total_cut: f64 = 0.0
+    let total_sec: f64 = 0.0
+    let fallback_feed = safe_cut_feed(tool)
+    let rapid_mm_sec = RAPID_MM_MIN / 60.0
+    let has_pos = false
+    let cx: f64 = 0.0
+    let cy: f64 = 0.0
+    let cz: f64 = 0.0
+
+    for idx in 0..moves.len() {
+        let m = moves[idx]
+        if !has_pos {
+            cx = m.x
+            cy = m.y
+            cz = m.z
+            has_pos = true
+            if m.kind == .DrillCycle {
+                let retract = m.i
+                let depth = std.f64.max(0.0, retract - m.z)
+                let feed_mm_sec = (if m.feed > GEOM_EPS { m.feed } else { fallback_feed }) / 60.0
+                total_cut += depth
+                total_sec += depth / feed_mm_sec + depth / rapid_mm_sec
+            }
+            continue
+        }
+        match m.kind {
+            .Rapid => {
+                let d = dist3(cx, cy, cz, m.x, m.y, m.z)
+                total_sec += d / rapid_mm_sec
+                cx = m.x
+                cy = m.y
+                cz = m.z
+            }
+            .Linear => {
+                let d = dist3(cx, cy, cz, m.x, m.y, m.z)
+                let feed_mm_sec = (if m.feed > GEOM_EPS { m.feed } else { fallback_feed }) / 60.0
+                total_cut += d
+                total_sec += d / feed_mm_sec
+                cx = m.x
+                cy = m.y
+                cz = m.z
+            }
+            .ArcCw | .ArcCcw => {
+                let d = arc_move_length(cx, cy, cz, m)
+                let feed_mm_sec = (if m.feed > GEOM_EPS { m.feed } else { fallback_feed }) / 60.0
+                total_cut += d
+                total_sec += d / feed_mm_sec
+                cx = m.x
+                cy = m.y
+                cz = m.z
+            }
+            .DrillCycle => {
+                let xy_d = std.f64.hypot(m.x - cx, m.y - cy)
+                let retract = m.i
+                let approach_d = std.f64.abs(cz - retract)
+                let depth = std.f64.max(0.0, retract - m.z)
+                let feed_mm_sec = (if m.feed > GEOM_EPS { m.feed } else { fallback_feed }) / 60.0
+                total_cut += depth
+                total_sec += (xy_d + approach_d) / rapid_mm_sec
+                if m.j > GEOM_EPS && m.j < depth {
+                    let pecks = std.f64.ceil(depth / m.j)
+                    let retract_dist = depth * 0.5 * (pecks + 1.0)
+                    total_sec += depth / feed_mm_sec + (2.0 * retract_dist) / rapid_mm_sec
+                } else {
+                    total_sec += depth / feed_mm_sec + depth / rapid_mm_sec
+                }
+                cx = m.x
+                cy = m.y
+                cz = retract
+            }
+        }
+    }
+
+    Toolpath {
+        name: name.clone(),
+        tool: tool.clone(),
+        moves,
+        est_time_sec: total_sec,
+        total_cut_mm: total_cut,
+    }
+}
+
+/// Plans a bi-directional raster facing toolpath across a rectangular region.
+pub fn plan_facing(
+    x_min: f64,
+    y_min: f64,
+    x_max: f64,
+    y_max: f64,
+    z_top: f64,
+    z_bottom: f64,
+    stepover: f64,
+    stepdown: f64,
+    safe_z: f64,
+    tool: CuttingTool,
+) -> Toolpath {
+    let moves = Vec.with_capacity<ToolMove>(32)
+    if x_max <= x_min + GEOM_EPS || y_max <= y_min + GEOM_EPS || z_bottom > z_top + GEOM_EPS {
+        return finalize_toolpath("facing", tool, move moves)
+    }
+
+    let eff_stepover = if stepover > GEOM_EPS {
+        stepover
+    } else {
+        std.f64.max(tool.diameter_mm * 0.7, 0.5)
+    }
+    let cut_feed = safe_cut_feed(tool)
+    let plunge_feed = safe_plunge_feed(tool)
+    let z_levels = compute_z_levels(z_top, z_bottom, stepdown)
+
+    let y_rows = Vec.with_capacity<f64>(16)
+    let y = y_min
+    let row_count: u64 = 0
+    while y < y_max - GEOM_EPS && row_count < MAX_PASSES {
+        y_rows.push(y)
+        y += eff_stepover
+        row_count += 1
+    }
+    y_rows.push(y_max)
+
+    for zi in 0..z_levels.len() {
+        let z = z_levels[zi]
+        let cur_x = x_min
+        let cur_y = y_rows[0]
+        moves.push(rapid_move(cur_x, cur_y, safe_z))
+        moves.push(linear_move(cur_x, cur_y, z, plunge_feed))
+
+        for ri in 0..y_rows.len() {
+            let ry = y_rows[ri]
+            if ri > 0 {
+                moves.push(linear_move(cur_x, ry, z, cut_feed))
+                cur_y = ry
+            }
+            let target_x = if (ri & 1) == 0 { x_max } else { x_min }
+            moves.push(linear_move(target_x, cur_y, z, cut_feed))
+            cur_x = target_x
+        }
+        moves.push(rapid_move(cur_x, cur_y, safe_z))
+    }
+
+    finalize_toolpath("facing", tool, move moves)
+}
+
+priv fn clean_polygon(poly: [(f64, f64)]) -> Vec<(f64, f64)> {
+    let out = Vec.with_capacity<(f64, f64)>(poly.len())
+    for i in 0..poly.len() {
+        let p = poly[i]
+        if out.len() > 0 {
+            let prev = out[out.len() - 1]
+            if std.f64.hypot(p.0 - prev.0, p.1 - prev.1) <= GEOM_EPS {
+                continue
+            }
+        }
+        out.push(p)
+    }
+    if out.len() >= 2 {
+        let first = out[0]
+        let last = out[out.len() - 1]
+        if std.f64.hypot(last.0 - first.0, last.1 - first.1) <= GEOM_EPS {
+            out.truncate(out.len() - 1)
+        }
+    }
+    out
+}
+
+priv fn poly_signed_area(pts: [(f64, f64)]) -> f64 {
+    let n = pts.len()
+    if n < 3 { return 0.0 }
+    let acc: f64 = 0.0
+    for i in 0..n {
+        let j = if i + 1 < n { i + 1 } else { 0 }
+        acc += pts[i].0 * pts[j].1 - pts[j].0 * pts[i].1
+    }
+    0.5 * acc
+}
+
+priv fn offset_polygon(pts: [(f64, f64)], dist: f64) -> Vec<(f64, f64)> {
+    let n = pts.len()
+    let out = Vec.with_capacity<(f64, f64)>(n)
+    if n < 3 {
+        return out
+    }
+    if std.f64.abs(dist) <= GEOM_EPS {
+        for i in 0..n { out.push(pts[i]) }
+        return out
+    }
+    let area = poly_signed_area(pts)
+    if std.f64.abs(area) <= 1.0e-12 {
+        return out
+    }
+    let sign = if area >= 0.0 { 1.0 } else { -1.0 }
+    let max_miter = 4.0 * std.f64.abs(dist)
+
+    for i in 0..n {
+        let prev = if i == 0 { n - 1 } else { i - 1 }
+        let next = if i + 1 < n { i + 1 } else { 0 }
+        let d0x = pts[i].0 - pts[prev].0
+        let d0y = pts[i].1 - pts[prev].1
+        let l0 = std.f64.hypot(d0x, d0y)
+        let d1x = pts[next].0 - pts[i].0
+        let d1y = pts[next].1 - pts[i].1
+        let l1 = std.f64.hypot(d1x, d1y)
+        if l0 <= GEOM_EPS || l1 <= GEOM_EPS {
+            out.push(pts[i])
+            continue
+        }
+        let e0x = d0x / l0
+        let e0y = d0y / l0
+        let e1x = d1x / l1
+        let e1y = d1y / l1
+        // For CCW polygons (sign = +1), the outward normal is (ey, -ex).
+        let n0x = e0y * sign
+        let n0y = -e0x * sign
+        let n1x = e1y * sign
+        let n1y = -e1x * sign
+        let cross = e0x * e1y - e0y * e1x
+        if std.f64.abs(cross) <= 1.0e-8 {
+            let ax = n0x + n1x
+            let ay = n0y + n1y
+            let al = std.f64.hypot(ax, ay)
+            let nx = if al > GEOM_EPS { ax / al } else { n1x }
+            let ny = if al > GEOM_EPS { ay / al } else { n1y }
+            out.push((pts[i].0 + nx * dist, pts[i].1 + ny * dist))
+        } else {
+            let p0x = pts[i].0 + n0x * dist
+            let p0y = pts[i].1 + n0y * dist
+            let p1x = pts[i].0 + n1x * dist
+            let p1y = pts[i].1 + n1y * dist
+            let rx = p1x - p0x
+            let ry = p1y - p0y
+            let s = (rx * e1y - ry * e1x) / cross
+            let cx = p0x + e0x * s
+            let cy = p0y + e0y * s
+            let ox = cx - pts[i].0
+            let oy = cy - pts[i].1
+            let olen = std.f64.hypot(ox, oy)
+            if max_miter > GEOM_EPS && olen > max_miter {
+                let scale = max_miter / olen
+                out.push((pts[i].0 + ox * scale, pts[i].1 + oy * scale))
+            } else {
+                out.push((cx, cy))
+            }
+        }
+    }
+    out
+}
+
+/// Plans a 2D profile contour toolpath with tool-radius offset compensation.
+pub fn plan_contour_2d(
+    poly: [(f64, f64)],
+    z_top: f64,
+    z_bottom: f64,
+    stepdown: f64,
+    safe_z: f64,
+    outside: bool,
+    tool: CuttingTool,
+) -> Toolpath {
+    let moves = Vec.with_capacity<ToolMove>(32)
+    if z_bottom > z_top + GEOM_EPS {
+        return finalize_toolpath("contour_2d", tool, move moves)
+    }
+    let clean = clean_polygon(poly)
+    if clean.len() < 3 {
+        return finalize_toolpath("contour_2d", tool, move moves)
+    }
+    let orig_area = poly_signed_area(clean)
+    if std.f64.abs(orig_area) <= 1.0e-12 {
+        return finalize_toolpath("contour_2d", tool, move moves)
+    }
+
+    let radius = std.f64.max(tool.diameter_mm * 0.5, 0.0)
+    let dist = if outside { radius } else { -radius }
+    let compensated = offset_polygon(clean, dist)
+    if compensated.len() < 3 {
+        return finalize_toolpath("contour_2d", tool, move moves)
+    }
+    let new_area = poly_signed_area(compensated)
+    if !outside {
+        if orig_area * new_area <= 1.0e-12 || std.f64.abs(new_area) >= std.f64.abs(orig_area) {
+            return finalize_toolpath("contour_2d", tool, move moves)
+        }
+        let n = clean.len()
+        for i in 0..n {
+            let j = if i + 1 < n { i + 1 } else { 0 }
+            let ox = clean[j].0 - clean[i].0
+            let oy = clean[j].1 - clean[i].1
+            let cx = compensated[j].0 - compensated[i].0
+            let cy = compensated[j].1 - compensated[i].1
+            if ox * cx + oy * cy <= 1.0e-12 {
+                return finalize_toolpath("contour_2d", tool, move moves)
+            }
+        }
+    }
+
+    let cut_feed = safe_cut_feed(tool)
+    let plunge_feed = safe_plunge_feed(tool)
+    let z_levels = compute_z_levels(z_top, z_bottom, stepdown)
+    let start = compensated[0]
+
+    for zi in 0..z_levels.len() {
+        let z = z_levels[zi]
+        moves.push(rapid_move(start.0, start.1, safe_z))
+        moves.push(linear_move(start.0, start.1, z, plunge_feed))
+        for i in 1..compensated.len() {
+            let p = compensated[i]
+            moves.push(linear_move(p.0, p.1, z, cut_feed))
+        }
+        moves.push(linear_move(start.0, start.1, z, cut_feed))
+        moves.push(rapid_move(start.0, start.1, safe_z))
+    }
+
+    finalize_toolpath("contour_2d", tool, move moves)
+}
+
+/// Plans an inside-out concentric rectangular pocket clearing toolpath.
+pub fn plan_pocket_rect(
+    x_min: f64,
+    y_min: f64,
+    x_max: f64,
+    y_max: f64,
+    z_top: f64,
+    z_bottom: f64,
+    stepover: f64,
+    stepdown: f64,
+    safe_z: f64,
+    tool: CuttingTool,
+) -> Toolpath {
+    let moves = Vec.with_capacity<ToolMove>(64)
+    let radius = std.f64.max(tool.diameter_mm * 0.5, 0.0)
+    let ix_min = x_min + radius
+    let iy_min = y_min + radius
+    let ix_max = x_max - radius
+    let iy_max = y_max - radius
+    if ix_max < ix_min - GEOM_EPS || iy_max < iy_min - GEOM_EPS || z_bottom > z_top + GEOM_EPS {
+        return finalize_toolpath("pocket_rect", tool, move moves)
+    }
+
+    let eff_stepover = if stepover > GEOM_EPS {
+        stepover
+    } else {
+        std.f64.max(tool.diameter_mm * 0.5, 0.5)
+    }
+
+    // Build concentric rings from the outer wall inward.
+    let rings = Vec.with_capacity<(f64, f64, f64, f64)>(16)
+    let lx = ix_min
+    let ly = iy_min
+    let rx = ix_max
+    let ry = iy_max
+    let count: u64 = 0
+    while lx <= rx + GEOM_EPS && ly <= ry + GEOM_EPS && count < MAX_PASSES {
+        let clx = std.f64.min(lx, rx)
+        let crx = std.f64.max(lx, rx)
+        let cly = std.f64.min(ly, ry)
+        let cry = std.f64.max(ly, ry)
+        rings.push((clx, cly, crx, cry))
+        if crx - clx <= GEOM_EPS && cry - cly <= GEOM_EPS {
+            break
+        }
+        lx += eff_stepover
+        ly += eff_stepover
+        rx -= eff_stepover
+        ry -= eff_stepover
+        count += 1
+    }
+
+    let cut_feed = safe_cut_feed(tool)
+    let plunge_feed = safe_plunge_feed(tool)
+    let z_levels = compute_z_levels(z_top, z_bottom, stepdown)
+    let n_rings = rings.len()
+
+    for zi in 0..z_levels.len() {
+        let z = z_levels[zi]
+        let inner = rings[n_rings - 1]
+        moves.push(rapid_move(inner.0, inner.1, safe_z))
+        moves.push(linear_move(inner.0, inner.1, z, plunge_feed))
+        let cur_x = inner.0
+        let cur_y = inner.1
+
+        for ri in 0..n_rings {
+            let r = rings[n_rings - 1 - ri]
+            let rlx = r.0
+            let rly = r.1
+            let rrx = r.2
+            let rry = r.3
+            if std.f64.hypot(rlx - cur_x, rly - cur_y) > GEOM_EPS {
+                moves.push(linear_move(rlx, rly, z, cut_feed))
+                cur_x = rlx
+                cur_y = rly
+            }
+            let has_x = rrx - rlx > GEOM_EPS
+            let has_y = rry - rly > GEOM_EPS
+            if has_x && has_y {
+                moves.push(linear_move(rrx, rly, z, cut_feed))
+                moves.push(linear_move(rrx, rry, z, cut_feed))
+                moves.push(linear_move(rlx, rry, z, cut_feed))
+                moves.push(linear_move(rlx, rly, z, cut_feed))
+                cur_x = rlx
+                cur_y = rly
+            } else if has_x {
+                moves.push(linear_move(rrx, rly, z, cut_feed))
+                moves.push(linear_move(rlx, rly, z, cut_feed))
+                cur_x = rlx
+                cur_y = rly
+            } else if has_y {
+                moves.push(linear_move(rlx, rry, z, cut_feed))
+                moves.push(linear_move(rlx, rly, z, cut_feed))
+                cur_x = rlx
+                cur_y = rly
+            }
+        }
+        moves.push(rapid_move(cur_x, cur_y, safe_z))
+    }
+
+    finalize_toolpath("pocket_rect", tool, move moves)
+}
+
+/// Plans a drilling toolpath for `(x, y, depth_mm)` holes.
+/// Positive third values specify depth below `z_top`.
+/// Negative third values specify target Z below `z_top`.
+pub fn plan_drilling(
+    holes: [(f64, f64, f64)],
+    z_top: f64,
+    peck_depth: f64,
+    safe_z: f64,
+    tool: CuttingTool,
+) -> Toolpath {
+    let moves = Vec.with_capacity<ToolMove>(holes.len() * 3)
+    if holes.len() == 0 {
+        return finalize_toolpath("drilling", tool, move moves)
+    }
+
+    let plunge_feed = safe_plunge_feed(tool)
+    let retract_z = if safe_z > z_top {
+        std.f64.min(safe_z, z_top + 2.0)
+    } else {
+        safe_z
+    }
+    let peck_q = if peck_depth > GEOM_EPS { peck_depth } else { 0.0 }
+
+    for i in 0..holes.len() {
+        let h = holes[i]
+        let z_bottom = if h.2 >= 0.0 { z_top - h.2 } else { h.2 }
+        if z_top - z_bottom <= GEOM_EPS {
+            continue
+        }
+        moves.push(rapid_move(h.0, h.1, safe_z))
+        moves.push(ToolMove {
+            kind: .DrillCycle,
+            x: h.0,
+            y: h.1,
+            z: z_bottom,
+            i: retract_z,
+            j: peck_q,
+            feed: plunge_feed,
+        })
+        moves.push(rapid_move(h.0, h.1, safe_z))
+    }
+
+    finalize_toolpath("drilling", tool, move moves)
+}
+
+priv fn push_comment(mut out: std.bytes.Bytes, dialect: PostDialect, text: str) {
+    match dialect {
+        .Marlin => {
+            out.push_str("; ")
+            out.push_str(text)
+            out.push_byte('\n')
+        }
+        .Grbl | .Fanuc | .LinuxCnc => {
+            out.push_byte('(')
+            out.push_str(text)
+            out.push_str(")\n")
+        }
+    }
+}
+
+priv fn push_coord(mut out: std.bytes.Bytes, axis: u8, val: f64, decimals: u64) {
+    let cleaned = if std.f64.abs(val) < 0.00005 { 0.0 } else { val }
+    out.push_byte(' ')
+    out.push_byte(axis)
+    out.push_str(std.text.fmt_f64_fixed(cleaned, decimals))
+}
+
+/// Emits G-code for a sequence of toolpaths in the selected controller dialect.
+pub fn emit_gcode(paths: [Toolpath], dialect: PostDialect, metric: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    let scale = if metric { 1.0 } else { 1.0 / 25.4 }
+    let decimals: u64 = if metric { 3 } else { 4 }
+
+    match dialect {
+        .Fanuc => {
+            out.push_str("%\nO0001\n")
+            push_comment(mut out, dialect, "BloodCraft CAM - Fanuc")
+        }
+        .LinuxCnc => {
+            push_comment(mut out, dialect, "BloodCraft CAM - LinuxCNC")
+        }
+        .Grbl => {
+            push_comment(mut out, dialect, "BloodCraft CAM - GRBL")
+        }
+        .Marlin => {
+            push_comment(mut out, dialect, "BloodCraft CAM - Marlin")
+        }
+    }
+
+    if metric {
+        out.push_str("G21\n")
+    } else {
+        out.push_str("G20\n")
+    }
+    out.push_str("G90\nG17\n")
+
+    for pi in 0..paths.len() {
+        let path = paths[pi]
+        push_comment(mut out, dialect, path.name)
+
+        match dialect {
+            .Fanuc | .LinuxCnc => {
+                out.push_byte('T')
+                out.push_u64(path.tool.number.to_u64())
+                out.push_str(" M6\n")
+            }
+            .Grbl | .Marlin => {
+                push_comment(mut out, dialect, path.tool.name)
+            }
+        }
+
+        let rpm_val = std.f64.round(std.f64.max(path.tool.rpm, 0.0)).to_u64()
+        if rpm_val > 0 {
+            out.push_str("M3 S")
+            out.push_u64(rpm_val)
+            out.push_byte('\n')
+        }
+
+        let in_drill_cycle = false
+        for mi in 0..path.moves.len() {
+            let m = path.moves[mi]
+            if in_drill_cycle && m.kind != .DrillCycle {
+                out.push_str("G80\n")
+                in_drill_cycle = false
+            }
+
+            match m.kind {
+                .Rapid => {
+                    out.push_str("G0")
+                    push_coord(mut out, 'X', m.x * scale, decimals)
+                    push_coord(mut out, 'Y', m.y * scale, decimals)
+                    push_coord(mut out, 'Z', m.z * scale, decimals)
+                    out.push_byte('\n')
+                }
+                .Linear => {
+                    out.push_str("G1")
+                    push_coord(mut out, 'X', m.x * scale, decimals)
+                    push_coord(mut out, 'Y', m.y * scale, decimals)
+                    push_coord(mut out, 'Z', m.z * scale, decimals)
+                    if m.feed > GEOM_EPS {
+                        push_coord(mut out, 'F', m.feed * scale, 1)
+                    }
+                    out.push_byte('\n')
+                }
+                .ArcCw => {
+                    out.push_str("G2")
+                    push_coord(mut out, 'X', m.x * scale, decimals)
+                    push_coord(mut out, 'Y', m.y * scale, decimals)
+                    push_coord(mut out, 'Z', m.z * scale, decimals)
+                    push_coord(mut out, 'I', m.i * scale, decimals)
+                    push_coord(mut out, 'J', m.j * scale, decimals)
+                    if m.feed > GEOM_EPS {
+                        push_coord(mut out, 'F', m.feed * scale, 1)
+                    }
+                    out.push_byte('\n')
+                }
+                .ArcCcw => {
+                    out.push_str("G3")
+                    push_coord(mut out, 'X', m.x * scale, decimals)
+                    push_coord(mut out, 'Y', m.y * scale, decimals)
+                    push_coord(mut out, 'Z', m.z * scale, decimals)
+                    push_coord(mut out, 'I', m.i * scale, decimals)
+                    push_coord(mut out, 'J', m.j * scale, decimals)
+                    if m.feed > GEOM_EPS {
+                        push_coord(mut out, 'F', m.feed * scale, 1)
+                    }
+                    out.push_byte('\n')
+                }
+                .DrillCycle => {
+                    if m.j > GEOM_EPS {
+                        out.push_str("G83")
+                        push_coord(mut out, 'X', m.x * scale, decimals)
+                        push_coord(mut out, 'Y', m.y * scale, decimals)
+                        push_coord(mut out, 'Z', m.z * scale, decimals)
+                        push_coord(mut out, 'R', m.i * scale, decimals)
+                        push_coord(mut out, 'Q', m.j * scale, decimals)
+                    } else {
+                        out.push_str("G81")
+                        push_coord(mut out, 'X', m.x * scale, decimals)
+                        push_coord(mut out, 'Y', m.y * scale, decimals)
+                        push_coord(mut out, 'Z', m.z * scale, decimals)
+                        push_coord(mut out, 'R', m.i * scale, decimals)
+                    }
+                    if m.feed > GEOM_EPS {
+                        push_coord(mut out, 'F', m.feed * scale, 1)
+                    }
+                    out.push_byte('\n')
+                    in_drill_cycle = true
+                }
+            }
+        }
+
+        if in_drill_cycle {
+            out.push_str("G80\n")
+        }
+    }
+
+    out.push_str("M5\nM30\n")
+    if dialect == .Fanuc {
+        out.push_str("%\n")
+    }
+    out.to_str() ?? ""
+}

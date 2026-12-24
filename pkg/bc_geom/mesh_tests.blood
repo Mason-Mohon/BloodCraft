@@ -1,0 +1,189 @@
+namespace bc_geom
+
+test "unit cube mesh exact volume area centroid inertia watertight and creases" {
+    let cube = TriMesh.box_mesh(bc_math.Vec3.zero(), bc_math.Vec3.one())
+    assert cube.tri_count() == 12
+    assert cube.vertex_count() == 24
+    assert cube.is_watertight()
+
+    let mp = cube.mass_properties()
+    assert mp.is_watertight
+    assert bc_math.approx_f64(mp.volume, 1.0, 1.0e-12)
+    assert bc_math.approx_f64(mp.surface_area, 6.0, 1.0e-12)
+    assert mp.centroid.approx_eq(bc_math.Vec3.new(0.5, 0.5, 0.5), 1.0e-12)
+    // Unit cube inertia about centroid = diag(1/6, 1/6, 1/6)
+    let expected_i = 1.0 / 6.0
+    assert bc_math.approx_f64(mp.inertia.m00, expected_i, 1.0e-12)
+    assert bc_math.approx_f64(mp.inertia.m11, expected_i, 1.0e-12)
+    assert bc_math.approx_f64(mp.inertia.m22, expected_i, 1.0e-12)
+    assert bc_math.approx_f64(mp.inertia.m01, 0.0, 1.0e-12)
+    assert bc_math.approx_f64(mp.inertia.m02, 0.0, 1.0e-12)
+    assert bc_math.approx_f64(mp.inertia.m12, 0.0, 1.0e-12)
+    assert mp.principal_moments.approx_eq(bc_math.Vec3.new(expected_i, expected_i, expected_i), 1.0e-11)
+
+    // Welding 24-vertex box collapses it to 8 unique corners and keeps 12 triangles
+    let welded = cube.weld_vertices(1.0e-6)
+    assert welded.vertex_count() == 8
+    assert welded.tri_count() == 12
+    assert welded.is_watertight()
+
+    // Cube has exactly 12 crease edges at 30 deg threshold
+    let creases = cube.extract_crease_edges(30.0)
+    assert creases.len() == 12
+
+    // Open mesh (missing one face) is NOT watertight
+    let open_box = TriMesh.new()
+    open_box.push_quad(
+        bc_math.Vec3.new(0.0, 0.0, 0.0),
+        bc_math.Vec3.new(1.0, 0.0, 0.0),
+        bc_math.Vec3.new(1.0, 1.0, 0.0),
+        bc_math.Vec3.new(0.0, 1.0, 0.0),
+        0,
+    )
+    assert !open_box.is_watertight()
+}
+
+test "rotated rectangular prism principal moments and reflection transform" {
+    // 2 x 4 x 6 box: V = 48, A = 88, principal moments = V*(b^2+c^2)/12 = (80, 160, 208)
+    let box_m = TriMesh.box_mesh(bc_math.Vec3.zero(), bc_math.Vec3.new(2.0, 4.0, 6.0))
+    let rot = bc_math.Mat4.rotation_axis_angle(bc_math.Vec3.new(1.0, 2.0, 3.0), 0.9)
+    let tr = bc_math.Mat4.translation(bc_math.Vec3.new(100.0, -50.0, 25.0))
+    box_m.transform(tr.mul(rot))
+
+    let mp = box_m.mass_properties()
+    assert mp.is_watertight
+    assert bc_math.approx_f64(mp.volume, 48.0, 1.0e-9)
+    assert bc_math.approx_f64(mp.surface_area, 88.0, 1.0e-9)
+    assert bc_math.approx_f64(mp.principal_moments.x, 80.0, 1.0e-8)
+    assert bc_math.approx_f64(mp.principal_moments.y, 160.0, 1.0e-8)
+    assert bc_math.approx_f64(mp.principal_moments.z, 208.0, 1.0e-8)
+    assert bc_math.approx_f64(mp.principal_axes.det(), 1.0, 1.0e-9)
+
+    // Reflection preserves positive signed volume via automatic winding flip
+    box_m.transform(bc_math.Mat4.scale(bc_math.Vec3.new(-1.0, 1.0, 1.0)))
+    let mp_ref = box_m.mass_properties()
+    assert bc_math.approx_f64(mp_ref.volume, 48.0, 1.0e-9)
+}
+
+test "sphere mesh mass properties smooth flat normals and append" {
+    let r = 2.0
+    let sp = TriMesh.uv_sphere(bc_math.Vec3.new(3.0, -1.0, 2.0), r, 32, 64)
+    assert sp.is_watertight()
+    let mp = sp.mass_properties()
+    let exact_v = (4.0 / 3.0) * std.f64.PI * r * r * r
+    let exact_a = 4.0 * std.f64.PI * r * r
+    let exact_i = 0.4 * exact_v * r * r
+    // Polyhedral approximation converges tightly to analytic sphere
+    assert std.f64.abs(mp.volume - exact_v) / exact_v < 0.01
+    assert std.f64.abs(mp.surface_area - exact_a) / exact_a < 0.01
+    assert mp.centroid.approx_eq(bc_math.Vec3.new(3.0, -1.0, 2.0), 1.0e-9)
+    assert std.f64.abs(mp.inertia.m00 - exact_i) / exact_i < 0.015
+    assert std.f64.abs(mp.inertia.m11 - exact_i) / exact_i < 0.015
+    assert std.f64.abs(mp.inertia.m22 - exact_i) / exact_i < 0.015
+    assert sp.extract_crease_edges(30.0).is_empty()
+
+    // Test append_mesh, compute_smooth_normals, compute_flat_normals
+    let combined = TriMesh.box_mesh(bc_math.Vec3.zero(), bc_math.Vec3.one())
+    let other = TriMesh.box_mesh(bc_math.Vec3.new(5.0, 0.0, 0.0), bc_math.Vec3.new(6.0, 1.0, 1.0))
+    combined.append_mesh(other, 10)
+    assert combined.tri_count() == 24
+    assert combined.face_ids[12] == 10u32
+    combined.compute_smooth_normals()
+    assert combined.normals.len() == combined.positions.len()
+    combined.compute_flat_normals()
+    assert combined.positions.len() == combined.tri_count() * 3
+}
+
+test "bvh3 raycast closest point mesh intersection and point inside solid" {
+    let cube = TriMesh.box_mesh(bc_math.Vec3.zero(), bc_math.Vec3.new(2.0, 2.0, 2.0))
+    let bvh = Bvh3.build(cube)
+    assert !bvh.nodes.is_empty()
+
+    // Raycast hit and miss
+    let ray_hit = bc_math.Ray3.new(bc_math.Vec3.new(-3.0, 1.0, 1.0), bc_math.Vec3.unit_x())
+    let hit = Bvh3.raycast(bvh, cube, ray_hit)
+    assert hit is .Some((t, _, pos, nrm))
+        && bc_math.approx_f64(t, 3.0, 1.0e-11)
+        && pos.approx_eq(bc_math.Vec3.new(0.0, 1.0, 1.0), 1.0e-11)
+        && nrm.approx_eq(bc_math.Vec3.new(-1.0, 0.0, 0.0), 1.0e-11)
+
+    let ray_miss = bc_math.Ray3.new(bc_math.Vec3.new(-3.0, 5.0, 1.0), bc_math.Vec3.unit_x())
+    assert Bvh3.raycast(bvh, cube, ray_miss) is .None
+
+    // Closest point to corner (5, 6, 2) -> distance to (2, 2, 2) is 5.0
+    let cp = Bvh3.closest_point(bvh, cube, bc_math.Vec3.new(5.0, 6.0, 2.0))
+    assert cp is .Some((d, _, pt))
+        && bc_math.approx_f64(d, 5.0, 1.0e-11)
+        && pt.approx_eq(bc_math.Vec3.new(2.0, 2.0, 2.0), 1.0e-11)
+
+    // Point-in-solid checks on cube (including points inline with corners/edges)
+    assert Bvh3.point_inside_mesh(bvh, cube, bc_math.Vec3.new(1.0, 1.0, 1.0))
+    assert Bvh3.point_inside_mesh(bvh, cube, bc_math.Vec3.new(0.01, 1.99, 1.0))
+    assert !Bvh3.point_inside_mesh(bvh, cube, bc_math.Vec3.new(2.5, 1.0, 1.0))
+    assert !Bvh3.point_inside_mesh(bvh, cube, bc_math.Vec3.new(-0.01, 0.0, 0.0))
+    assert bc_math.approx_f64(generalized_winding_number(cube, bc_math.Vec3.new(1.0, 1.0, 1.0)), 1.0, 1.0e-10)
+    assert bc_math.approx_f64(generalized_winding_number(cube, bc_math.Vec3.new(4.0, 1.0, 1.0)), 0.0, 1.0e-10)
+
+    // Sphere BVH raycast + point-in-solid
+    let sp = TriMesh.uv_sphere(bc_math.Vec3.zero(), 3.0, 16, 32)
+    let bvh_sp = Bvh3.build(sp)
+    assert bvh_sp.nodes.len() > 10
+    let r_sp = bc_math.Ray3.new(bc_math.Vec3.new(0.0, 0.0, -10.0), bc_math.Vec3.unit_z())
+    let sp_hit = Bvh3.raycast(bvh_sp, sp, r_sp)
+    assert sp_hit is .Some((ts, _, _, _)) && bc_math.approx_f64(ts, 7.0, 1.0e-2)
+    assert Bvh3.point_inside_mesh(bvh_sp, sp, bc_math.Vec3.new(1.0, 1.0, 1.0))
+    assert !Bvh3.point_inside_mesh(bvh_sp, sp, bc_math.Vec3.new(2.5, 2.5, 0.0))
+
+    // Mesh-mesh intersection (overlapping vs disjoint)
+    let cube_overlap = TriMesh.box_mesh(bc_math.Vec3.new(1.5, 1.5, 1.5), bc_math.Vec3.new(3.5, 3.5, 3.5))
+    let bvh_ov = Bvh3.build(cube_overlap)
+    assert Bvh3.intersects_mesh(bvh, cube, bvh_ov, cube_overlap)
+
+    let cube_far = TriMesh.box_mesh(bc_math.Vec3.new(5.0, 5.0, 5.0), bc_math.Vec3.new(7.0, 7.0, 7.0))
+    let bvh_far = Bvh3.build(cube_far)
+    assert !Bvh3.intersects_mesh(bvh, cube, bvh_far, cube_far)
+}
+
+test "unwelded push tri cube watertight and coplanar mesh intersection" {
+    // Build a cube purely via push_tri (36 distinct unwelded vertices, 12 tris)
+    let base = TriMesh.box_mesh(bc_math.Vec3.zero(), bc_math.Vec3.one())
+    let unwelded = TriMesh.new()
+    for t in 0..base.tri_count() {
+        let a = base.positions[base.indices[t * 3].to_u64()]
+        let b = base.positions[base.indices[t * 3 + 1].to_u64()]
+        let c = base.positions[base.indices[t * 3 + 2].to_u64()]
+        unwelded.push_tri(a, b, c, base.face_ids[t])
+    }
+    assert unwelded.vertex_count() == 36
+    assert unwelded.tri_count() == 12
+    assert unwelded.is_watertight()
+    assert bc_math.approx_f64(unwelded.mass_properties().volume, 1.0, 1.0e-12)
+
+    // Coplanar overlapping triangles in XY plane
+    let m1 = TriMesh.new()
+    m1.push_tri(
+        bc_math.Vec3.new(0.0, 0.0, 0.0),
+        bc_math.Vec3.new(2.0, 0.0, 0.0),
+        bc_math.Vec3.new(0.0, 2.0, 0.0),
+        0,
+    )
+    let m2 = TriMesh.new()
+    m2.push_tri(
+        bc_math.Vec3.new(0.5, 0.5, 0.0),
+        bc_math.Vec3.new(3.0, 0.5, 0.0),
+        bc_math.Vec3.new(0.5, 3.0, 0.0),
+        0,
+    )
+    let m3 = TriMesh.new()
+    m3.push_tri(
+        bc_math.Vec3.new(5.0, 5.0, 0.0),
+        bc_math.Vec3.new(6.0, 5.0, 0.0),
+        bc_math.Vec3.new(5.0, 6.0, 0.0),
+        0,
+    )
+    let b1 = Bvh3.build(m1)
+    let b2 = Bvh3.build(m2)
+    let b3 = Bvh3.build(m3)
+    assert Bvh3.intersects_mesh(b1, m1, b2, m2)
+    assert !Bvh3.intersects_mesh(b1, m1, b3, m3)
+}

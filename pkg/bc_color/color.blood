@@ -1,0 +1,193 @@
+namespace bc_color
+
+/// Normalized straight-alpha channels. UI colors and swatches use sRGB.
+/// Only explicit transfer functions change the color space. Alpha is always linear.
+@derive(Copy, Eq, Show)
+pub struct Rgba {
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub a: f32,
+}
+
+/// Four straight-alpha bytes in red, green, blue, alpha order.
+@derive(Copy, Eq, Show)
+pub struct Rgba8 {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+/// A malformed color literal, with a diagnostic suitable for a color field.
+pub struct ColorError {
+    pub message: str,
+}
+
+/// Preserve floating channels, including extended gamut, until quantization.
+pub fn from_rgba(r: f32, g: f32, b: f32, a: f32) -> Rgba {
+    Rgba { r, g, b, a }
+}
+
+/// Opaque floating RGB.
+pub fn from_rgb(r: f32, g: f32, b: f32) -> Rgba {
+    from_rgba(r, g, b, 1.0)
+}
+
+/// Normalize bytes without changing their transfer function. Alpha defaults to opaque.
+pub fn from_u8(r: u8, g: u8, b: u8, a: u8 = 255) -> Rgba {
+    from_rgba(r.to_f32() / 255.0, g.to_f32() / 255.0, b.to_f32() / 255.0, a.to_f32() / 255.0)
+}
+
+/// Convert all four byte channels to fractions.
+pub fn from_rgba8(c: Rgba8) -> Rgba {
+    from_u8(c.r, c.g, c.b, c.a)
+}
+
+priv fn quantize(x: f32) -> u8 {
+    if std.f64.is_nan(x.to_f64()) { return 0 }
+    std.f64.round(std.f64.clamp(x.to_f64(), 0.0, 1.0) * 255.0).to_u8()
+}
+
+/// Round to nearest, saturating out-of-range channels and mapping NaN to zero.
+pub fn to_rgba8(c: Rgba) -> Rgba8 {
+    Rgba8 { r: quantize(c.r), g: quantize(c.g), b: quantize(c.b), a: quantize(c.a) }
+}
+
+/// Pack as 0xRRGGBBAA, independent of machine endianness.
+pub fn pack_u32_rgba(c: Rgba) -> u32 {
+    let v = to_rgba8(c)
+    (v.r.to_u32() << 24) | (v.g.to_u32() << 16) | (v.b.to_u32() << 8) | v.a.to_u32()
+}
+
+/// Decode 0xRRGGBBAA without changing color space.
+pub fn unpack_u32_rgba(x: u32) -> Rgba {
+    from_u8((x >> 24).to_u8(), ((x >> 16) & 255).to_u8(), ((x >> 8) & 255).to_u8(), (x & 255).to_u8())
+}
+
+/// Accept exactly 3, 4, 6 or 8 hexadecimal digits, optionally prefixed by #.
+/// Short digits repeat and absent alpha is opaque. Spaces are significant.
+pub fn from_hex(s: str) -> Rgba fails { ColorError } {
+    let start: u64 = if s.starts_with("#") { 1 } else { 0 }
+    let n = s.len() - start
+    let short = n == 3 || n == 4
+    if !short && n != 6 && n != 8 {
+        fail ColorError { message: "Expected 3, 4, 6 or 8 hex digits" }
+    }
+    let packed: u32 = 0
+    for i in start..s.len() {
+        let digit = std.enc.HEX_VALUES[s.byte(i).to_u64()]
+        if digit > 15 {
+            fail ColorError { message: "Invalid hex digit at byte $i" }
+        }
+        packed = (packed << 4) | digit.to_u32()
+        if short { packed = (packed << 4) | digit.to_u32() }
+    }
+    if n == 3 || n == 6 { packed = (packed << 8) | 255 }
+    unpack_u32_rgba(packed)
+}
+
+/// Lowercase #rrggbb with an additional aa pair for nonopaque colors.
+pub fn to_hex(c: Rgba) -> str {
+    let bits = pack_u32_rgba(c)
+    let s = "#"
+    if (bits & 255) == 255 {
+        std.text.push_hex_u64(mut s, (bits >> 8).to_u64(), 6)
+    } else {
+        std.text.push_hex_u64(mut s, bits.to_u64(), 8)
+    }
+    s
+}
+
+/// IEC 61966-2-1 decoding of a single sRGB channel.
+pub fn srgb_to_linear(x: f64) -> f64 {
+    if x <= 0.04045 { x / 12.92 } else { std.f64.pow((x + 0.055) / 1.055, 2.4) }
+}
+
+/// IEC 61966-2-1 encoding of a single linear channel.
+pub fn linear_to_srgb(x: f64) -> f64 {
+    if x <= 0.0031308 { 12.92 * x } else { 1.055 * std.f64.pow(x, 1.0 / 2.4) - 0.055 }
+}
+
+/// Decode sRGB into linear light and preserve alpha.
+pub fn to_linear(c: Rgba) -> Rgba {
+    from_rgba(srgb_to_linear(c.r.to_f64()).to_f32(), srgb_to_linear(c.g.to_f64()).to_f32(),
+        srgb_to_linear(c.b.to_f64()).to_f32(), c.a)
+}
+
+/// Encode linear light for sRGB display and preserve alpha.
+pub fn to_srgb(c: Rgba) -> Rgba {
+    from_rgba(linear_to_srgb(c.r.to_f64()).to_f32(), linear_to_srgb(c.g.to_f64()).to_f32(),
+        linear_to_srgb(c.b.to_f64()).to_f32(), c.a)
+}
+
+// The three hue waves share one shape, shifted by a third of a turn.
+priv fn hsl_channel(h: f64, amplitude: f64, lightness: f64) -> f32 {
+    let k = std.f64.rem_euclid(h, 12.0)
+    let wave = std.f64.clamp(std.f64.min(k - 3.0, 9.0 - k), -1.0, 1.0)
+    (lightness - amplitude * wave).to_f32()
+}
+
+/// sRGB from a cyclic hue in degrees, saturation and lightness in [0,1].
+/// Alpha defaults to opaque. A nonfinite hue uses zero degrees.
+pub fn from_hsl(h: f64, s: f64, l: f64, alpha: f32 = 1.0) -> Rgba {
+    let light = std.f64.clamp(l, 0.0, 1.0)
+    let a = std.f64.clamp(s, 0.0, 1.0) * std.f64.min(light, 1.0 - light)
+    let hue = if std.f64.is_finite(h) { std.f64.rem_euclid(h, 360.0) / 30.0 } else { 0.0 }
+    from_rgba(hsl_channel(hue, a, light), hsl_channel(hue + 8.0, a, light),
+        hsl_channel(hue + 4.0, a, light), alpha)
+}
+
+/// Return hue in degrees, saturation and lightness from sRGB. Gray has hue zero.
+/// Alpha does not participate in HSL.
+pub fn to_hsl(c: Rgba) -> (f64, f64, f64) {
+    let r = std.f64.clamp(c.r.to_f64(), 0.0, 1.0)
+    let g = std.f64.clamp(c.g.to_f64(), 0.0, 1.0)
+    let b = std.f64.clamp(c.b.to_f64(), 0.0, 1.0)
+    let hi = std.f64.max(r, std.f64.max(g, b))
+    let lo = std.f64.min(r, std.f64.min(g, b))
+    let span = hi - lo
+    let light = (hi + lo) / 2.0
+    if span == 0.0 { return (0.0, 0.0, light) }
+    let sector = if hi == r {
+        (g - b) / span
+    } else if hi == g {
+        2.0 + (b - r) / span
+    } else {
+        4.0 + (r - g) / span
+    }
+    let s = span / (2.0 * std.f64.min(light, 1.0 - light))
+    (std.f64.rem_euclid(sector * 60.0, 360.0), s, light)
+}
+
+/// Interpolate straight channels in the supplied space, clamping t to [0,1].
+pub fn lerp(a: Rgba, b: Rgba, t: f32) -> Rgba {
+    if t <= 0.0 { return a }
+    if t >= 1.0 { return b }
+    let u = 1.0 - t
+    from_rgba(a.r * u + b.r * t, a.g * u + b.g * t, a.b * u + b.b * t, a.a * u + b.a * t)
+}
+
+/// Porter-Duff source over destination, in the supplied space. Use linear
+/// inputs for light mixing. Two transparent inputs yield transparent black.
+pub fn blend_over(src: Rgba, dst: Rgba) -> Rgba {
+    let w = dst.a * (1.0 - src.a)
+    let alpha = src.a + w
+    if alpha == 0.0 { return from_rgba(0.0, 0.0, 0.0, 0.0) }
+    if src.a == 0.0 { return dst }
+    if w == 0.0 { return src }
+    from_rgba((src.r * src.a + dst.r * w) / alpha, (src.g * src.a + dst.g * w) / alpha,
+        (src.b * src.a + dst.b * w) / alpha, alpha)
+}
+
+/// WCAG relative luminance of sRGB. Composite translucent colors first.
+pub fn luminance(c: Rgba) -> f64 {
+    0.2126 * srgb_to_linear(c.r.to_f64()) + 0.7152 * srgb_to_linear(c.g.to_f64()) + 0.0722 * srgb_to_linear(c.b.to_f64())
+}
+
+/// Symmetric WCAG contrast in [1,21] for normalized opaque sRGB colors.
+pub fn contrast_ratio(a: Rgba, b: Rgba) -> f64 {
+    let x = luminance(a)
+    let y = luminance(b)
+    (std.f64.max(x, y) + 0.05) / (std.f64.min(x, y) + 0.05)
+}

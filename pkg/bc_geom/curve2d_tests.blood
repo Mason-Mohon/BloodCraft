@@ -1,0 +1,238 @@
+namespace bc_geom
+
+test "line2 eval deriv length aabb closest point" {
+    let l = Line2.new(bc_math.Vec2.new(1.0, 2.0), bc_math.Vec2.new(4.0, 6.0))
+    assert bc_math.approx_f64(l.length(), 5.0, 1.0e-12)
+    assert l.eval(0.5).approx_eq(bc_math.Vec2.new(2.5, 4.0), 1.0e-12)
+    assert l.deriv(0.25).approx_eq(bc_math.Vec2.new(3.0, 4.0), 1.0e-12)
+    assert l.tangent(0.0).approx_eq(bc_math.Vec2.new(0.6, 0.8), 1.0e-12)
+    let box2 = l.aabb()
+    assert box2.min.approx_eq(bc_math.Vec2.new(1.0, 2.0), 1.0e-12)
+    assert box2.max.approx_eq(bc_math.Vec2.new(4.0, 6.0), 1.0e-12)
+    let (t, cp, dist) = l.closest_point(bc_math.Vec2.new(4.0, 2.0))
+    assert bc_math.approx_f64(t, 9.0 / 25.0, 1.0e-12)
+    assert bc_math.approx_f64(dist, 2.4, 1.0e-12)
+    assert cp.dist(bc_math.Vec2.new(4.0, 2.0)) <= 2.4 + 1.0e-11
+}
+
+test "circle2 arc2 ellipse2 evaluation aabb length and tessellation" {
+    let c = Circle2.new(bc_math.Vec2.new(2.0, -1.0), 3.0)
+    assert bc_math.approx_f64(c.length(), 6.0 * std.f64.PI, 1.0e-12)
+    assert c.eval(0.25).approx_eq(bc_math.Vec2.new(2.0, 2.0), 1.0e-12)
+    let (_, cp_c, dc) = c.closest_point(bc_math.Vec2.new(7.0, -1.0))
+    assert cp_c.approx_eq(bc_math.Vec2.new(5.0, -1.0), 1.0e-12)
+    assert bc_math.approx_f64(dc, 2.0, 1.0e-12)
+
+    let arc = Arc2.new(bc_math.Vec2.zero(), 4.0, 0.0, std.f64.PI)
+    assert bc_math.approx_f64(arc.length(), 4.0 * std.f64.PI, 1.0e-12)
+    let ab = arc.aabb()
+    assert ab.min.approx_eq(bc_math.Vec2.new(-4.0, 0.0), 1.0e-12)
+    assert ab.max.approx_eq(bc_math.Vec2.new(4.0, 4.0), 1.0e-12)
+    let (ta, pa, da) = arc.closest_point(bc_math.Vec2.new(0.0, -3.0))
+    assert (bc_math.approx_f64(ta, 0.0, 1.0e-9) || bc_math.approx_f64(ta, 1.0, 1.0e-9))
+    assert bc_math.approx_f64(da, 5.0, 1.0e-11)
+    assert bc_math.approx_f64(pa.len(), 4.0, 1.0e-11)
+
+    let ell = Ellipse2.new(bc_math.Vec2.new(1.0, 2.0), 5.0, 3.0, std.f64.HALF_PI * 0.5, 0.0, std.f64.TAU)
+    // Exact perimeter of ellipse with a=5, b=3 is ~25.52699886339813
+    assert bc_math.approx_f64(ell.length(), 25.5269988634, 1.0e-6)
+    let eb = ell.aabb()
+    // For 45 deg rotated ellipse: half-extent in both x and y is sqrt((a^2+b^2)/2) = sqrt(17)
+    let half_ext = std.f64.sqrt(17.0)
+    assert bc_math.approx_f64(eb.min.x, 1.0 - half_ext, 1.0e-11)
+    assert bc_math.approx_f64(eb.max.x, 1.0 + half_ext, 1.0e-11)
+    assert bc_math.approx_f64(eb.min.y, 2.0 - half_ext, 1.0e-11)
+    assert bc_math.approx_f64(eb.max.y, 2.0 + half_ext, 1.0e-11)
+
+    let poly = ell.tessellate(1.0e-3)
+    assert poly.len() > 20
+    assert poly[0].approx_eq(ell.eval(0.0), 1.0e-12)
+}
+
+test "nurbs curve2 rational quadratic circle exactness curvature and knot insert" {
+    let center = bc_math.Vec2.new(3.0, -2.0)
+    let radius = 5.0
+    let nc = NurbsCurve2.circle(center, radius)
+
+    // Exact circle radius, tangent orthogonality, finite-diff derivative, and curvature 1/R
+    for i in 0..=40u64 {
+        let t = i.to_f64() / 40.0
+        let pt = nc.eval(t)
+        assert bc_math.approx_f64(pt.dist(center), radius, 1.0e-12)
+        let tang = nc.tangent(t)
+        assert bc_math.approx_f64(tang.len(), 1.0, 1.0e-12)
+        assert bc_math.approx_f64(pt.sub(center).dot(tang), 0.0, 1.0e-11)
+        assert bc_math.approx_f64(nc.curvature(t), 1.0 / radius, 1.0e-9)
+    }
+
+    // Finite-difference derivative check at interior parameter
+    let t0 = 0.37
+    let eps = 1.0e-6
+    let fd = nc.eval(t0 + eps).sub(nc.eval(t0 - eps)).scale(0.5 / eps)
+    assert nc.deriv1(t0).approx_eq(fd, 1.0e-6)
+
+    // Knot insertion preserves exact curve geometry
+    let refined = nc.knot_insert(0.37).knot_insert(0.625)
+    assert refined.ctrl.len() == nc.ctrl.len() + 2
+    assert refined.knots.len() == nc.knots.len() + 2
+    for i in 0..=25u64 {
+        let t = i.to_f64() / 25.0
+        assert nc.eval(t).approx_eq(refined.eval(t), 1.0e-11)
+    }
+
+    // Closest parameter projection
+    let query = center.add(bc_math.Vec2.new(8.0, 6.0))
+    let t_cp = nc.closest_param(query)
+    let cp = nc.eval(t_cp)
+    let expected = center.add(bc_math.Vec2.new(4.0, 3.0))
+    assert cp.approx_eq(expected, 1.0e-9)
+
+    // Unified Curve2D dispatch
+    let c2: Curve2D = .Nurbs(nc)
+    assert bc_math.approx_f64(c2.length(), std.f64.TAU * radius, 1.0e-6)
+    let tess = c2.tessellate(1.0e-3)
+    assert tess.len() > 24
+    for i in 0..tess.len() {
+        assert bc_math.approx_f64(tess[i].dist(center), radius, 1.0e-11)
+    }
+}
+
+test "analytic 2d intersections line line line circle and circle circle" {
+    let l1 = Line2.new(bc_math.Vec2.new(0.0, 0.0), bc_math.Vec2.new(4.0, 4.0))
+    let l2 = Line2.new(bc_math.Vec2.new(0.0, 4.0), bc_math.Vec2.new(4.0, 0.0))
+    let hit = intersect_line_line(l1, l2)
+    assert hit is .Some((ta, tb, pt))
+        && bc_math.approx_f64(ta, 0.5, 1.0e-12)
+        && bc_math.approx_f64(tb, 0.5, 1.0e-12)
+        && pt.approx_eq(bc_math.Vec2.new(2.0, 2.0), 1.0e-12)
+
+    let parallel = Line2.new(bc_math.Vec2.new(0.0, 1.0), bc_math.Vec2.new(4.0, 5.0))
+    assert intersect_line_line(l1, parallel) is .None
+
+    let seg = Line2.new(bc_math.Vec2.new(-5.0, 0.0), bc_math.Vec2.new(5.0, 0.0))
+    let c0 = Circle2.new(bc_math.Vec2.zero(), 3.0)
+    let lc = intersect_line_circle(seg, c0)
+    assert lc.len() == 2
+    let (_, p_left) = lc[0]
+    let (_, p_right) = lc[1]
+    assert p_left.approx_eq(bc_math.Vec2.new(-3.0, 0.0), 1.0e-12)
+    assert p_right.approx_eq(bc_math.Vec2.new(3.0, 0.0), 1.0e-12)
+
+    let c1 = Circle2.new(bc_math.Vec2.new(0.0, 0.0), 5.0)
+    let c2 = Circle2.new(bc_math.Vec2.new(6.0, 0.0), 5.0)
+    let cc = intersect_circle_circle(c1, c2)
+    assert cc.len() == 2
+    assert bc_math.approx_f64(cc[0].x, 3.0, 1.0e-12)
+    assert bc_math.approx_f64(std.f64.abs(cc[0].y), 4.0, 1.0e-12)
+    assert bc_math.approx_f64(cc[0].y + cc[1].y, 0.0, 1.0e-12)
+
+    let c_tan = Circle2.new(bc_math.Vec2.new(8.0, 0.0), 3.0)
+    let ct = intersect_circle_circle(c1, c_tan)
+    assert ct.len() == 1 && ct[0].approx_eq(bc_math.Vec2.new(5.0, 0.0), 1.0e-12)
+}
+
+test "polygon area centroid containment offset and triangulation with holes" {
+    let sq = [
+        bc_math.Vec2.new(0.0, 0.0),
+        bc_math.Vec2.new(10.0, 0.0),
+        bc_math.Vec2.new(10.0, 10.0),
+        bc_math.Vec2.new(0.0, 10.0),
+    ]
+    assert bc_math.approx_f64(polygon_signed_area(sq), 100.0, 1.0e-12)
+    assert polygon_centroid(sq).approx_eq(bc_math.Vec2.new(5.0, 5.0), 1.0e-12)
+    assert point_in_polygon(bc_math.Vec2.new(5.0, 5.0), sq)
+    assert !point_in_polygon(bc_math.Vec2.new(12.0, 5.0), sq)
+
+    // Outward expansion by 1 -> 12x12 = 144, inward inset by -2 -> 6x6 = 36
+    let expanded = offset_polygon_2d(sq, 1.0)
+    assert bc_math.approx_f64(polygon_signed_area(expanded.view_of()), 144.0, 1.0e-10)
+    let inset = offset_polygon_2d(sq, -2.0)
+    assert bc_math.approx_f64(polygon_signed_area(inset.view_of()), 36.0, 1.0e-10)
+
+    // Triangulate 10x10 square with TWO holes (2x2 at [1,3]x[4,6] and 3x3 at [5,8]x[2,5])
+    let hole1: Vec<bc_math.Vec2> = [
+        bc_math.Vec2.new(1.0, 4.0),
+        bc_math.Vec2.new(3.0, 4.0),
+        bc_math.Vec2.new(3.0, 6.0),
+        bc_math.Vec2.new(1.0, 6.0),
+    ]
+    let hole2: Vec<bc_math.Vec2> = [
+        bc_math.Vec2.new(5.0, 2.0),
+        bc_math.Vec2.new(8.0, 2.0),
+        bc_math.Vec2.new(8.0, 5.0),
+        bc_math.Vec2.new(5.0, 5.0),
+    ]
+    let all_verts: Vec<bc_math.Vec2> = []
+    for i in 0..sq.len() { all_verts.push(sq[i]) }
+    for i in 0..hole1.len() { all_verts.push(hole1[i]) }
+    for i in 0..hole2.len() { all_verts.push(hole2[i]) }
+
+    let tris = triangulate_polygon_2d(sq, [hole1.clone(), hole2.clone()])
+    // Expected number of triangles for 4 outer + 4 hole1 + 4 hole2 with 2 holes = 12 + 2*(2-1) = 14
+    assert tris.len() == 14
+    let tri_area_sum: f64 = 0.0
+    for i in 0..tris.len() {
+        let (ia, ib, ic) = tris[i]
+        let a = all_verts[ia.to_u64()]
+        let b = all_verts[ib.to_u64()]
+        let c = all_verts[ic.to_u64()]
+        let o = bc_math.orient2d(a, b, c)
+        assert o > 0.0
+        tri_area_sum += 0.5 * o
+        // Verify triangle centroid does not fall strictly inside either hole
+        let cen = a.add(b).add(c).scale(1.0 / 3.0)
+        assert !(cen.x > 1.001 && cen.x < 2.999 && cen.y > 4.001 && cen.y < 5.999)
+        assert !(cen.x > 5.001 && cen.x < 7.999 && cen.y > 2.001 && cen.y < 4.999)
+    }
+    // 100 - 4 - 9 = 87
+    assert bc_math.approx_f64(tri_area_sum, 87.0, 1.0e-10)
+}
+
+test "concave l shape polygon triangulation and cw orientation handling" {
+    // Concave L-shape (CW input order) with a CCW hole inside the bottom leg
+    let outer_cw = [
+        bc_math.Vec2.new(0.0, 0.0),
+        bc_math.Vec2.new(0.0, 10.0),
+        bc_math.Vec2.new(4.0, 10.0),
+        bc_math.Vec2.new(4.0, 4.0),
+        bc_math.Vec2.new(10.0, 4.0),
+        bc_math.Vec2.new(10.0, 0.0),
+    ]
+    // Area of L-shape = 10*4 + 6*4 = 64; CW signed area = -64
+    assert bc_math.approx_f64(polygon_signed_area(outer_cw), -64.0, 1.0e-12)
+    assert !point_in_polygon(bc_math.Vec2.new(7.0, 7.0), outer_cw)
+    assert point_in_polygon(bc_math.Vec2.new(2.0, 7.0), outer_cw)
+
+    let hole_ccw: Vec<bc_math.Vec2> = [
+        bc_math.Vec2.new(1.0, 1.0),
+        bc_math.Vec2.new(3.0, 1.0),
+        bc_math.Vec2.new(3.0, 3.0),
+        bc_math.Vec2.new(1.0, 3.0),
+    ]
+    let verts: Vec<bc_math.Vec2> = []
+    for i in 0..outer_cw.len() { verts.push(outer_cw[i]) }
+    for i in 0..hole_ccw.len() { verts.push(hole_ccw[i]) }
+
+    let tris = triangulate_polygon_2d(outer_cw, [hole_ccw])
+    let area: f64 = 0.0
+    for i in 0..tris.len() {
+        let (ia, ib, ic) = tris[i]
+        let o = bc_math.orient2d(verts[ia.to_u64()], verts[ib.to_u64()], verts[ic.to_u64()])
+        assert o > 0.0
+        area += 0.5 * o
+    }
+    // 64 - 4 = 60
+    assert bc_math.approx_f64(area, 60.0, 1.0e-10)
+
+    // Unified Curve2D dispatch on Line, Circle, Arc, Ellipse
+    let cl: Curve2D = .Line(Line2.new(bc_math.Vec2.zero(), bc_math.Vec2.new(3.0, 4.0)))
+    let cc: Curve2D = .Circle(Circle2.new(bc_math.Vec2.zero(), 2.0))
+    let ca: Curve2D = .Arc(Arc2.new(bc_math.Vec2.zero(), 2.0, 0.0, std.f64.HALF_PI))
+    let ce: Curve2D = .Ellipse(Ellipse2.new(bc_math.Vec2.zero(), 3.0, 2.0, 0.0, 0.0, std.f64.TAU))
+    assert bc_math.approx_f64(cl.length(), 5.0, 1.0e-12)
+    assert bc_math.approx_f64(cc.length(), 4.0 * std.f64.PI, 1.0e-12)
+    assert bc_math.approx_f64(ca.length(), std.f64.PI, 1.0e-12)
+    assert ce.aabb().max.approx_eq(bc_math.Vec2.new(3.0, 2.0), 1.0e-12)
+    let (_, _, dl) = cl.closest_point(bc_math.Vec2.new(0.0, 0.0))
+    assert bc_math.approx_f64(dl, 0.0, 1.0e-12)
+}
