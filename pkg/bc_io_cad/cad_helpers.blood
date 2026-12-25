@@ -259,9 +259,9 @@ priv fn xml_attr_value(tag_body: str, attr_name: str) -> Option<str> {
 // ---------------------------------------------------------------------------
 
 /// One file entry inside a ZIP archive.
-priv struct ZipEntry {
-    priv path: str
-    priv data: Vec<u8>
+pub struct ZipEntry {
+    pub path: str
+    pub data: Vec<u8>
 }
 
 /// Writes `entries` into a PKZIP archive using Deflate or Store compression.
@@ -337,6 +337,11 @@ priv fn zip_write(entries: [ZipEntry]) -> Vec<u8> {
     out.push_u16_le(0u16)
 
     out.into_vec()
+}
+
+/// Reads all entries from a PKZIP archive and checks CRC-32 checksums.
+pub fn read_zip_entries(bytes: [u8], format: str) -> Vec<ZipEntry> fails { CadIoError } {
+    zip_read(bytes, format)?
 }
 
 /// Reads all entries from a PKZIP archive and checks CRC-32 checksums.

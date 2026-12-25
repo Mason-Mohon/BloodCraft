@@ -2,6 +2,16 @@
 /// rendering loop, and input handlers.
 namespace bloodcraft
 
+/// Pending OS file-picker / file-I/O request queued by UI clicks and executed by `main.blood`.
+@derive(Eq)
+pub enum FileDialogReq {
+    OpenDesign
+    ImportCad(str)
+    SaveDesign(bool) // true = force Save As dialog
+    ExportCad(str)
+    OpenRecent(str)
+}
+
 /// Complete state of the BloodCraft Desktop CAD application.
 pub struct DesktopApp {
     pub session: bc_engine.Session
@@ -15,6 +25,13 @@ pub struct DesktopApp {
     pub palette_open: bool
     pub palette_query: str
     pub palette_sel: u64
+    pub show_home: bool
+    pub file_menu_open: bool
+    pub show_shortcuts: bool
+    pub show_about: bool
+    pub quit_requested: bool
+    pub recent_files: Vec<str>
+    pub pending_dialog: Option<FileDialogReq>
     pub show_browser: bool
     pub browser_collapsed: bool
     pub show_inspector: bool
@@ -60,6 +77,13 @@ pub fn DesktopApp.new(width: u32, height: u32) -> DesktopApp {
         palette_open: false
         palette_query: ""
         palette_sel: 0u64
+        show_home: false
+        file_menu_open: false
+        show_shortcuts: false
+        show_about: false
+        quit_requested: false
+        recent_files: []
+        pending_dialog: .None
         show_browser: true
         browser_collapsed: false
         show_inspector: false
@@ -451,10 +475,182 @@ pub fn load_demo_model(mut app: DesktopApp) {
         ("User", "Build 84x54mm crimson anodized flange bracket."),
         ("AI", "Created Bracket with R7 fillets, boss+bore, 4x M5."),
     ]
+    app.show_home = false
+    app.file_menu_open = false
     app.dirty_viewport = true
     app.dirty_ui = true
     app.bodies_dirty = true
     app.last_status = "DemoBracket · 84 × 54 × 30 mm · Anodized Crimson Aluminum"
+}
+
+priv struct SampleMeta {
+    priv tab_title: str
+    priv doc_name: str
+    priv body_name: str
+    priv status: str
+}
+
+/// Applies anodized crimson aluminum finish and frames the active scene in the 3D viewport.
+priv fn finalize_sample_model(mut app: DesktopApp, meta: SampleMeta) {
+    let tidx = bc_engine.active_tab_index(app.session)
+    if tidx >= app.session.tabs.len() { return }
+    let _ = bc_doc.rebuild(mut app.session.tabs[tidx].doc)
+    let _ = bc_engine.execute(
+        mut app.session,
+        "material.assign",
+        "{\"bodies\":[\"${meta.body_name}\"],\"material\":\"anodized-aluminum-red\"}",
+        false,
+    )
+    let _ = bc_engine.execute(
+        mut app.session,
+        "appearance.assign",
+        "{\"bodies\":[\"${meta.body_name}\"],\"appearance\":\"Aluminum - Anodized Red\"}",
+        false,
+    )
+    app.session.tabs[tidx].title = meta.tab_title.clone()
+    app.session.tabs[tidx].doc.metadata.name = meta.doc_name.clone()
+    app.session.tabs[tidx].selected_bodies = []
+    let aabb = bc_engine.scene_aabb(app.session)
+    let cam = bc_render.Camera.standard(.Iso, aabb)
+    cam.fit_aabb(aabb, viewport_aspect(app))
+    cam.distance = cam.distance * 0.94
+    app.session.tabs[tidx].camera = cam
+    app.show_home = false
+    app.file_menu_open = false
+    app.bodies_dirty = true
+    app.dirty_viewport = true
+    app.dirty_ui = true
+    app.last_status = meta.status.clone()
+}
+
+/// Loads one of the 5 built-in parametric CAD sample designs from the Start Homepage.
+pub fn load_sample_model(mut app: DesktopApp, sample_id: str) {
+    if sample_id == "plate" {
+        load_demo_model(mut app)
+        return
+    }
+    let _ = bc_engine.execute(mut app.session, "file.new", "{\"name\":\"Sample\"}", false)
+    let tidx = bc_engine.active_tab_index(app.session)
+    if tidx >= app.session.tabs.len() { return }
+
+    if sample_id == "flange" {
+        add_demo_param(mut app.session.tabs[tidx].doc, mut app.last_status, "flange_r", "42 mm", "Outer flange radius")
+        add_demo_param(mut app.session.tabs[tidx].doc, mut app.last_status, "hub_r", "20 mm", "Central hub radius")
+        add_demo_param(mut app.session.tabs[tidx].doc, mut app.last_status, "hub_h", "26 mm", "Hub height")
+        push_staged_feature(
+            mut app.session.tabs[tidx].doc,
+            "FlangeDisc",
+            .Cylinder { radius_expr: "flange_r", height_expr: "10", base_center: bc_math.Vec3.zero(), axis: bc_math.Vec3.unit_z(), op: .NewBody, target_body: .None },
+            "BoltedFlange",
+        )
+        push_staged_feature(
+            mut app.session.tabs[tidx].doc,
+            "CentralHub",
+            .Cylinder { radius_expr: "hub_r", height_expr: "hub_h", base_center: bc_math.Vec3.new(0.0, 0.0, 10.0), axis: bc_math.Vec3.unit_z(), op: .Join, target_body: .Some("BoltedFlange") },
+            "BoltedFlange",
+        )
+        push_staged_feature(
+            mut app.session.tabs[tidx].doc,
+            "CenterBore",
+            .Hole { target_body: "BoltedFlange", origin: bc_math.Vec3.new(0.0, 0.0, 40.0), axis: bc_math.Vec3.new(0.0, 0.0, -1.0), dia_expr: "22", depth_expr: "", through_all: true, standard: "", cbore_dia_expr: "", cbore_depth_expr: "", csink_dia_expr: "", csink_angle_deg: 90.0 },
+            "BoltedFlange",
+        )
+        let ring_r = 31.0
+        for k in 0..4u64 {
+            let ang = k.to_f64() * std.f64.HALF_PI
+            let (sa, ca) = std.f64.sin_cos(ang)
+            push_staged_feature(
+                mut app.session.tabs[tidx].doc,
+                "BoltHole${k + 1}",
+                .Hole { target_body: "BoltedFlange", origin: bc_math.Vec3.new(ca * ring_r, sa * ring_r, 12.0), axis: bc_math.Vec3.new(0.0, 0.0, -1.0), dia_expr: "7", depth_expr: "", through_all: true, standard: "", cbore_dia_expr: "", cbore_depth_expr: "", csink_dia_expr: "", csink_angle_deg: 90.0 },
+                "BoltedFlange",
+            )
+        }
+        finalize_sample_model(mut app, SampleMeta { tab_title: "BoltedFlange.bcx", doc_name: "BoltedFlange", body_name: "BoltedFlange", status: "BoltedFlange · Ø84 × 36 mm · 4-Bolt Machined Hub" })
+        return
+    }
+
+    if sample_id == "enclosure" {
+        add_demo_param(mut app.session.tabs[tidx].doc, mut app.last_status, "L", "76 mm", "Housing length")
+        add_demo_param(mut app.session.tabs[tidx].doc, mut app.last_status, "W", "52 mm", "Housing width")
+        add_demo_param(mut app.session.tabs[tidx].doc, mut app.last_status, "H", "26 mm", "Housing height")
+        add_demo_param(mut app.session.tabs[tidx].doc, mut app.last_status, "wall", "3 mm", "Wall thickness")
+        push_staged_feature(
+            mut app.session.tabs[tidx].doc,
+            "HousingBlock",
+            .Box { length_expr: "L", width_expr: "W", height_expr: "H", origin: bc_math.Vec3.zero(), centered: false, op: .NewBody, target_body: .None },
+            "Enclosure",
+        )
+        push_staged_feature(
+            mut app.session.tabs[tidx].doc,
+            "WallShell",
+            .Shell { target_body: "Enclosure", open_face_picks: [bc_math.Vec3.new(38.0, 26.0, 26.0)], thickness_expr: "wall", outward: false },
+            "Enclosure",
+        )
+        push_staged_feature(
+            mut app.session.tabs[tidx].doc,
+            "StandoffBoss",
+            .Cylinder { radius_expr: "6", height_expr: "16", base_center: bc_math.Vec3.new(38.0, 26.0, 3.0), axis: bc_math.Vec3.unit_z(), op: .Join, target_body: .Some("Enclosure") },
+            "Enclosure",
+        )
+        finalize_sample_model(mut app, SampleMeta { tab_title: "PlasticEnclosure.bcx", doc_name: "PlasticEnclosure", body_name: "Enclosure", status: "PlasticEnclosure · 76 × 52 × 26 mm · 3 mm Shelled Wall" })
+        return
+    }
+
+    if sample_id == "shaft" {
+        add_demo_param(mut app.session.tabs[tidx].doc, mut app.last_status, "journal_r", "10 mm", "End journal radius")
+        add_demo_param(mut app.session.tabs[tidx].doc, mut app.last_status, "collar_r", "18 mm", "Center collar radius")
+        push_staged_feature(
+            mut app.session.tabs[tidx].doc,
+            "RearJournal",
+            .Cylinder { radius_expr: "journal_r", height_expr: "28", base_center: bc_math.Vec3.zero(), axis: bc_math.Vec3.unit_x(), op: .NewBody, target_body: .None },
+            "SteppedShaft",
+        )
+        push_staged_feature(
+            mut app.session.tabs[tidx].doc,
+            "CenterCollar",
+            .Cylinder { radius_expr: "collar_r", height_expr: "32", base_center: bc_math.Vec3.new(28.0, 0.0, 0.0), axis: bc_math.Vec3.unit_x(), op: .Join, target_body: .Some("SteppedShaft") },
+            "SteppedShaft",
+        )
+        push_staged_feature(
+            mut app.session.tabs[tidx].doc,
+            "FrontJournal",
+            .Cylinder { radius_expr: "12", height_expr: "26", base_center: bc_math.Vec3.new(60.0, 0.0, 0.0), axis: bc_math.Vec3.unit_x(), op: .Join, target_body: .Some("SteppedShaft") },
+            "SteppedShaft",
+        )
+        finalize_sample_model(mut app, SampleMeta { tab_title: "SteppedShaft.bcx", doc_name: "SteppedShaft", body_name: "SteppedShaft", status: "SteppedShaft · 86 mm Turned Multi-Step Shaft" })
+        return
+    }
+
+    // Default: "bracket" (L-Bracket)
+    add_demo_param(mut app.session.tabs[tidx].doc, mut app.last_status, "base_len", "64 mm", "Base length")
+    add_demo_param(mut app.session.tabs[tidx].doc, mut app.last_status, "upright_h", "48 mm", "Upright height")
+    add_demo_param(mut app.session.tabs[tidx].doc, mut app.last_status, "thick", "8 mm", "Plate thickness")
+    push_staged_feature(
+        mut app.session.tabs[tidx].doc,
+        "BaseFlange",
+        .Box { length_expr: "base_len", width_expr: "40", height_expr: "thick", origin: bc_math.Vec3.zero(), centered: false, op: .NewBody, target_body: .None },
+        "LBracket",
+    )
+    push_staged_feature(
+        mut app.session.tabs[tidx].doc,
+        "UprightWall",
+        .Box { length_expr: "thick", width_expr: "40", height_expr: "upright_h", origin: bc_math.Vec3.zero(), centered: false, op: .Join, target_body: .Some("LBracket") },
+        "LBracket",
+    )
+    push_staged_feature(
+        mut app.session.tabs[tidx].doc,
+        "BaseHole1",
+        .Hole { target_body: "LBracket", origin: bc_math.Vec3.new(44.0, 12.0, 10.0), axis: bc_math.Vec3.new(0.0, 0.0, -1.0), dia_expr: "7", depth_expr: "", through_all: true, standard: "", cbore_dia_expr: "", cbore_depth_expr: "", csink_dia_expr: "", csink_angle_deg: 90.0 },
+        "LBracket",
+    )
+    push_staged_feature(
+        mut app.session.tabs[tidx].doc,
+        "BaseHole2",
+        .Hole { target_body: "LBracket", origin: bc_math.Vec3.new(44.0, 28.0, 10.0), axis: bc_math.Vec3.new(0.0, 0.0, -1.0), dia_expr: "7", depth_expr: "", through_all: true, standard: "", cbore_dia_expr: "", cbore_depth_expr: "", csink_dia_expr: "", csink_angle_deg: 90.0 },
+        "LBracket",
+    )
+    finalize_sample_model(mut app, SampleMeta { tab_title: "LBracket.bcx", doc_name: "LBracket", body_name: "LBracket", status: "LBracket · 64 × 40 × 48 mm · Machined Structural Bracket" })
 }
 
 /// Checks if `name` is present in `list`.
@@ -712,6 +908,12 @@ priv fn build_ui_v2_state(app: DesktopApp) -> UiV2State {
         selected_body_material: mat_name
         selected_body_tris: tris
         rollback_index
+        show_home: app.show_home
+        file_menu_open: app.file_menu_open
+        show_shortcuts: app.show_shortcuts
+        show_about: app.show_about
+        recent_files: app.recent_files.clone()
+        has_saved_path: tidx < app.session.tabs.len() && app.session.tabs[tidx].file_path is .Some(_)
     }
 }
 
@@ -740,7 +942,7 @@ pub fn render_frame(mut app: DesktopApp) needs { Gfx } {
         app.bodies_dirty = false
     }
 
-    if app.dirty_viewport || app.last_viewport.width != target_w || app.last_viewport.height != target_h {
+    if !app.show_home && (app.dirty_viewport || app.last_viewport.width != target_w || app.last_viewport.height != target_h) {
         if target_w > 0u32 && target_h > 0u32 {
             let tab = app.session.tabs[tidx]
             let ropts = bc_render.RenderOptions {
@@ -1165,8 +1367,106 @@ pub fn handle_v2_action(mut app: DesktopApp, action: UiV2Action) {
         .CloseModals => {
             app.show_params = false
             app.palette_open = false
+            app.show_shortcuts = false
+            app.show_about = false
+            app.file_menu_open = false
             app.editing_param = .None
             app.dirty_ui = true
+        }
+        .ToggleHome => {
+            app.show_home = !app.show_home
+            app.file_menu_open = false
+            app.palette_open = false
+            app.dirty_ui = true
+        }
+        .CloseHome => {
+            app.show_home = false
+            app.file_menu_open = false
+            app.dirty_viewport = true
+            app.dirty_ui = true
+        }
+        .ToggleFileMenu => {
+            app.file_menu_open = !app.file_menu_open
+            app.palette_open = false
+            app.dirty_ui = true
+        }
+        .CloseFileMenu => {
+            app.file_menu_open = false
+            app.dirty_ui = true
+        }
+        .NewDesignMm => {
+            let _ = bc_engine.execute(mut app.session, "file.new", "{\"name\":\"Untitled\"}", false)
+            let nt = bc_engine.active_tab_index(app.session)
+            if nt < app.session.tabs.len() {
+                app.session.tabs[nt].doc.metadata.units = bc_color.default_metric()
+            }
+            app.show_home = false
+            app.file_menu_open = false
+            app.bodies_dirty = true
+            app.dirty_viewport = true
+            app.dirty_ui = true
+            app.last_status = "New metric design (mm)"
+        }
+        .NewDesignIn => {
+            let _ = bc_engine.execute(mut app.session, "file.new", "{\"name\":\"Untitled (in)\"}", false)
+            let nt = bc_engine.active_tab_index(app.session)
+            if nt < app.session.tabs.len() {
+                app.session.tabs[nt].doc.metadata.units = bc_color.default_imperial()
+            }
+            app.show_home = false
+            app.file_menu_open = false
+            app.bodies_dirty = true
+            app.dirty_viewport = true
+            app.dirty_ui = true
+            app.last_status = "New imperial design (inches)"
+        }
+        .OpenFileDialog => {
+            app.file_menu_open = false
+            app.pending_dialog = .Some(.OpenDesign)
+            app.dirty_ui = true
+        }
+        .ImportFileDialog(kind) => {
+            app.file_menu_open = false
+            app.pending_dialog = .Some(.ImportCad(kind.clone()))
+            app.dirty_ui = true
+        }
+        .SaveFileDialog => {
+            app.file_menu_open = false
+            app.pending_dialog = .Some(.SaveDesign(false))
+            app.dirty_ui = true
+        }
+        .SaveAsDialog => {
+            app.file_menu_open = false
+            app.pending_dialog = .Some(.SaveDesign(true))
+            app.dirty_ui = true
+        }
+        .ExportFileDialog(fmt) => {
+            app.file_menu_open = false
+            app.pending_dialog = .Some(.ExportCad(fmt.clone()))
+            app.dirty_ui = true
+        }
+        .OpenRecentFile(path) => {
+            app.file_menu_open = false
+            app.pending_dialog = .Some(.OpenRecent(path.clone()))
+            app.dirty_ui = true
+        }
+        .LoadSample(sid) => {
+            load_sample_model(mut app, sid)
+        }
+        .ToggleShortcuts => {
+            app.file_menu_open = false
+            app.show_about = false
+            app.show_shortcuts = !app.show_shortcuts
+            app.dirty_ui = true
+        }
+        .ToggleAbout => {
+            app.file_menu_open = false
+            app.show_shortcuts = false
+            app.show_about = !app.show_about
+            app.dirty_ui = true
+        }
+        .QuitApp => {
+            app.quit_requested = true
         }
     }
 }
@@ -1276,7 +1576,7 @@ priv fn push_ascii_char(s: str, code: i32) -> str {
 
 /// Handles a keyboard press event. Returns `true` when the user requests quit.
 pub fn handle_key(mut app: DesktopApp, keysym: i32, mods: i32, ascii: i32) -> bool {
-    // Escape closes active modal/input/palette.
+    // Escape closes active modal/menu/input/palette, or returns from Start page to CAD workspace.
     if keysym == KEY_ESCAPE || ascii == 27 {
         if app.editing_param is .Some(_) {
             app.editing_param = .None
@@ -1284,10 +1584,21 @@ pub fn handle_key(mut app: DesktopApp, keysym: i32, mods: i32, ascii: i32) -> bo
         } else if app.assistant_focused {
             app.assistant_focused = false
             app.dirty_ui = true
+        } else if app.file_menu_open {
+            app.file_menu_open = false
+            app.dirty_ui = true
+        } else if app.show_shortcuts || app.show_about {
+            app.show_shortcuts = false
+            app.show_about = false
+            app.dirty_ui = true
         } else if app.palette_open {
             handle_action(mut app, .ClosePalette)
         } else if app.show_params {
             app.show_params = false
+            app.dirty_ui = true
+        } else if app.show_home {
+            app.show_home = false
+            app.dirty_viewport = true
             app.dirty_ui = true
         }
         return false
@@ -1297,6 +1608,27 @@ pub fn handle_key(mut app: DesktopApp, keysym: i32, mods: i32, ascii: i32) -> bo
 
     // Control shortcuts work in all modes.
     if (mods & MOD_CTRL) != 0 {
+        if key_low == 110 || ascii == 14 { // Ctrl+N
+            handle_v2_action(mut app, .NewDesignMm)
+            return false
+        }
+        if key_low == 111 || ascii == 15 { // Ctrl+O
+            handle_v2_action(mut app, .OpenFileDialog)
+            return false
+        }
+        if key_low == 105 || ascii == 9 { // Ctrl+I
+            handle_v2_action(mut app, .ImportFileDialog("all"))
+            return false
+        }
+        if key_low == 115 || ascii == 19 { // Ctrl+S / Ctrl+Shift+S
+            let is_save_as = (mods & MOD_SHIFT) != 0
+            handle_v2_action(mut app, if is_save_as { .SaveAsDialog } else { .SaveFileDialog })
+            return false
+        }
+        if key_low == 101 || ascii == 5 { // Ctrl+E
+            handle_v2_action(mut app, .ExportFileDialog("step"))
+            return false
+        }
         if key_low == 107 || ascii == 11 {
             if app.palette_open {
                 handle_action(mut app, .ClosePalette)

@@ -413,5 +413,16 @@ test "timeline undo redo checkpoint config form surface pointcloud and memfs io"
         let s_step = Session.new()
         let rimp = import_from_file(mut s_step, "/part.step", "step", "StepBase")?
         assert rimp.contains("\"ok\":true") && !s_step.active_doc().bodies.is_empty()
+
+        // SolidCraft native `.sc` JSON design import (params + sketch + extrude)
+        let sc_json = "{\"format\":\"solidcraft/15\",\"name\":\"TestPlate\",\"units\":\"mm\",\"params\":[{\"name\":\"h\",\"expr\":\"12 mm\",\"unit\":\"mm\"}],\"features\":[{\"id\":1,\"name\":\"Sketch1\",\"type\":\"sketch\",\"suppressed\":false,\"plane\":{\"type\":\"origin\",\"name\":\"XY\"},\"sketch\":{\"points\":[{\"pos\":[0.0,0.0]},{\"pos\":[40.0,0.0]},{\"pos\":[40.0,25.0]},{\"pos\":[0.0,25.0]}],\"curves\":[{\"id\":\"l1\",\"type\":\"line\",\"a\":0,\"b\":1,\"construction\":false},{\"id\":\"l2\",\"type\":\"line\",\"a\":1,\"b\":2,\"construction\":false},{\"id\":\"l3\",\"type\":\"line\",\"a\":2,\"b\":3,\"construction\":false},{\"id\":\"l4\",\"type\":\"line\",\"a\":3,\"b\":0,\"construction\":false}]}},{\"id\":2,\"name\":\"Extrude1\",\"type\":\"extrude\",\"suppressed\":false,\"sketch\":1,\"profiles\":{\"type\":\"curves\",\"loops\":[[\"l1\",\"l2\",\"l3\",\"l4\"]]},\"extent\":{\"distance\":\"h\",\"direction\":\"positive\"},\"operation\":\"new_body\"}]}"
+        let sc_bytes: [u8] = sc_json
+        let s_sc = Session.new()
+        let rsc = import_format_bytes(mut s_sc, "sc", sc_bytes, "TestPlate.sc")?
+        assert rsc.contains("\"loaded\":true")
+        assert s_sc.active_doc().metadata.name == "TestPlate"
+        assert s_sc.active_doc().bodies.len() == 1
+        let sc_vol = s_sc.active_doc().total_volume()
+        assert bc_math.approx_f64(sc_vol, 40.0 * 25.0 * 12.0, 20.0)
     }
 }

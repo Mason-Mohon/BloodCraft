@@ -259,3 +259,32 @@ test "dark and light themes render distinct valid frames" {
     let diff = bc_render.compare_images(dark_fb, light_fb)
     assert diff.diff_pixel_fraction > 0.5
 }
+
+test "start homepage file menu and built-in sample loaders work seamlessly" {
+    let app = DesktopApp.new(1280u32, 720u32)
+    app.show_home = true
+    let home_png = provide { Gfx } {
+        render_headless_png(mut app, 1280u32, 720u32)
+    }
+    assert_valid_png_bytes(home_png.view_of(), 1280u32, 720u32)
+    assert app.show_home
+
+    // Escape closes Start Homepage back into CAD workspace.
+    assert !handle_key(mut app, KEY_ESCAPE, 0, 27)
+    assert !app.show_home
+
+    // Toggle File Menu and verify NewDesignIn switches to imperial units.
+    handle_v2_action(mut app, .ToggleFileMenu)
+    assert app.file_menu_open
+    handle_v2_action(mut app, .NewDesignIn)
+    assert !app.file_menu_open
+    assert !app.show_home
+
+    // Load built-in parametric samples and confirm valid solids build.
+    let samples: [str; 4] = ["flange", "enclosure", "shaft", "bracket"]
+    for i in 0..samples.len() {
+        handle_v2_action(mut app, .LoadSample(samples[i].clone()))
+        assert !app.show_home
+        assert !app.session.active_doc().bodies.is_empty()
+    }
+}

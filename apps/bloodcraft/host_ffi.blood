@@ -77,6 +77,15 @@ pub const ICON_STEP_FWD: i32 = 41
 pub const ICON_JUMP_START: i32 = 42
 pub const ICON_JUMP_END: i32 = 43
 pub const ICON_PLUS: i32 = 44
+pub const ICON_NEW_DOC: i32 = 45
+pub const ICON_IMPORT: i32 = 46
+pub const ICON_EXPORT: i32 = 47
+pub const ICON_BACK_ARROW: i32 = 48
+pub const ICON_SAMPLE_PLATE: i32 = 49
+pub const ICON_SAMPLE_FLANGE: i32 = 50
+pub const ICON_SAMPLE_ENCLOSURE: i32 = 51
+pub const ICON_SAMPLE_SHAFT: i32 = 52
+pub const ICON_SAMPLE_BRACKET: i32 = 53
 
 /// Foreign window host service bound to `native_x11.c` (`bc_win_*` symbols).
 pub extern service WinHost {
@@ -93,6 +102,13 @@ pub extern service WinHost {
     fn sleep_ms(ms: i32) = "bc_win_sleep_ms"
     fn wait_event(handle: u64, timeout_ms: i32) = "bc_win_wait_event"
     fn set_cursor(handle: u64, cursor_kind: i32) = "bc_win_set_cursor"
+    fn pick_file_open(title: std.ffi.CStr, filter_spec: std.ffi.CStr, mut out_buf: [u8]) -> i32 = "bc_win_pick_file_open"
+    fn pick_file_save(
+        title: std.ffi.CStr,
+        default_name: std.ffi.CStr,
+        filter_spec: std.ffi.CStr,
+        mut out_buf: [u8],
+    ) -> i32 = "bc_win_pick_file_save"
 }
 
 /// Foreign anti-aliased 2D vector graphics & FreeType Inter/JetBrainsMono typography (`native_cairo.c`).

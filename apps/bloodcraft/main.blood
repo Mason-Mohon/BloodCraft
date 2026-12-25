@@ -1,7 +1,7 @@
-/// CLI entry point for BloodCraft Desktop CAD (native Linux X11 + headless PNG mode).
+/// CLI entry point for BloodCraft Desktop CAD (native Linux Wayland/X11 + headless PNG mode).
 namespace bloodcraft
 
-priv const APP_VERSION: str = "BloodCraft Desktop CAD 0.1.0"
+priv const APP_VERSION: str = "BloodCraft Desktop CAD 0.71.0"
 
 /// Writes a line of text to standard output.
 priv fn write_stdout_line(line: str) needs { std.sys.Stdio } {
@@ -18,66 +18,265 @@ priv fn write_stdout_line(line: str) needs { std.sys.Stdio } {
 /// Prints CLI usage instructions.
 priv fn print_usage() needs { std.sys.Stdio } {
     write_stdout_line(APP_VERSION)
-    write_stdout_line("Usage: bloodcraft [OPTIONS]")
+    write_stdout_line("Usage: bloodcraft [OPTIONS] [FILE]")
     write_stdout_line("")
     write_stdout_line("Options:")
     write_stdout_line("  --help, -h                  Print this help text and exit")
     write_stdout_line("  --version, -V               Print version information and exit")
-    write_stdout_line("  --demo                      Load the parametric demo CAD bracket")
-    write_stdout_line("  --in <file>                 Open a design (.json, .step, .stl, .obj, .ply, .3mf)")
+    write_stdout_line("  --demo                      Open straight into the parametric demo CAD bracket")
+    write_stdout_line("  --in <file>                 Open/import (.sc, .bcx, .step, .iges, .stl, .3mf, .obj, .ply, .glb, .fcstd, .3dm, .wrl)")
     write_stdout_line("  --width <px>                Set window or render width (default: 1280)")
     write_stdout_line("  --height <px>               Set window or render height (default: 720)")
     write_stdout_line("  --theme <dark|light>        Set UI theme (default: dark)")
-    write_stdout_line("  --open <panel>              Open panel/modal on startup (params, palette, inspector, ai)")
+    write_stdout_line("  --open <panel>              Open panel/modal on startup (home, file-menu, params, palette, inspector, ai)")
     write_stdout_line("  --headless-render <out.png> Render the full CAD IDE to PNG and exit")
 }
 
-/// Infers a CAD import format from the lowercase file extension of `path`.
+/// Infers a CAD/design format from the lowercase file extension of `path`.
 priv fn detect_import_format(path: str) -> str {
     let low = bc_catalog.to_ascii_lower(path.trim())
+    if low.ends_with(".sc") { return "sc" }
+    if low.ends_with(".bcx") || low.ends_with(".json") { return "json" }
     if low.ends_with(".step") || low.ends_with(".stp") { return "step" }
     if low.ends_with(".iges") || low.ends_with(".igs") { return "iges" }
+    if low.ends_with(".fcstd") { return "fcstd" }
+    if low.ends_with(".3dm") { return "3dm" }
     if low.ends_with(".stl") { return "stl" }
     if low.ends_with(".obj") { return "obj" }
     if low.ends_with(".ply") { return "ply" }
     if low.ends_with(".glb") { return "glb" }
     if low.ends_with(".3mf") { return "3mf" }
     if low.ends_with(".usda") || low.ends_with(".usd") { return "usda" }
-    "json"
+    if low.ends_with(".wrl") || low.ends_with(".vrml") { return "vrml" }
+    if low.ends_with(".xyz") { return "xyz" }
+    if low.ends_with(".pcd") { return "pcd" }
+    "sc"
 }
 
-/// Loads an input design or CAD file into `app` and frames the camera.
-priv fn load_input_file(mut app: DesktopApp, path: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+/// Returns the user's recent-files list path (`$HOME/.config/bloodcraft/recent.txt`).
+priv fn recent_store_path() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
+        return .Some("$home/.config/bloodcraft/recent.txt")
+    }
+    .None
+}
+
+/// Loads up to 6 persisted recent design paths into `app.recent_files`.
+priv fn load_recent_files(mut app: DesktopApp) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(rpath) = recent_store_path() else { return }
+    let txt_opt: Option<str> = try std.sys.Fs.read_text(rpath)
+    if txt_opt is .Some(txt) {
+        let lines = txt.lines()
+        for i in 0..lines.len() {
+            let ln = lines[i].trim()
+            if !ln.is_empty() && app.recent_files.len() < 6u64 {
+                if !app.recent_files.contains(ln) {
+                    app.recent_files.push(ln)
+                }
+            }
+        }
+    }
+}
+
+/// Prepends `path` to `app.recent_files` and persists `$HOME/.config/bloodcraft/recent.txt`.
+priv fn record_recent_file(mut app: DesktopApp, path: str) needs { std.sys.Env, std.sys.Fs } {
+    let clean = path.trim()
+    if clean.is_empty() { return }
+    let next: Vec<str> = [clean.clone()]
+    for i in 0..app.recent_files.len() {
+        if app.recent_files[i] != clean && next.len() < 6u64 {
+            next.push(app.recent_files[i].clone())
+        }
+    }
+    app.recent_files = move next
+    if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
+        let dir = "$home/.config/bloodcraft"
+        let mk_res = try std.sys.Fs.make_dir_all(dir)
+        if mk_res is .Err(_) { return }
+        let out = std.text.join(app.recent_files, "\n")
+        let wr_res = try std.sys.write_text("$dir/recent.txt", out)
+        if wr_res is .Err(_) { return }
+    }
+}
+
+/// Loads an input design (`.sc`, `.bcx`, `.json`) or CAD/mesh file into `app` and frames camera.
+priv fn load_input_file(mut app: DesktopApp, path: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let fmt = detect_import_format(path)
-    let res = if fmt == "json" {
+    let is_design = fmt == "json" || fmt == "sc"
+    let base_name = path_basename(path)
+    let res = if is_design {
         try bc_engine.open_design_file(mut app.session, path)
     } else {
-        try bc_engine.import_from_file(mut app.session, path, fmt, path)
+        // Open imports cleanly into a new Design tab if current tab already has bodies
+        let cur_tidx = bc_engine.active_tab_index(app.session)
+        if cur_tidx < app.session.tabs.len() && !app.session.tabs[cur_tidx].doc.bodies.is_empty() {
+            let _ = bc_engine.execute(mut app.session, "file.new", "{\"name\":\"$base_name\"}", false)
+        }
+        try bc_engine.import_from_file(mut app.session, path, fmt, base_name)
     }
     match res {
         .Ok(_) => {
             let tidx = bc_engine.active_tab_index(app.session)
             if tidx < app.session.tabs.len() {
+                if !is_design {
+                    app.session.tabs[tidx].title = base_name.clone()
+                }
                 let aabb = bc_engine.scene_aabb(app.session)
                 let cam = bc_render.Camera.standard(.Iso, aabb)
                 cam.fit_aabb(aabb, app.width.to_f64() / app.height.to_f64())
+                cam.distance = cam.distance * 0.94
                 app.session.tabs[tidx].camera = cam
             }
-            app.last_status = "Opened $path"
+            record_recent_file(mut app, path)
+            app.show_home = false
+            app.file_menu_open = false
+            app.last_status = "Opened $base_name"
+            app.bodies_dirty = true
             app.dirty_viewport = true
             app.dirty_ui = true
             true
         }
         .Err(e) => {
             std.sys.Stdio.eprintln("BloodCraft: failed to open $path: ${e.message}")
+            app.last_status = "Import error: ${e.message}"
+            app.dirty_ui = true
             false
         }
     }
 }
 
+/// Converts a C file-picker UTF-8 buffer of length `n` into a `Option<str>`.
+priv fn decode_picked_path(buf: [u8], n: i32) -> Option<str> {
+    if n <= 0 { return .None }
+    let nu = n.to_u64()
+    if nu > buf.len() { return .None }
+    match try std.text.from_utf8_slice(buf[0..nu]) {
+        .Ok(s) => {
+            let t = s.trim()
+            if t.is_empty() { .None } else { .Some(t) }
+        }
+        .Err(_) => .None
+    }
+}
+
+/// Executes any queued OS file-picker / Open / Import / Save / Export request from the UI.
+priv fn process_pending_dialog(mut app: DesktopApp) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, WinHost } {
+    let req_opt = app.pending_dialog.clone()
+    app.pending_dialog = .None
+    let .Some(req) = req_opt else { return }
+
+    let buf = Vec.filled<u8>(4096u64, 0u8)
+    match req {
+        .OpenRecent(path) => {
+            let _ = load_input_file(mut app, path)
+        }
+        .OpenDesign => {
+            let n = WinHost.pick_file_open(
+                c"Open Design or CAD File — BloodCraft",
+                c"SolidCraft & BloodCraft Designs (*.sc *.bcx *.json) | *.sc *.SC *.bcx *.BCX *.json;All Supported CAD & Meshes | *.sc *.bcx *.json *.step *.stp *.iges *.igs *.stl *.3mf *.obj *.ply *.glb *.usda *.usd *.wrl *.vrml *.fcstd *.3dm *.xyz *.pcd;All Files | *",
+                mut buf.slice_mut(0, buf.len()),
+            )
+            if decode_picked_path(buf.view_of(), n) is .Some(p) {
+                let _ = load_input_file(mut app, p)
+            }
+        }
+        .ImportCad(kind) => {
+            let filter_c = match kind {
+                "step" => c"STEP & IGES CAD (*.step *.stp *.iges *.igs) | *.step *.STEP *.stp *.STP *.iges *.IGES *.igs *.IGS;All Files | *"
+                "mesh" => c"3D Meshes (*.stl *.3mf *.obj *.ply *.glb *.usda *.wrl) | *.stl *.STL *.3mf *.3MF *.obj *.OBJ *.ply *.PLY *.glb *.GLB *.usda *.usd *.wrl *.vrml;All Files | *"
+                "cad" => c"Native CAD (*.sc *.fcstd *.3dm *.step *.iges) | *.sc *.fcstd *.FCStd *.3dm *.3DM *.step *.stp *.iges *.igs;All Files | *"
+                "cloud" => c"Point Clouds (*.xyz *.pcd) | *.xyz *.XYZ *.pcd *.PCD;All Files | *"
+                _ => c"All Supported CAD & Meshes | *.step *.stp *.iges *.igs *.sc *.bcx *.stl *.3mf *.obj *.ply *.glb *.usda *.usd *.wrl *.vrml *.fcstd *.3dm *.xyz *.pcd;SolidCraft Designs (*.sc) | *.sc *.SC;STEP / IGES | *.step *.stp *.iges *.igs;3D Meshes | *.stl *.3mf *.obj *.ply *.glb;All Files | *"
+            }
+            let n = WinHost.pick_file_open(
+                c"Import CAD / Mesh — BloodCraft",
+                filter_c,
+                mut buf.slice_mut(0, buf.len()),
+            )
+            if decode_picked_path(buf.view_of(), n) is .Some(p) {
+                let _ = load_input_file(mut app, p)
+            }
+        }
+        .SaveDesign(force_as) => {
+            let tidx = bc_engine.active_tab_index(app.session)
+            let existing: Option<str> = if !force_as && tidx < app.session.tabs.len() {
+                app.session.tabs[tidx].file_path.clone()
+            } else {
+                .None
+            }
+            let target_opt: Option<str> = match existing {
+                .Some(p) => .Some(p)
+                .None => {
+                    let n = WinHost.pick_file_save(
+                        c"Save BloodCraft Design",
+                        c"Design.bcx",
+                        c"BloodCraft Design (*.bcx *.json) | *.bcx *.json;All Files | *",
+                        mut buf.slice_mut(0, buf.len()),
+                    )
+                    decode_picked_path(buf.view_of(), n)
+                }
+            }
+            if target_opt is .Some(out_p) {
+                match try bc_engine.save_design_file(mut app.session, out_p) {
+                    .Ok(_) => {
+                        record_recent_file(mut app, out_p)
+                        let bn = path_basename(out_p)
+                        if tidx < app.session.tabs.len() {
+                            app.session.tabs[tidx].title = bn.clone()
+                        }
+                        app.last_status = "Saved $bn"
+                    }
+                    .Err(e) => {
+                        app.last_status = "Save error: ${e.message}"
+                    }
+                }
+                app.dirty_ui = true
+            }
+        }
+        .ExportCad(fmt) => {
+            let def_name = match fmt {
+                "step" => c"Model.step"
+                "stl" => c"Model.stl"
+                "3mf" => c"Model.3mf"
+                "obj" => c"Model.obj"
+                "glb" => c"Model.glb"
+                "iges" => c"Model.iges"
+                _ => c"Model.bcx"
+            }
+            let filter_c = match fmt {
+                "step" => c"STEP AP214 (*.step *.stp) | *.step *.stp;All Files | *"
+                "stl" => c"Binary STL (*.stl) | *.stl;All Files | *"
+                "3mf" => c"3MF Manufacturing (*.3mf) | *.3mf;All Files | *"
+                "obj" => c"Wavefront OBJ (*.obj) | *.obj;All Files | *"
+                "glb" => c"glTF Binary (*.glb) | *.glb;All Files | *"
+                "iges" => c"IGES CAD (*.iges *.igs) | *.iges *.igs;All Files | *"
+                _ => c"BloodCraft Design (*.bcx) | *.bcx;All Files | *"
+            }
+            let n = WinHost.pick_file_save(
+                c"Export CAD Model — BloodCraft",
+                def_name,
+                filter_c,
+                mut buf.slice_mut(0, buf.len()),
+            )
+            if decode_picked_path(buf.view_of(), n) is .Some(out_p) {
+                match try bc_engine.export_to_file(app.session, out_p, fmt, .None) {
+                    .Ok(bytes_n) => {
+                        let bn = path_basename(out_p)
+                        app.last_status = "Exported $bn ($bytes_n bytes)"
+                    }
+                    .Err(e) => {
+                        app.last_status = "Export error: ${e.message}"
+                    }
+                }
+                app.dirty_ui = true
+            }
+        }
+    }
+}
+
 /// Runs the interactive native Wayland/X11 window event loop with event-driven `poll()` wakeup,
-/// smooth damped camera glide animations, and native Wayland cursor shapes.
-priv fn run_x11_window(mut app: DesktopApp) -> u8 needs { std.sys.Stdio, std.sys.Clock, WinHost, Gfx } {
+/// smooth damped camera glide animations, native OS file dialogs, and Wayland cursor shapes.
+priv fn run_x11_window(mut app: DesktopApp) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, WinHost, Gfx } {
     app.enable_animations = true
     let handle = WinHost.open(app.width.to_i32(), app.height.to_i32(), c"BloodCraft")
     if handle == 0u64 {
@@ -144,8 +343,12 @@ priv fn run_x11_window(mut app: DesktopApp) -> u8 needs { std.sys.Stdio, std.sys
             }
         }
 
-        if !running {
+        if !running || app.quit_requested {
             break
+        }
+
+        if app.pending_dialog is .Some(_) {
+            process_pending_dialog(mut app)
         }
 
         let now_ns = std.sys.Clock.now()
@@ -250,7 +453,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Cloc
             }
         } else if arg == "--open" {
             if i + 1 >= args.len() {
-                std.sys.Stdio.eprintln("BloodCraft: --open requires a panel name (params, palette, inspector, ai)")
+                std.sys.Stdio.eprintln("BloodCraft: --open requires a panel name (home, file-menu, params, palette, inspector, ai)")
                 return 2u8
             }
             i += 1
@@ -273,6 +476,12 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Cloc
 
     let app = DesktopApp.new(width, height)
     app.session.theme = theme_kind
+    load_recent_files(mut app)
+
+    // Mirror SolidCraft startup: open onto the Crimson Start Homepage unless a file or --demo was given!
+    if !load_demo && input_path is .None {
+        app.show_home = true
+    }
 
     if load_demo {
         load_demo_model(mut app)
@@ -283,15 +492,28 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Cloc
         }
     }
     if open_panel is .Some(pname) {
-        if pname == "params" || pname == "parameters" {
+        if pname == "home" || pname == "start" {
+            app.show_home = true
+        } else if pname == "file-menu" || pname == "file" {
+            app.show_home = false
+            app.file_menu_open = true
+        } else if pname == "params" || pname == "parameters" {
+            app.show_home = false
             app.show_params = true
         } else if pname == "palette" {
+            app.show_home = false
             app.palette_open = true
         } else if pname == "inspector" {
+            app.show_home = false
             app.show_inspector = true
         } else if pname == "ai" || pname == "assistant" {
+            app.show_home = false
             app.show_inspector = true
             app.show_assistant = true
+        } else if pname == "shortcuts" {
+            app.show_shortcuts = true
+        } else if pname == "about" {
+            app.show_about = true
         }
     }
 

@@ -121,6 +121,22 @@ pub enum UiV2Action {
     CycleDisplayMode
     ToggleGrid
     CloseModals
+    ToggleHome
+    CloseHome
+    ToggleFileMenu
+    CloseFileMenu
+    NewDesignMm
+    NewDesignIn
+    OpenFileDialog
+    ImportFileDialog(str)
+    SaveFileDialog
+    SaveAsDialog
+    ExportFileDialog(str)
+    OpenRecentFile(str)
+    LoadSample(str)
+    ToggleShortcuts
+    ToggleAbout
+    QuitApp
 }
 
 /// Interactive hit-test zone with cursor hint and hover tooltip.
@@ -158,6 +174,12 @@ pub struct UiV2State {
     pub selected_body_material: str
     pub selected_body_tris: u64
     pub rollback_index: Option<u64>
+    pub show_home: bool
+    pub file_menu_open: bool
+    pub show_shortcuts: bool
+    pub show_about: bool
+    pub recent_files: Vec<str>
+    pub has_saved_path: bool
 }
 
 pub const TITLE_BAR_H: i32 = 38
@@ -362,14 +384,35 @@ priv fn paint_title_bar(
     Gfx.icon(g, ICON_LOGO, 22.0, 19.0, 20.0, pal.icon_primary, pal.icon_accent)
     draw_txt(g, "BloodCraft", 38.0, 19.0, 14.0, true, false, 0, pal.text_primary)
 
-    // Quick action icons: Home, Save, Undo, Redo
-    let q_icons: [(i32, UiV2Action, str); 4] = [
-        (ICON_HOME, .Legacy(.ClickViewCube("Iso")), "Home Isometric View (1)"),
-        (ICON_SAVE, .Legacy(.RunCommand("file.save")), "Save Design (Ctrl+S)"),
+    // Home icon button (toggles SolidCraft-style crimson Start homepage!)
+    let home_r = bc_ui_kit.Rect.new(124, 6, 28, 26)
+    if st.show_home {
+        Gfx.fill_rrect(g, home_r.x.to_f64(), home_r.y.to_f64(), home_r.w.to_f64(), home_r.h.to_f64(), 6.0, pal.pill_active)
+        Gfx.stroke_rrect(g, home_r.x.to_f64(), home_r.y.to_f64(), home_r.w.to_f64(), home_r.h.to_f64(), 6.0, 1.0, pal.accent)
+    } else if home_r.contains(mx, my) {
+        Gfx.fill_rrect(g, home_r.x.to_f64(), home_r.y.to_f64(), home_r.w.to_f64(), home_r.h.to_f64(), 6.0, pal.pill_hover)
+    }
+    Gfx.icon(g, ICON_HOME, (home_r.x + 14).to_f64(), 19.0, 15.0, if st.show_home { pal.accent_bright } else { pal.icon_primary }, pal.icon_accent)
+    push_hit(mut hits, home_r, .ToggleHome, CURSOR_POINTER, "Start Homepage")
+
+    // File menu button (matching SolidCraft title bar!)
+    let file_r = bc_ui_kit.Rect.new(156, 6, 40, 26)
+    if st.file_menu_open {
+        Gfx.fill_rrect(g, file_r.x.to_f64(), file_r.y.to_f64(), file_r.w.to_f64(), file_r.h.to_f64(), 6.0, pal.pill_active)
+        Gfx.stroke_rrect(g, file_r.x.to_f64(), file_r.y.to_f64(), file_r.w.to_f64(), file_r.h.to_f64(), 6.0, 1.0, pal.accent)
+    } else if file_r.contains(mx, my) {
+        Gfx.fill_rrect(g, file_r.x.to_f64(), file_r.y.to_f64(), file_r.w.to_f64(), file_r.h.to_f64(), 6.0, pal.pill_hover)
+    }
+    draw_txt(g, "File", (file_r.x + 20).to_f64(), 19.0, 12.5, st.file_menu_open, false, 1, if st.file_menu_open { pal.accent_bright } else { pal.text_primary })
+    push_hit(mut hits, file_r, .ToggleFileMenu, CURSOR_POINTER, "File Menu (Open, Import, Export, Save)")
+
+    // Quick action icons: Save, Undo, Redo
+    let q_icons: [(i32, UiV2Action, str); 3] = [
+        (ICON_SAVE, .SaveFileDialog, "Save Design (Ctrl+S)"),
         (ICON_UNDO, .Legacy(.RunCommand("edit.undo")), "Undo (Ctrl+Z)"),
         (ICON_REDO, .Legacy(.RunCommand("edit.redo")), "Redo (Ctrl+Y)"),
     ]
-    let x: i32 = 128
+    let x: i32 = 200
     for qi in 0..q_icons.len() {
         let (ico, act, tip) = q_icons[qi]
         let r = bc_ui_kit.Rect.new(x, 6, 28, 26)
@@ -402,8 +445,14 @@ priv fn paint_title_bar(
         } else if hov {
             Gfx.fill_rrect(g, tr.x.to_f64(), tr.y.to_f64(), tr.w.to_f64(), tr.h.to_f64(), 6.0, pal.pill_hover)
         }
+        let show_title = if title.len() > 20 {
+            let sv: view str = title[0..19]
+            "${sv}…"
+        } else {
+            title.clone()
+        }
         draw_txt(
-            g, title, (tr.x + 12).to_f64(), 19.0, 12.5, active, false, 0,
+            g, show_title, (tr.x + 12).to_f64(), 19.0, 12.5, active, false, 0,
             if active { pal.text_primary } else { pal.text_secondary },
         )
         push_hit(mut hits, tr, .Legacy(.SwitchTab(ti)), CURSOR_POINTER, "Document: $title")
@@ -1249,6 +1298,460 @@ priv fn paint_tooltip(
     draw_txt(g, tip, (tx + tw / 2).to_f64(), (ty + th / 2).to_f64(), 11.5, false, false, 1, pal.tooltip_fg)
 }
 
+/// Extracts the basename (after last `/`) for compact display on recent file cards.
+priv fn path_basename(p: str) -> str {
+    let bytes: [u8] = p
+    let last_sep: i64 = -1
+    for i in 0..bytes.len() {
+        if bytes[i] == '/' || bytes[i] == '\\' {
+            last_sep = i.to_i64()
+        }
+    }
+    if last_sep >= 0 && (last_sep + 1).to_u64() < bytes.len() {
+        let sv: view str = p[(last_sep + 1).to_u64()..bytes.len()]
+        return sv.to_owned()
+    }
+    p.clone()
+}
+
+/// Extracts uppercase format tag (`.SC`, `.STEP`, `.STL`, etc.) from a file path.
+priv fn path_ext_badge(p: str) -> str {
+    let low = bc_catalog.to_ascii_lower(p.trim())
+    if low.ends_with(".sc") { return "SC" }
+    if low.ends_with(".bcx") { return "BCX" }
+    if low.ends_with(".step") || low.ends_with(".stp") { return "STEP" }
+    if low.ends_with(".iges") || low.ends_with(".igs") { return "IGES" }
+    if low.ends_with(".stl") { return "STL" }
+    if low.ends_with(".3mf") { return "3MF" }
+    if low.ends_with(".obj") { return "OBJ" }
+    if low.ends_with(".ply") { return "PLY" }
+    if low.ends_with(".glb") { return "GLB" }
+    if low.ends_with(".fcstd") { return "FCSTD" }
+    if low.ends_with(".3dm") { return "3DM" }
+    if low.ends_with(".dxf") { return "DXF" }
+    if low.ends_with(".svg") { return "SVG" }
+    "CAD"
+}
+
+/// Paints the SolidCraft-style Crimson Start Homepage (`y = TITLE_BAR_H..h`) with left crimson
+/// backstage rail, New/Open/Import action cards, Recent files, and 5 clickable CAD sample cards.
+priv fn paint_home_page(
+    g: u64,
+    w: i32,
+    h: i32,
+    pal: UiPalette,
+    st: UiV2State,
+    mx: i32,
+    my: i32,
+    mut hits: Vec<UiV2Hit>,
+) needs { Gfx } {
+    let top_y = TITLE_BAR_H
+    let body_h = h - top_y
+    if body_h <= 0 || w <= 240 { return }
+
+    // 1. Full Start Canvas background
+    let canvas_bg = if pal.is_dark { 0x181013FFu32 } else { 0xFAF6F7FFu32 }
+    Gfx.fill_rrect(g, 0.0, top_y.to_f64(), w.to_f64(), body_h.to_f64(), 0.0, canvas_bg)
+    // Consume background clicks cleanly so orbit drag never triggers behind Start page
+    push_hit(mut hits, bc_ui_kit.Rect.new(0, top_y, w, body_h), .None, CURSOR_DEFAULT, "")
+
+    // 2. Left Crimson Backstage Rail (mirroring SolidCraft's colored backstage rail in BloodCraft crimson!)
+    let rail_w = 224
+    let rail_top = if pal.is_dark { 0x6E1826FFu32 } else { 0xA61D31FFu32 }
+    let rail_bot = if pal.is_dark { 0x4A0F19FFu32 } else { 0x7D1424FFu32 }
+    Gfx.fill_grad_v(g, 0.0, top_y.to_f64(), rail_w.to_f64(), body_h.to_f64(), 0.0, rail_top, rail_bot)
+    Gfx.line(g, rail_w.to_f64() - 0.5, top_y.to_f64(), rail_w.to_f64() - 0.5, h.to_f64(), 1.0, 0xFFFFFF22u32)
+
+    let active_tab_name = if st.base.active_tab < st.base.tabs.len() {
+        st.base.tabs[st.base.active_tab].clone()
+    } else {
+        "Untitled"
+    }
+    let short_tab = if active_tab_name.len() > 13 {
+        let sv: view str = active_tab_name[0..12]
+        "${sv}…"
+    } else {
+        active_tab_name
+    }
+
+    // "< Back to <ActiveTab>   [Esc]"
+    let back_r = bc_ui_kit.Rect.new(12, top_y + 14, rail_w - 24, 34)
+    if back_r.contains(mx, my) {
+        Gfx.fill_rrect(g, back_r.x.to_f64(), back_r.y.to_f64(), back_r.w.to_f64(), back_r.h.to_f64(), 7.0, 0xFFFFFF1Cu32)
+    }
+    Gfx.icon(g, ICON_BACK_ARROW, (back_r.x + 14).to_f64(), (back_r.y + 17).to_f64(), 12.0, 0xFFF5F6FFu32, 0xFFFFFFFFu32)
+    draw_txt(g, "Back to $short_tab", (back_r.x + 28).to_f64(), (back_r.y + 17).to_f64(), 12.5, true, false, 0, 0xFFF5F6FFu32)
+    Gfx.stroke_rrect(g, (back_r.x + back_r.w - 34).to_f64(), (back_r.y + 7).to_f64(), 30.0, 20.0, 5.0, 1.0, 0xFFFFFF55u32)
+    draw_txt(g, "Esc", (back_r.x + back_r.w - 19).to_f64(), (back_r.y + 17).to_f64(), 10.0, false, true, 1, 0xFFE5E9FFu32)
+    push_hit(mut hits, back_r, .CloseHome, CURSOR_POINTER, "Return to CAD Workspace (Esc)")
+
+    // Active "Start" rail pill
+    let start_r = bc_ui_kit.Rect.new(10, top_y + 60, rail_w - 20, 34)
+    Gfx.fill_rrect(g, start_r.x.to_f64(), start_r.y.to_f64(), start_r.w.to_f64(), start_r.h.to_f64(), 7.0, 0xFFFFFF26u32)
+    draw_txt(g, "Start", (start_r.x + 14).to_f64(), (start_r.y + 17).to_f64(), 13.0, true, false, 0, 0xFFFFFFFFu32)
+
+    // Backstage action rows (matching SolidCraft left rail!)
+    let ry = top_y + 104
+    let rail_group1: [(str, str, UiV2Action, str); 3] = [
+        ("New", "Ctrl+N", .NewDesignMm, "Create New Metric Design (mm)"),
+        ("Open", "Ctrl+O", .OpenFileDialog, "Open .sc or .bcx Design"),
+        ("Import...", "Ctrl+I", .ImportFileDialog("all"), "Import STEP, IGES, STL, 3MF, OBJ, 3DM, FCStd..."),
+    ]
+    for i in 0..rail_group1.len() {
+        let (lbl, kbd, act, tip) = rail_group1[i]
+        let rr = bc_ui_kit.Rect.new(10, ry, rail_w - 20, 32)
+        if rr.contains(mx, my) {
+            Gfx.fill_rrect(g, rr.x.to_f64(), rr.y.to_f64(), rr.w.to_f64(), rr.h.to_f64(), 7.0, 0xFFFFFF1Cu32)
+        }
+        draw_txt(g, lbl, (rr.x + 14).to_f64(), (rr.y + 16).to_f64(), 13.0, false, false, 0, 0xFFF5F6FFu32)
+        if !kbd.is_empty() {
+            draw_txt(g, kbd, (rr.x + rr.w - 12).to_f64(), (rr.y + 16).to_f64(), 11.0, false, true, 2, 0xFFFFFF99u32)
+        }
+        push_hit(mut hits, rr, act, CURSOR_POINTER, tip)
+        ry += 34
+    }
+
+    ry += 8
+    Gfx.line(g, 18.0, ry.to_f64(), (rail_w - 18).to_f64(), ry.to_f64(), 1.0, 0xFFFFFF2Cu32)
+    ry += 12
+
+    let rail_group2: [(str, str, UiV2Action, str); 5] = [
+        ("Save", "Ctrl+S", .SaveFileDialog, "Save Active Design"),
+        ("Save As...", "Shift+S", .SaveAsDialog, "Save Active Design As..."),
+        ("Export STEP...", "", .ExportFileDialog("step"), "Export Solid to STEP AP214"),
+        ("Export STL...", "", .ExportFileDialog("stl"), "Export Mesh to Binary STL"),
+        ("Export 3MF...", "", .ExportFileDialog("3mf"), "Export 3MF Manufacturing Package"),
+    ]
+    for i in 0..rail_group2.len() {
+        let (lbl, kbd, act, tip) = rail_group2[i]
+        let rr = bc_ui_kit.Rect.new(10, ry, rail_w - 20, 30)
+        if rr.contains(mx, my) {
+            Gfx.fill_rrect(g, rr.x.to_f64(), rr.y.to_f64(), rr.w.to_f64(), rr.h.to_f64(), 7.0, 0xFFFFFF1Cu32)
+        }
+        draw_txt(g, lbl, (rr.x + 14).to_f64(), (rr.y + 15).to_f64(), 12.5, false, false, 0, 0xFFE6EAEEu32)
+        if !kbd.is_empty() {
+            draw_txt(g, kbd, (rr.x + rr.w - 12).to_f64(), (rr.y + 15).to_f64(), 10.5, false, true, 2, 0xFFFFFF88u32)
+        }
+        push_hit(mut hits, rr, act, CURSOR_POINTER, tip)
+        ry += 32
+    }
+
+    ry += 8
+    Gfx.line(g, 18.0, ry.to_f64(), (rail_w - 18).to_f64(), ry.to_f64(), 1.0, 0xFFFFFF2Cu32)
+    ry += 12
+
+    let rail_group3: [(str, str, UiV2Action, str); 3] = [
+        ("Switch Theme", "T", .Legacy(.ToggleTheme), "Toggle Dark / Light Crimson Theme"),
+        ("Keyboard shortcuts", "", .ToggleShortcuts, "View BloodCraft Shortcuts"),
+        ("About BloodCraft", "", .ToggleAbout, "About BloodCraft by UPSLN"),
+    ]
+    for i in 0..rail_group3.len() {
+        let (lbl, kbd, act, tip) = rail_group3[i]
+        let rr = bc_ui_kit.Rect.new(10, ry, rail_w - 20, 30)
+        if rr.contains(mx, my) {
+            Gfx.fill_rrect(g, rr.x.to_f64(), rr.y.to_f64(), rr.w.to_f64(), rr.h.to_f64(), 7.0, 0xFFFFFF1Cu32)
+        }
+        draw_txt(g, lbl, (rr.x + 14).to_f64(), (rr.y + 15).to_f64(), 12.5, false, false, 0, 0xFFF5F6FFu32)
+        if !kbd.is_empty() {
+            draw_txt(g, kbd, (rr.x + rr.w - 12).to_f64(), (rr.y + 15).to_f64(), 10.5, false, true, 2, 0xFFFFFF88u32)
+        }
+        push_hit(mut hits, rr, act, CURSOR_POINTER, tip)
+        ry += 32
+    }
+
+    // 3. Right Content Canvas (`Start`, `New` cards, `Recent`, `Samples`)
+    let cx = rail_w + 38
+    let content_w = w - cx - 36
+    let cy = top_y + 38
+
+    draw_txt(g, "Start", cx.to_f64(), cy.to_f64(), 26.0, true, false, 0, pal.text_primary)
+    draw_txt(g, "Create a design, open a recent file, or explore a sample.", cx.to_f64(), (cy + 28).to_f64(), 13.0, false, false, 0, pal.text_secondary)
+
+    // Section: New
+    let sec_new_y = cy + 66
+    draw_txt(g, "New", cx.to_f64(), sec_new_y.to_f64(), 14.5, true, false, 0, pal.text_primary)
+
+    let gap = 14
+    let card_w = (content_w - gap * 2) / 3
+    let cw_clamped = if card_w > 320 { 320 } else if card_w < 210 { 210 } else { card_w }
+    let card_h = 74
+    let row1_y = sec_new_y + 18
+
+    let new_cards: [(i32, str, str, UiV2Action, bool, str); 4] = [
+        (ICON_NEW_DOC, "New design", "Millimeters · opens in Design", .NewDesignMm, true, "Start a new metric CAD design"),
+        (ICON_NEW_DOC, "New design, inches", "Inches · opens in Design", .NewDesignIn, false, "Start a new imperial CAD design"),
+        (ICON_FOLDER, "Open...", "A .sc or .bcx design (Ctrl+O)", .OpenFileDialog, false, "Open a SolidCraft .sc or BloodCraft .bcx design"),
+        (ICON_IMPORT, "Import...", "STEP, IGES, STL, 3MF, OBJ, 3DM...", .ImportFileDialog("all"), false, "Import STEP, IGES, STL, 3MF, OBJ, PLY, GLB, FCStd, 3DM, DXF, SVG"),
+    ]
+    for i in 0..new_cards.len() {
+        let (ico, title, sub, act, primary, tip) = new_cards[i]
+        let col = (i % 3u64).to_i32()
+        let row = (i / 3u64).to_i32()
+        let x0 = cx + col * (cw_clamped + gap)
+        let y0 = row1_y + row * (card_h + gap)
+        let cr = bc_ui_kit.Rect.new(x0, y0, cw_clamped, card_h)
+        let hov = cr.contains(mx, my)
+
+        let bg = if primary {
+            if pal.is_dark { 0x2F161DFFu32 } else { 0xFCEBEDFFu32 }
+        } else if hov {
+            pal.tile_hover
+        } else {
+            pal.tile_bg
+        }
+        let border = if primary || hov { pal.accent } else { pal.card_border }
+        let lw = if primary || hov { 1.4 } else { 1.0 }
+        if !pal.is_dark {
+            Gfx.shadow_rrect(g, cr.x.to_f64(), cr.y.to_f64(), cr.w.to_f64(), cr.h.to_f64(), 10.0, 6.0, 0.10)
+        }
+        Gfx.fill_rrect(g, cr.x.to_f64(), cr.y.to_f64(), cr.w.to_f64(), cr.h.to_f64(), 10.0, bg)
+        Gfx.stroke_rrect(g, cr.x.to_f64(), cr.y.to_f64(), cr.w.to_f64(), cr.h.to_f64(), 10.0, lw, border)
+
+        Gfx.icon(g, ico, (cr.x + 32).to_f64(), (cr.y + card_h / 2).to_f64(), 26.0, pal.icon_primary, pal.icon_accent)
+        draw_txt(
+            g, title, (cr.x + 60).to_f64(), (cr.y + 27).to_f64(), 13.5, true, false, 0,
+            if primary { pal.accent_bright } else { pal.text_primary },
+        )
+        draw_txt(g, sub, (cr.x + 60).to_f64(), (cr.y + 47).to_f64(), 11.5, false, false, 0, pal.text_secondary)
+        push_hit(mut hits, cr, act, CURSOR_POINTER, tip)
+    }
+
+    // Section: Recent
+    let sec_rec_y = row1_y + card_h * 2 + gap + 28
+    draw_txt(g, "Recent", cx.to_f64(), sec_rec_y.to_f64(), 14.5, true, false, 0, pal.text_primary)
+    let rec_content_y = sec_rec_y + 20
+    let sec_samp_y = sec_rec_y + 62
+
+    if st.recent_files.is_empty() {
+        draw_txt(g, "Designs you open or save appear here.", cx.to_f64(), (rec_content_y + 6).to_f64(), 12.5, false, false, 0, pal.text_secondary)
+    } else {
+        let rx = cx
+        let max_rec = if st.recent_files.len() > 4u64 { 4u64 } else { st.recent_files.len() }
+        for ri in 0..max_rec {
+            let rpath = st.recent_files[ri]
+            let bname = path_basename(rpath)
+            let badge = path_ext_badge(rpath)
+            let rw = 210
+            if rx + rw > w - 24 { break }
+            let rr = bc_ui_kit.Rect.new(rx, rec_content_y - 4, rw, 36)
+            let hov = rr.contains(mx, my)
+            Gfx.fill_rrect(g, rr.x.to_f64(), rr.y.to_f64(), rr.w.to_f64(), rr.h.to_f64(), 8.0, if hov { pal.tile_hover } else { pal.tile_bg })
+            Gfx.stroke_rrect(g, rr.x.to_f64(), rr.y.to_f64(), rr.w.to_f64(), rr.h.to_f64(), 8.0, 1.0, if hov { pal.accent } else { pal.card_border })
+            Gfx.fill_rrect(g, (rr.x + 8).to_f64(), (rr.y + 8).to_f64(), 40.0, 20.0, 5.0, pal.pill_active)
+            draw_txt(g, badge, (rr.x + 28).to_f64(), (rr.y + 18).to_f64(), 9.5, true, true, 1, pal.accent_bright)
+            let lbl = if bname.len() > 18 {
+                let sv: view str = bname[0..17]
+                "${sv}…"
+            } else {
+                bname
+            }
+            draw_txt(g, lbl, (rr.x + 56).to_f64(), (rr.y + 18).to_f64(), 12.0, false, false, 0, pal.text_primary)
+            push_hit(mut hits, rr, .OpenRecentFile(rpath.clone()), CURSOR_POINTER, "Open $rpath")
+            rx += rw + 10
+        }
+        sec_samp_y = sec_rec_y + 70
+    }
+
+    // Section: Samples (5 live parametric CAD sample cards with isometric crimson previews!)
+    if sec_samp_y + 170 < h {
+        draw_txt(g, "Samples", cx.to_f64(), sec_samp_y.to_f64(), 14.5, true, false, 0, pal.text_primary)
+        let sy = sec_samp_y + 18
+        let s_gap = 12
+        let sw_raw = (content_w - s_gap * 4) / 5
+        let sw = if sw_raw > 215 { 215 } else if sw_raw < 156 { 156 } else { sw_raw }
+        let sh = if h - sy - 24 > 192 { 192 } else { h - sy - 18 }
+        let thumb_h = if sh > 165 { 96 } else { 76 }
+
+        let samples: [(str, i32, str, str, str); 5] = [
+            ("plate", ICON_SAMPLE_PLATE, "Sample Plate", "Parametric plate with fillets,", "holes and a bored boss"),
+            ("flange", ICON_SAMPLE_FLANGE, "Bolted Flange", "Hub and flange with a circular", "bolt pattern"),
+            ("enclosure", ICON_SAMPLE_ENCLOSURE, "Plastic Enclosure", "Shelled crimson housing with", "corner fillets and boss"),
+            ("shaft", ICON_SAMPLE_SHAFT, "Stepped Shaft", "Turned multi-diameter shaft", "with chamfered nose"),
+            ("bracket", ICON_SAMPLE_BRACKET, "L-Bracket", "Machined right-angle bracket", "with M5 mounting holes"),
+        ]
+        for si in 0..samples.len() {
+            let (sid, sico, stitle, sline1, sline2) = samples[si]
+            let sx = cx + si.to_i32() * (sw + s_gap)
+            if sx + sw > w - 16 { break }
+            let sr = bc_ui_kit.Rect.new(sx, sy, sw, sh)
+            let hov = sr.contains(mx, my)
+
+            if !pal.is_dark {
+                Gfx.shadow_rrect(g, sr.x.to_f64(), sr.y.to_f64(), sr.w.to_f64(), sr.h.to_f64(), 10.0, 6.0, 0.10)
+            }
+            Gfx.fill_rrect(g, sr.x.to_f64(), sr.y.to_f64(), sr.w.to_f64(), sr.h.to_f64(), 10.0, if hov { pal.tile_hover } else { pal.tile_bg })
+            Gfx.stroke_rrect(g, sr.x.to_f64(), sr.y.to_f64(), sr.w.to_f64(), sr.h.to_f64(), 10.0, if hov { 1.4 } else { 1.0 }, if hov { pal.accent } else { pal.card_border })
+
+            // Miniature drafting studio preview bay inside each sample card
+            let tr_x = sr.x + 10
+            let tr_y = sr.y + 10
+            let tr_w = sw - 20
+            let thumb_bg = if pal.is_dark { 0x261A1EFFu32 } else { 0xEAE2E4FFu32 }
+            let grid_c = if pal.is_dark { 0x3D2930AAu32 } else { 0xD2C4C8CCu32 }
+            Gfx.fill_rrect(g, tr_x.to_f64(), tr_y.to_f64(), tr_w.to_f64(), thumb_h.to_f64(), 6.0, thumb_bg)
+            // Subtle isometric grid lines inside preview thumbnail
+            let g_mid_y = (tr_y + thumb_h / 2 + 6).to_f64()
+            for gki in 0..5u64 {
+                let off = (gki.to_f64() - 2.0) * 14.0
+                Gfx.line(g, (tr_x + 10).to_f64(), g_mid_y + off * 0.55 - 8.0, (tr_x + tr_w - 10).to_f64(), g_mid_y + off * 0.55 + 14.0, 0.8, grid_c)
+                Gfx.line(g, (tr_x + 10).to_f64(), g_mid_y + off * 0.55 + 14.0, (tr_x + tr_w - 10).to_f64(), g_mid_y + off * 0.55 - 8.0, 0.8, grid_c)
+            }
+            Gfx.icon(g, sico, (tr_x + tr_w / 2).to_f64(), (tr_y + thumb_h / 2 + 2).to_f64(), (thumb_h - 14).to_f64(), pal.icon_primary, pal.icon_accent)
+
+            draw_txt(g, stitle, (sr.x + 12).to_f64(), (tr_y + thumb_h + 18).to_f64(), 12.5, true, false, 0, pal.text_primary)
+            draw_txt(g, sline1, (sr.x + 12).to_f64(), (tr_y + thumb_h + 36).to_f64(), 10.5, false, false, 0, pal.text_secondary)
+            draw_txt(g, sline2, (sr.x + 12).to_f64(), (tr_y + thumb_h + 50).to_f64(), 10.5, false, false, 0, pal.text_secondary)
+            push_hit(mut hits, sr, .LoadSample(sid.clone()), CURSOR_POINTER, "Open Sample: $stitle")
+        }
+    }
+}
+
+/// Paints the SolidCraft-style File Dropdown Menu anchored below the title bar's `File` button.
+priv fn paint_file_menu(
+    g: u64,
+    w: i32,
+    h: i32,
+    pal: UiPalette,
+    st: UiV2State,
+    mx: i32,
+    my: i32,
+    mut hits: Vec<UiV2Hit>,
+) needs { Gfx } {
+    if !st.file_menu_open { return }
+
+    // Transparent dismiss backdrop across entire window
+    push_hit(mut hits, bc_ui_kit.Rect.new(0, TITLE_BAR_H, w, h - TITLE_BAR_H), .CloseFileMenu, CURSOR_DEFAULT, "")
+
+    let mx0 = 152
+    let my0 = TITLE_BAR_H + 2
+    let mw = 274
+    let item_h = 28
+    let sep_h = 9
+    // 17 items + 4 separators + 14 vertical padding
+    let mh = 17 * item_h + 4 * sep_h + 14
+    let mh_clamped = if my0 + mh > h - 10 { h - my0 - 10 } else { mh }
+
+    Gfx.shadow_rrect(g, mx0.to_f64(), my0.to_f64(), mw.to_f64(), mh_clamped.to_f64(), 10.0, 18.0, pal.shadow_alpha * 1.3)
+    Gfx.fill_rrect(g, mx0.to_f64(), my0.to_f64(), mw.to_f64(), mh_clamped.to_f64(), 10.0, pal.ribbon_bg)
+    Gfx.stroke_rrect(g, mx0.to_f64(), my0.to_f64(), mw.to_f64(), mh_clamped.to_f64(), 10.0, 1.0, pal.card_border)
+    push_hit(mut hits, bc_ui_kit.Rect.new(mx0, my0, mw, mh_clamped), .None, CURSOR_DEFAULT, "")
+
+    // Item tuple: (icon_id or -1 for separator, label, shortcut, action)
+    let entries: [(i32, str, str, UiV2Action); 21] = [
+        (ICON_NEW_DOC, "New Design", "Ctrl+N", .NewDesignMm),
+        (ICON_FOLDER, "Open... (.sc / .bcx)", "Ctrl+O", .OpenFileDialog),
+        (-1, "", "", .None),
+        (ICON_IMPORT, "Import STEP / IGES...", "", .ImportFileDialog("step")),
+        (ICON_IMPORT, "Import Mesh (STL/3MF/OBJ/GLB)...", "", .ImportFileDialog("mesh")),
+        (ICON_IMPORT, "Import CAD (FCStd/3DM/DXF/SVG)...", "", .ImportFileDialog("cad")),
+        (ICON_IMPORT, "Import Point Cloud (XYZ/PCD)...", "", .ImportFileDialog("cloud")),
+        (-1, "", "", .None),
+        (ICON_SAVE, "Save", "Ctrl+S", .SaveFileDialog),
+        (ICON_SAVE, "Save As...", "Ctrl+Shift+S", .SaveAsDialog),
+        (-1, "", "", .None),
+        (ICON_EXPORT, "Export STEP...", "", .ExportFileDialog("step")),
+        (ICON_EXPORT, "Export STL...", "", .ExportFileDialog("stl")),
+        (ICON_EXPORT, "Export 3MF...", "", .ExportFileDialog("3mf")),
+        (ICON_EXPORT, "Export OBJ...", "", .ExportFileDialog("obj")),
+        (ICON_EXPORT, "Export GLB...", "", .ExportFileDialog("glb")),
+        (ICON_EXPORT, "Export IGES...", "", .ExportFileDialog("iges")),
+        (-1, "", "", .None),
+        (ICON_GEAR, "Keyboard Shortcuts...", "", .ToggleShortcuts),
+        (ICON_LOGO, "About BloodCraft", "", .ToggleAbout),
+        (ICON_CLOSE, "Quit", "Q", .QuitApp),
+    ]
+
+    let ry = my0 + 7
+    for i in 0..entries.len() {
+        let (ico, lbl, kbd, act) = entries[i]
+        if ico < 0 {
+            if ry + sep_h > my0 + mh_clamped - 6 { break }
+            Gfx.line(g, (mx0 + 10).to_f64(), (ry + 4).to_f64(), (mx0 + mw - 10).to_f64(), (ry + 4).to_f64(), 1.0, pal.ribbon_border)
+            ry += sep_h
+            continue
+        }
+        if ry + item_h > my0 + mh_clamped - 4 { break }
+        let rr = bc_ui_kit.Rect.new(mx0 + 6, ry, mw - 12, item_h)
+        let hov = rr.contains(mx, my)
+        if hov {
+            Gfx.fill_rrect(g, rr.x.to_f64(), rr.y.to_f64(), rr.w.to_f64(), rr.h.to_f64(), 6.0, pal.pill_active)
+        }
+        Gfx.icon(g, ico, (rr.x + 16).to_f64(), (rr.y + item_h / 2).to_f64(), 14.0, if hov { pal.accent_bright } else { pal.icon_primary }, pal.icon_accent)
+        draw_txt(g, lbl, (rr.x + 32).to_f64(), (rr.y + item_h / 2).to_f64(), 12.0, hov, false, 0, pal.text_primary)
+        if !kbd.is_empty() {
+            draw_txt(g, kbd, (rr.x + rr.w - 10).to_f64(), (rr.y + item_h / 2).to_f64(), 10.5, false, true, 2, pal.text_muted)
+        }
+        push_hit(mut hits, rr, act, CURSOR_POINTER, "")
+        ry += item_h
+    }
+}
+
+/// Paints the Keyboard Shortcuts or About BloodCraft centered info modal.
+priv fn paint_info_modals(
+    g: u64,
+    w: i32,
+    h: i32,
+    pal: UiPalette,
+    st: UiV2State,
+    mx: i32,
+    my: i32,
+    mut hits: Vec<UiV2Hit>,
+) needs { Gfx } {
+    if !st.show_shortcuts && !st.show_about { return }
+
+    Gfx.fill_rrect(g, 0.0, 0.0, w.to_f64(), h.to_f64(), 0.0, pal.modal_scrim)
+    push_hit(mut hits, bc_ui_kit.Rect.new(0, 0, w, h), .CloseModals, CURSOR_DEFAULT, "")
+
+    let mw = 480
+    let mh = if st.show_shortcuts { 370 } else { 250 }
+    let mx0 = (w - mw) / 2
+    let my0 = (h - mh) / 2
+
+    Gfx.shadow_rrect(g, mx0.to_f64(), my0.to_f64(), mw.to_f64(), mh.to_f64(), 12.0, 22.0, pal.shadow_alpha * 1.4)
+    Gfx.fill_rrect(g, mx0.to_f64(), my0.to_f64(), mw.to_f64(), mh.to_f64(), 12.0, pal.ribbon_bg)
+    Gfx.stroke_rrect(g, mx0.to_f64(), my0.to_f64(), mw.to_f64(), mh.to_f64(), 12.0, 1.0, pal.card_border)
+    push_hit(mut hits, bc_ui_kit.Rect.new(mx0, my0, mw, mh), .None, CURSOR_DEFAULT, "")
+
+    let title = if st.show_shortcuts { "Keyboard Shortcuts" } else { "About BloodCraft" }
+    Gfx.icon(g, if st.show_shortcuts { ICON_GEAR } else { ICON_LOGO }, (mx0 + 26).to_f64(), (my0 + 26).to_f64(), 18.0, pal.icon_primary, pal.icon_accent)
+    draw_txt(g, title, (mx0 + 44).to_f64(), (my0 + 26).to_f64(), 15.0, true, false, 0, pal.text_primary)
+    let cr = bc_ui_kit.Rect.new(mx0 + mw - 38, my0 + 12, 26, 26)
+    if cr.contains(mx, my) {
+        Gfx.fill_rrect(g, cr.x.to_f64(), cr.y.to_f64(), cr.w.to_f64(), cr.h.to_f64(), 6.0, pal.pill_hover)
+    }
+    Gfx.icon(g, ICON_CLOSE, (cr.x + 13).to_f64(), (cr.y + 13).to_f64(), 12.0, pal.text_secondary, pal.accent)
+    push_hit(mut hits, cr, .CloseModals, CURSOR_POINTER, "Close (Esc)")
+    Gfx.line(g, mx0.to_f64(), (my0 + 48).to_f64(), (mx0 + mw).to_f64(), (my0 + 48).to_f64(), 1.0, pal.ribbon_border)
+
+    if st.show_shortcuts {
+        let rows: [(str, str); 10] = [
+            ("New Design / Open / Import", "Ctrl+N / Ctrl+O / Ctrl+I"),
+            ("Save / Export STEP", "Ctrl+S / Ctrl+E"),
+            ("Search All 1,223 Commands", "Ctrl+K or S"),
+            ("Undo / Redo", "Ctrl+Z / Ctrl+Y"),
+            ("Parameters Modal", "P"),
+            ("Orbit / Pan / Zoom", "LMB / MMB / Wheel"),
+            ("Fit Model to View", "F"),
+            ("Standard Views (Iso..Right)", "1 .. 7"),
+            ("Toggle Grid / Wireframe / Theme", "G / W / T"),
+            ("Toggle Start Page / Close Modal", "Esc"),
+        ]
+        let ry = my0 + 72
+        for i in 0..rows.len() {
+            let (desc, key) = rows[i]
+            draw_txt(g, desc, (mx0 + 22).to_f64(), ry.to_f64(), 12.0, false, false, 0, pal.text_primary)
+            draw_txt(g, key, (mx0 + mw - 22).to_f64(), ry.to_f64(), 11.5, true, true, 2, pal.accent_bright)
+            ry += 28
+        }
+    } else {
+        draw_txt(g, "BloodCraft CAD v0.71 — Pure Blood Reimplementation", (mx0 + 22).to_f64(), (my0 + 76).to_f64(), 13.5, true, false, 0, pal.text_primary)
+        draw_txt(g, "MIT License · Copyright (c) 2026 UPSLN", (mx0 + 22).to_f64(), (my0 + 102).to_f64(), 12.0, false, false, 0, pal.text_secondary)
+        draw_txt(g, "Imports: SolidCraft (.sc), BloodCraft (.bcx), STEP, IGES,", (mx0 + 22).to_f64(), (my0 + 138).to_f64(), 11.5, false, false, 0, pal.text_secondary)
+        draw_txt(g, "STL, 3MF, OBJ, PLY, GLB, USDA, VRML, FCStd, 3DM, DXF, SVG.", (mx0 + 22).to_f64(), (my0 + 158).to_f64(), 11.5, false, false, 0, pal.text_secondary)
+        draw_txt(g, "https://github.com/UPSLN/BloodCraft", (mx0 + 22).to_f64(), (my0 + 196).to_f64(), 12.0, true, true, 0, pal.accent_bright)
+    }
+}
+
 /// Composites the 3D viewport and paints the complete SolidCraft-grade Cairo vector IDE.
 pub fn paint_desktop_v2(
     mut fb: bc_render.Framebuffer,
@@ -1263,22 +1766,30 @@ pub fn paint_desktop_v2(
     let h = fb.height.to_i32()
     let vp_rect = compute_viewport_rect(fb.width, fb.height)
 
-    // 1. Blit full-bleed 3D viewport directly into framebuffer
-    blit_viewport_full(mut fb, viewport_fb, vp_rect, pal)
+    // 1. Blit full-bleed 3D viewport when in CAD workspace (skipped when Start page covers canvas)
+    if !st.show_home {
+        blit_viewport_full(mut fb, viewport_fb, vp_rect, pal)
+    }
 
     let hits: Vec<UiV2Hit> = Vec.with_capacity<UiV2Hit>(64)
 
-    // 2. Open Cairo vector surface over the viewport pixels
+    // 2. Open Cairo vector surface over the framebuffer
     let g = Gfx.begin(mut fb.rgba.slice_mut(0, fb.rgba.len()), w, h)
     if g != 0u64 {
         paint_title_bar(g, w, pal, st, mouse_x, mouse_y, mut hits)
-        paint_ribbon(g, w, pal, st, mouse_x, mouse_y, mut hits)
-        paint_browser_card(g, vp_rect, pal, st, mouse_x, mouse_y, mut hits)
-        paint_axis_gizmo(g, vp_rect, cam, pal, mouse_x, mouse_y, mut hits)
-        paint_nav_dock(g, vp_rect, pal, st, mouse_x, mouse_y, mut hits)
-        paint_timeline(g, w, h, pal, st, mouse_x, mouse_y, mut hits)
-        paint_floating_right_cards(g, vp_rect, pal, st, mouse_x, mouse_y, mut hits)
-        paint_parameters_modal(g, w, h, pal, st, mouse_x, mouse_y, mut hits)
+        if st.show_home {
+            paint_home_page(g, w, h, pal, st, mouse_x, mouse_y, mut hits)
+        } else {
+            paint_ribbon(g, w, pal, st, mouse_x, mouse_y, mut hits)
+            paint_browser_card(g, vp_rect, pal, st, mouse_x, mouse_y, mut hits)
+            paint_axis_gizmo(g, vp_rect, cam, pal, mouse_x, mouse_y, mut hits)
+            paint_nav_dock(g, vp_rect, pal, st, mouse_x, mouse_y, mut hits)
+            paint_timeline(g, w, h, pal, st, mouse_x, mouse_y, mut hits)
+            paint_floating_right_cards(g, vp_rect, pal, st, mouse_x, mouse_y, mut hits)
+            paint_parameters_modal(g, w, h, pal, st, mouse_x, mouse_y, mut hits)
+        }
+        paint_file_menu(g, w, h, pal, st, mouse_x, mouse_y, mut hits)
+        paint_info_modals(g, w, h, pal, st, mouse_x, mouse_y, mut hits)
         paint_command_palette(g, w, h, pal, st, mouse_x, mouse_y, mut hits)
 
         // Resolve top-most hovered hit for tooltip + cursor

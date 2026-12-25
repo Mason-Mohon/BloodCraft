@@ -1,0 +1,780 @@
+/// Pure-Blood importer for SolidCraft `.sc` design files (both PKZIP containers
+/// containing `document.json` + embedded STEP assets, and plain JSON `solidcraft/*` files).
+namespace bc_engine
+
+priv struct ScCurveData {
+    priv id: str
+    priv kind: str
+    priv a: u64
+    priv b: u64
+    priv c: u64
+    priv r: f64
+    priv construction: bool
+}
+
+priv struct ScSketchData {
+    priv sc_id: u64
+    priv bc_id: u64
+    priv name: str
+    priv plane: bc_math.Plane
+    priv points: Vec<bc_math.Vec2>
+    priv curves: Vec<ScCurveData>
+}
+
+/// Returns `true` when `bytes` starts with the PKZIP local header magic (`PK\x03\x04`).
+priv fn is_zip_bytes(bytes: [u8]) -> bool {
+    bytes.len() >= 4
+        && bytes[0] == 0x50u8
+        && bytes[1] == 0x4Bu8
+        && bytes[2] == 0x03u8
+        && bytes[3] == 0x04u8
+}
+
+/// Advances JSON array cursor `cur` and returns the next element or `.None` at end/error.
+priv fn sc_next_elem(mut cur: std.json.Cursor) -> Option<std.json.Cursor> {
+    let r: Result<Option<std.json.Cursor>, std.json.Bad> = try cur.next_elem()
+    match r {
+        .Ok(opt) => opt
+        .Err(_) => .None
+    }
+}
+
+/// Parses a 2D point `[x, y]` from a JSON cursor.
+priv fn sc_cursor_vec2(c: std.json.Cursor) -> Option<bc_math.Vec2> {
+    let k_res: Result<std.json.Kind, std.json.Bad> = try c.kind()
+    let .Ok(k) = k_res else { return .None }
+    match k {
+        .Array => {
+            let arr = c
+            let x: f64 = match try arr.next_elem() {
+                .Ok(.Some(cx)) => cursor_to_f64(cx) ?? return .None
+                _ => return .None
+            }
+            let y: f64 = match try arr.next_elem() {
+                .Ok(.Some(cy)) => cursor_to_f64(cy) ?? return .None
+                _ => return .None
+            }
+            .Some(bc_math.Vec2.new(x, y))
+        }
+        .Object => {
+            let ox = param_opt_f64(c, "x")
+            let oy = param_opt_f64(c, "y")
+            if ox.is_none() && oy.is_none() { return .None }
+            .Some(bc_math.Vec2.new(ox ?? 0.0, oy ?? 0.0))
+        }
+        _ => .None
+    }
+}
+
+/// Parses a SolidCraft plane object (`origin`, `custom`, `face`, or `offset`) into `bc_math.Plane`.
+priv fn sc_parse_plane(cur: std.json.Cursor) -> bc_math.Plane {
+    // Check nested `plane: { origin, x_dir, y_dir }` first (used by `custom` and `face` planes).
+    if param_opt_field(cur, "plane") is .Some(pl_cur) {
+        let orig = match param_opt_field(pl_cur, "origin") {
+            .Some(oc) => cursor_to_vec3(oc) ?? bc_math.Vec3.zero()
+            .None => bc_math.Vec3.zero()
+        }
+        let xd = match param_opt_field(pl_cur, "x_dir") {
+            .Some(xc) => (cursor_to_vec3(xc) ?? bc_math.Vec3.unit_x()).try_normalize() ?? bc_math.Vec3.unit_x()
+            .None => bc_math.Vec3.unit_x()
+        }
+        let yd = match param_opt_field(pl_cur, "y_dir") {
+            .Some(yc) => (cursor_to_vec3(yc) ?? bc_math.Vec3.unit_y()).try_normalize() ?? bc_math.Vec3.unit_y()
+            .None => bc_math.Vec3.unit_y()
+        }
+        let nrm = xd.cross(yd).try_normalize() ?? bc_math.Vec3.unit_z()
+        let y_ortho = nrm.cross(xd).try_normalize() ?? yd
+        return bc_math.Plane {
+            origin: orig
+            normal: nrm
+            x_axis: xd
+            y_axis: y_ortho
+        }
+    }
+
+    // Check direct `{ origin, x_dir, y_dir }` or `{ origin, normal }`.
+    if param_opt_field(cur, "origin") is .Some(oc) {
+        let orig = cursor_to_vec3(oc) ?? bc_math.Vec3.zero()
+        if param_opt_field(cur, "x_dir") is .Some(xc) && param_opt_field(cur, "y_dir") is .Some(yc) {
+            let xd = (cursor_to_vec3(xc) ?? bc_math.Vec3.unit_x()).try_normalize() ?? bc_math.Vec3.unit_x()
+            let yd = (cursor_to_vec3(yc) ?? bc_math.Vec3.unit_y()).try_normalize() ?? bc_math.Vec3.unit_y()
+            let nrm = xd.cross(yd).try_normalize() ?? bc_math.Vec3.unit_z()
+            return bc_math.Plane { origin: orig, normal: nrm, x_axis: xd, y_axis: nrm.cross(xd).try_normalize() ?? yd }
+        }
+        if param_opt_field(cur, "normal") is .Some(nc) {
+            let nrm = cursor_to_vec3(nc) ?? bc_math.Vec3.unit_z()
+            return bc_math.Plane.from_origin_normal(orig, nrm)
+        }
+    }
+
+    // Named origin planes (`XY`, `XZ`, `YZ`).
+    let pname = std.text.ascii_lower_str(param_str(cur, "name", "xy").trim_view().to_owned())
+    match pname {
+        "xz" | "front" => bc_math.Plane.xz()
+        "yz" | "right" => bc_math.Plane.yz()
+        _ => bc_math.Plane.xy()
+    }
+}
+
+/// Parses a SolidCraft boolean operation string into `bc_doc.SolidOperation`.
+priv fn sc_parse_op(s: str) -> bc_doc.SolidOperation {
+    let low = std.text.ascii_lower_str(s.trim_view().to_owned())
+    match low {
+        "join" | "union" | "add" => .Join
+        "cut" | "subtract" | "difference" => .Cut
+        "intersect" | "common" => .Intersect
+        _ => .NewBody
+    }
+}
+
+/// Adds a single `ScCurveData` curve into `sk` using solved 2D `points`.
+priv fn sc_add_curve_to_sketch(mut sk: bc_sketch.Sketch, pts: [bc_math.Vec2], curve: ScCurveData) {
+    if curve.construction {
+        return
+    }
+    match curve.kind {
+        "line" => {
+            if curve.a < pts.len() && curve.b < pts.len() {
+                let pa = pts[curve.a]
+                let pb = pts[curve.b]
+                if pa.dist(pb) > 1.0e-7 {
+                    let res = try sk.add_line(pa, pb)
+                    if res is .Err(_) { return }
+                }
+            }
+        }
+        "circle" => {
+            if curve.c < pts.len() && curve.r > 1.0e-7 {
+                let res = try sk.add_circle_center(pts[curve.c], curve.r)
+                if res is .Err(_) { return }
+            }
+        }
+        "arc" => {
+            if curve.c < pts.len() && curve.a < pts.len() && curve.b < pts.len() {
+                let res = try sk.add_arc_center_point(pts[curve.c], pts[curve.a], pts[curve.b])
+                if res is .Err(_) { return }
+            } else if curve.c < pts.len() && curve.r > 1.0e-7 {
+                let res = try sk.add_circle_center(pts[curve.c], curve.r)
+                if res is .Err(_) { return }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Builds a BloodCraft `Sketch` from a SolidCraft sketch data record.
+/// When `loop_curve_ids` is non-empty, only curves belonging to that loop are added so
+/// multi-loop SolidCraft sketches extrude the exact selected profile!
+priv fn sc_build_sketch_from_data(
+    mut doc: bc_doc.Document,
+    sdata: ScSketchData,
+    loop_curve_ids: [str],
+    name_suffix: str,
+) -> u64 {
+    let sk_name = if name_suffix.is_empty() { sdata.name.clone() } else { "${sdata.name}_$name_suffix" }
+    let sid = doc.add_sketch(sk_name, sdata.plane)
+    let sk_idx = doc.find_sketch_index(sid) ?? return sid
+
+    if loop_curve_ids.is_empty() {
+        for ci in 0..sdata.curves.len() {
+            sc_add_curve_to_sketch(mut doc.sketches[sk_idx], sdata.points.view_of(), sdata.curves[ci])
+        }
+    } else {
+        for ci in 0..sdata.curves.len() {
+            let cv = sdata.curves[ci]
+            let wanted = for li in 0..loop_curve_ids.len() {
+                if loop_curve_ids[li] == cv.id { break true }
+            } else {
+                false
+            }
+            if wanted {
+                sc_add_curve_to_sketch(mut doc.sketches[sk_idx], sdata.points.view_of(), cv)
+            }
+        }
+    }
+    sid
+}
+
+/// Parses SolidCraft `extent` (`distance`, `direction`) into BloodCraft `(dist_pos, dist_neg, symmetric)`.
+priv fn sc_parse_extrude_extent(fcur: std.json.Cursor) -> (str, str, bool) {
+    let dist_expr: str = "10"
+    let dir: str = "positive"
+    if param_opt_field(fcur, "extent") is .Some(ec) {
+        dist_expr = param_expr(ec, "distance", param_expr(ec, "depth", "10"))
+        dir = std.text.ascii_lower_str(param_str(ec, "direction", "positive").trim_view().to_owned())
+    } else {
+        dist_expr = param_expr(fcur, "distance", param_expr(fcur, "depth", "10"))
+        dir = std.text.ascii_lower_str(param_str(fcur, "direction", "positive").trim_view().to_owned())
+    }
+
+    let trimmed = dist_expr.trim_view().to_owned()
+    let is_neg_expr = trimmed.starts_with("-")
+    let mag_expr: str = if is_neg_expr && trimmed.len() > 1 {
+        let rest: view str = trimmed[1..trimmed.len()]
+        rest.trim_view().to_owned()
+    } else {
+        trimmed
+    }
+
+    if dir == "symmetric" || dir == "both" {
+        return (mag_expr, "0", true)
+    }
+    let flip = (dir == "negative" || dir == "reverse") != is_neg_expr
+    if flip {
+        ("0", mag_expr, false)
+    } else {
+        (mag_expr, "0", false)
+    }
+}
+
+/// Appends a staged feature directly to `doc` without triggering intermediate rebuilds.
+priv fn sc_push_feature(
+    mut doc: bc_doc.Document,
+    name: str,
+    kind: bc_doc.FeatureKind,
+    target: str,
+    suppressed: bool,
+) {
+    let fid = doc.alloc_id()
+    let f = bc_doc.Feature {
+        id: fid
+        name: name.clone()
+        kind: kind.clone()
+        body_name: target.clone()
+        suppressed
+        status: .Ok
+        error_msg: ""
+        produced_bodies: []
+    }
+    doc.features.push(move f)
+}
+
+/// Parses a SolidCraft `.sc` JSON document string (plus optional ZIP archive entries)
+/// into a native parametric BloodCraft `Document` and rebuilds its 3D geometry.
+pub fn parse_solidcraft_sc(
+    json_text: str,
+    zip_entries: [bc_io_cad.ZipEntry],
+    fallback_name: str,
+) -> bc_doc.Document fails { EngineError } {
+    let root = parse_params(json_text)?
+    let doc_name = param_str(root, "name", fallback_name)
+    let doc = bc_doc.Document.new(if doc_name.trim_view().is_empty() { "ImportedDesign" } else { doc_name })
+
+    // 1. Units
+    let units_str = std.text.ascii_lower_str(param_str(root, "units", "mm").trim_view().to_owned())
+    if units_str == "in" || units_str == "inch" || units_str == "inches" {
+        doc.metadata.units = bc_color.default_imperial()
+    }
+
+    // 2. Parameters (ordered so dependent expressions resolve cleanly)
+    if param_opt_field(root, "params") is .Some(p_arr) {
+        let pa = p_arr
+        while true {
+            let .Some(elem) = sc_next_elem(mut pa) else { break }
+            let pname = param_str(elem, "name", "")
+            let pexpr = param_expr(elem, "expr", param_expr(elem, "expression", "0"))
+            let punit = param_opt_str(elem, "unit")
+            if !pname.is_empty() {
+                let dim = infer_param_dim(doc, pexpr, punit)
+                let add_res = try doc.params.add(pname, pexpr, dim, "")
+                if add_res is .Err(_) { continue }
+            }
+        }
+    }
+
+    // 3. Features
+    let sketches_by_sc_id: Vec<ScSketchData> = []
+    let last_body: str = "Body1"
+    let body_seq: u64 = 1u64
+
+    if param_opt_field(root, "features") is .Some(f_arr) {
+        let fa = f_arr
+        while true {
+            let .Some(fc) = sc_next_elem(mut fa) else { break }
+            let ftype = std.text.ascii_lower_str(param_str(fc, "type", "").trim_view().to_owned())
+            let fid_sc = param_u64(fc, "id", 0u64)
+            let fname = param_str(fc, "name", "Feature_$fid_sc")
+            let suppressed = param_bool(fc, "suppressed", false)
+
+            if ftype == "sketch" {
+                let plane = match param_opt_field(fc, "plane") {
+                    .Some(pc) => sc_parse_plane(pc)
+                    .None => bc_math.Plane.xy()
+                }
+                let pts: Vec<bc_math.Vec2> = []
+                let curves: Vec<ScCurveData> = []
+                if param_opt_field(fc, "sketch") is .Some(skc) {
+                    if param_opt_field(skc, "points") is .Some(pt_arr) {
+                        let pta = pt_arr
+                        while true {
+                            let .Some(pe) = sc_next_elem(mut pta) else { break }
+                            let p2 = match param_opt_field(pe, "pos") {
+                                .Some(pc) => sc_cursor_vec2(pc) ?? bc_math.Vec2.zero()
+                                .None => sc_cursor_vec2(pe) ?? bc_math.Vec2.zero()
+                            }
+                            pts.push(p2)
+                        }
+                    }
+                    if param_opt_field(skc, "curves") is .Some(cv_arr) {
+                        let cva = cv_arr
+                        while true {
+                            let .Some(ce) = sc_next_elem(mut cva) else { break }
+                            let cid = param_str(ce, "id", "")
+                            let ckind = std.text.ascii_lower_str(param_str(ce, "type", "").trim_view().to_owned())
+                            let a_idx = param_u64(ce, "a", 0u64)
+                            let b_idx = param_u64(ce, "b", 0u64)
+                            let c_idx = param_u64(ce, "c", 0u64)
+                            let rad = param_f64(ce, "r", param_f64(ce, "radius", 0.0))
+                            let is_con = param_bool(ce, "construction", false)
+                            curves.push(ScCurveData {
+                                id: cid
+                                kind: ckind
+                                a: a_idx
+                                b: b_idx
+                                c: c_idx
+                                r: rad
+                                construction: is_con
+                            })
+                        }
+                    }
+                }
+                let sdata = ScSketchData {
+                    sc_id: fid_sc
+                    bc_id: 0u64
+                    name: fname.clone()
+                    plane
+                    points: move pts
+                    curves: move curves
+                }
+                let bc_sid = sc_build_sketch_from_data(mut doc, sdata, [], "")
+                sdata.bc_id = bc_sid
+                sketches_by_sc_id.push(move sdata)
+                sc_push_feature(mut doc, fname, .SketchRef { sketch_id: bc_sid }, "", suppressed)
+            } else if ftype == "extrude" {
+                let sc_sid = param_u64(fc, "sketch", 0u64)
+                let op = sc_parse_op(param_str(fc, "operation", "new_body"))
+                let (d_pos, d_neg, sym) = sc_parse_extrude_extent(fc)
+                let taper = param_expr(fc, "taper", "0")
+
+                // Extract explicit profile curve loops if specified (`profiles.loops: [["l1","l2",...]]`).
+                let loops: Vec<Vec<str>> = []
+                if param_opt_field(fc, "profiles") is .Some(prc) {
+                    if param_opt_field(prc, "loops") is .Some(l_arr) {
+                        let la = l_arr
+                        while true {
+                            let .Some(le) = sc_next_elem(mut la) else { break }
+                            let ids: Vec<str> = []
+                            let la2 = le
+                            while true {
+                                let .Some(ie) = sc_next_elem(mut la2) else { break }
+                                if (try ie.as_str()) is .Ok(id_s) {
+                                    ids.push(id_s)
+                                }
+                            }
+                            if !ids.is_empty() {
+                                loops.push(move ids)
+                            }
+                        }
+                    }
+                }
+
+                // Locate referenced SolidCraft sketch data.
+                let found_idx: Option<u64> = for si in 0..sketches_by_sc_id.len() {
+                    if sketches_by_sc_id[si].sc_id == sc_sid { break .Some(si) }
+                } else {
+                    .None
+                }
+
+                if found_idx is .Some(sidx) {
+                    let sdata = sketches_by_sc_id[sidx]
+                    let out_bname = if op == .NewBody {
+                        let bn = "Body$body_seq"
+                        body_seq += 1u64
+                        last_body = bn.clone()
+                        bn
+                    } else {
+                        last_body.clone()
+                    }
+
+                    if loops.is_empty() {
+                        let tgt: Option<str> = if op == .NewBody { .None } else { .Some(out_bname.clone()) }
+                        sc_push_feature(
+                            mut doc,
+                            fname,
+                            .Extrude {
+                                sketch_id: sdata.bc_id
+                                profile_index: 0u64
+                                dist_pos_expr: d_pos
+                                dist_neg_expr: d_neg
+                                symmetric: sym
+                                taper_deg_expr: taper
+                                thin_wall_expr: ""
+                                op
+                                target_body: tgt
+                            },
+                            out_bname,
+                            suppressed,
+                        )
+                    } else {
+                        for li in 0..loops.len() {
+                            let loop_sid = sc_build_sketch_from_data(mut doc, sdata, loops[li].view_of(), "${fname}_p$li")
+                            let loop_op: bc_doc.SolidOperation = if li == 0u64 {
+                                op
+                            } else if op == .NewBody {
+                                .Join
+                            } else {
+                                op
+                            }
+                            let tgt: Option<str> = if loop_op == .NewBody { .None } else { .Some("$out_bname") }
+                            let step_name = if loops.len() == 1u64 { "$fname" } else { "${fname}_${li + 1}" }
+                            sc_push_feature(
+                                mut doc,
+                                step_name,
+                                .Extrude {
+                                    sketch_id: loop_sid
+                                    profile_index: 0u64
+                                    dist_pos_expr: "$d_pos"
+                                    dist_neg_expr: "$d_neg"
+                                    symmetric: sym
+                                    taper_deg_expr: "$taper"
+                                    thin_wall_expr: ""
+                                    op: loop_op
+                                    target_body: tgt
+                                },
+                                out_bname,
+                                suppressed,
+                            )
+                        }
+                    }
+                }
+            } else if ftype == "loft" || ftype == "surface_loft" {
+                let sids: Vec<u64> = []
+                if param_opt_field(fc, "sections") is .Some(sec_arr) {
+                    let sa = sec_arr
+                    while true {
+                        let .Some(se) = sc_next_elem(mut sa) else { break }
+                        let sc_sid = param_u64(se, "sketch", 0u64)
+                        for si in 0..sketches_by_sc_id.len() {
+                            if sketches_by_sc_id[si].sc_id == sc_sid {
+                                sids.push(sketches_by_sc_id[si].bc_id)
+                                break
+                            }
+                        }
+                    }
+                }
+                if sids.len() >= 2 {
+                    let op = sc_parse_op(param_str(fc, "operation", "new_body"))
+                    let out_bname = if op == .NewBody {
+                        let bn = "Body$body_seq"
+                        body_seq += 1u64
+                        last_body = bn.clone()
+                        bn
+                    } else {
+                        last_body.clone()
+                    }
+                    sc_push_feature(mut doc, fname, .Loft { sketch_ids: move sids, op }, out_bname, suppressed)
+                }
+            } else if ftype == "fillet" {
+                let rad = param_expr(fc, "radius", "2")
+                let picks: Vec<bc_math.Vec3> = []
+                if param_opt_field(fc, "edge_refs") is .Some(er_arr) {
+                    let ea = er_arr
+                    while true {
+                        let .Some(ee) = sc_next_elem(mut ea) else { break }
+                        let pmin = match param_opt_field(ee, "min") {
+                            .Some(c) => cursor_to_vec3(c) ?? bc_math.Vec3.zero()
+                            .None => bc_math.Vec3.zero()
+                        }
+                        let pmax = match param_opt_field(ee, "max") {
+                            .Some(c) => cursor_to_vec3(c) ?? pmin
+                            .None => pmin
+                        }
+                        picks.push(pmin.add(pmax).scale(0.5))
+                    }
+                } else if param_opt_field(fc, "edges") is .Some(ed_arr) {
+                    let ea = ed_arr
+                    while true {
+                        let .Some(ee) = sc_next_elem(mut ea) else { break }
+                        if cursor_to_vec3(ee) is .Some(pt) {
+                            picks.push(pt)
+                        }
+                    }
+                }
+                sc_push_feature(
+                    mut doc,
+                    fname,
+                    .Fillet { target_body: last_body.clone(), edge_picks: move picks, radius_expr: rad },
+                    last_body,
+                    suppressed,
+                )
+            } else if ftype == "chamfer" {
+                let d1 = param_expr(fc, "distance", param_expr(fc, "d1", "2"))
+                let d2 = param_expr(fc, "d2", d1)
+                let picks: Vec<bc_math.Vec3> = []
+                if param_opt_field(fc, "edge_refs") is .Some(er_arr) {
+                    let ea = er_arr
+                    while true {
+                        let .Some(ee) = sc_next_elem(mut ea) else { break }
+                        let pmin = match param_opt_field(ee, "min") {
+                            .Some(c) => cursor_to_vec3(c) ?? bc_math.Vec3.zero()
+                            .None => bc_math.Vec3.zero()
+                        }
+                        let pmax = match param_opt_field(ee, "max") {
+                            .Some(c) => cursor_to_vec3(c) ?? pmin
+                            .None => pmin
+                        }
+                        picks.push(pmin.add(pmax).scale(0.5))
+                    }
+                }
+                sc_push_feature(
+                    mut doc,
+                    fname,
+                    .Chamfer { target_body: last_body.clone(), edge_picks: move picks, d1_expr: d1, d2_expr: d2 },
+                    last_body,
+                    suppressed,
+                )
+            } else if ftype == "shell" {
+                let thick = param_expr(fc, "thickness", "2")
+                let outward = param_bool(fc, "outward", false)
+                let fpicks: Vec<bc_math.Vec3> = []
+                if param_opt_field(fc, "faces") is .Some(f_arr2) {
+                    let fa2 = f_arr2
+                    while true {
+                        let .Some(fe) = sc_next_elem(mut fa2) else { break }
+                        if cursor_to_vec3(fe) is .Some(pt) {
+                            fpicks.push(pt)
+                        }
+                    }
+                }
+                sc_push_feature(
+                    mut doc,
+                    fname,
+                    .Shell { target_body: last_body.clone(), open_face_picks: move fpicks, thickness_expr: thick, outward },
+                    last_body,
+                    suppressed,
+                )
+            } else if ftype == "hole" {
+                let orig = match param_opt_field(fc, "origin") {
+                    .Some(c) => cursor_to_vec3(c) ?? bc_math.Vec3.zero()
+                    .None => bc_math.Vec3.zero()
+                }
+                let axis = match param_opt_field(fc, "axis") {
+                    .Some(c) => cursor_to_vec3(c) ?? bc_math.Vec3.new(0.0, 0.0, -1.0)
+                    .None => bc_math.Vec3.new(0.0, 0.0, -1.0)
+                }
+                let dia = param_expr(fc, "diameter", param_expr(fc, "dia", "6"))
+                let depth = param_expr(fc, "depth", "")
+                let thru = param_bool(fc, "through_all", depth.is_empty())
+                let std_name = param_str(fc, "standard", "")
+                sc_push_feature(
+                    mut doc,
+                    fname,
+                    .Hole {
+                        target_body: last_body.clone()
+                        origin: orig
+                        axis
+                        dia_expr: dia
+                        depth_expr: depth
+                        through_all: thru
+                        standard: std_name
+                        cbore_dia_expr: ""
+                        cbore_depth_expr: ""
+                        csink_dia_expr: ""
+                        csink_angle_deg: 90.0
+                    },
+                    last_body,
+                    suppressed,
+                )
+            } else if ftype == "thicken" {
+                let thick = param_expr(fc, "thickness", "1")
+                let sym = param_bool(fc, "symmetric", false)
+                sc_push_feature(
+                    mut doc,
+                    fname,
+                    .Thicken { target_body: last_body.clone(), thickness_expr: thick, symmetric: sym },
+                    last_body,
+                    suppressed,
+                )
+            } else if ftype == "box" {
+                let op = sc_parse_op(param_str(fc, "operation", "new_body"))
+                let out_bname = if op == .NewBody {
+                    let bn = "Body$body_seq"
+                    body_seq += 1u64
+                    last_body = bn.clone()
+                    bn
+                } else {
+                    last_body.clone()
+                }
+                let orig = match param_opt_field(fc, "origin") {
+                    .Some(c) => cursor_to_vec3(c) ?? bc_math.Vec3.zero()
+                    .None => bc_math.Vec3.zero()
+                }
+                sc_push_feature(
+                    mut doc,
+                    fname,
+                    .Box {
+                        length_expr: param_expr(fc, "length", param_expr(fc, "width", "20"))
+                        width_expr: param_expr(fc, "width", param_expr(fc, "depth", "20"))
+                        height_expr: param_expr(fc, "height", "20")
+                        origin: orig
+                        centered: param_bool(fc, "centered", false)
+                        op
+                        target_body: if op == .NewBody { .None } else { .Some(out_bname.clone()) }
+                    },
+                    out_bname,
+                    suppressed,
+                )
+            } else if ftype == "cylinder" {
+                let op = sc_parse_op(param_str(fc, "operation", "new_body"))
+                let out_bname = if op == .NewBody {
+                    let bn = "Body$body_seq"
+                    body_seq += 1u64
+                    last_body = bn.clone()
+                    bn
+                } else {
+                    last_body.clone()
+                }
+                let orig = match param_opt_field(fc, "origin") {
+                    .Some(c) => cursor_to_vec3(c) ?? bc_math.Vec3.zero()
+                    .None => bc_math.Vec3.zero()
+                }
+                sc_push_feature(
+                    mut doc,
+                    fname,
+                    .Cylinder {
+                        radius_expr: param_expr(fc, "radius", "10")
+                        height_expr: param_expr(fc, "height", "20")
+                        base_center: orig
+                        axis: bc_math.Vec3.unit_z()
+                        op
+                        target_body: if op == .NewBody { .None } else { .Some(out_bname.clone()) }
+                    },
+                    out_bname,
+                    suppressed,
+                )
+            } else if ftype == "import" {
+                // Embedded STEP text inline or inside ZIP archive!
+                let step_text = param_str(fc, "step", "")
+                if step_text.trim_view().is_empty() {
+                    let step_part = param_str(fc, "step_part", param_str(fc, "file", ""))
+                    for zi in 0..zip_entries.len() {
+                        let zp = zip_entries[zi].path
+                        if zp == step_part || zp.ends_with(".step") || zp.ends_with(".stp") {
+                            if (try bytes_to_str(zip_entries[zi].data.view_of(), "step")) is .Ok(st) {
+                                step_text = st
+                                break
+                            }
+                        }
+                    }
+                }
+                if !step_text.trim_view().is_empty() {
+                    if (try bc_io_cad.import_step(step_text)) is .Ok(sbodies) {
+                        for si in 0..sbodies.len() {
+                            let sb = sbodies[si]
+                            let bn = if sb.name.trim_view().is_empty() { "Imported_${si + 1}" } else { sb.name.clone() }
+                            last_body = bn.clone()
+                            sc_push_feature(mut doc, bn, .ImportedSolid { solid: sb.solid.clone() }, bn, suppressed)
+                        }
+                    }
+                }
+            } else if ftype == "plane" || ftype == "offset_plane" {
+                let off_expr = param_expr(fc, "offset", param_expr(fc, "distance", "10"))
+                let gid = doc.alloc_id()
+                doc.construct_geoms.push(
+                    bc_doc.ConstructGeom.new(gid, fname, .OffsetPlane { base_plane: "XY", offset_expr: off_expr }),
+                )
+                sc_push_feature(mut doc, fname, .Construct { geom_id: gid }, "", suppressed)
+            }
+        }
+    }
+
+    // Rebuild all translated parametric features into live B-Rep solids!
+    let _ = bc_doc.rebuild(mut doc)
+
+    // Also pull any standalone embedded STEP files inside the `.sc` container if no bodies built yet.
+    if doc.bodies.is_empty() {
+        for zi in 0..zip_entries.len() {
+            let zp = std.text.ascii_lower_str(zip_entries[zi].path.clone())
+            if zp.ends_with(".step") || zp.ends_with(".stp") {
+                if (try bytes_to_str(zip_entries[zi].data.view_of(), "step")) is .Ok(st) {
+                    if (try bc_io_cad.import_step(st)) is .Ok(sbodies) {
+                        for si in 0..sbodies.len() {
+                            let sb = sbodies[si]
+                            let bn = if sb.name.trim_view().is_empty() { "StepBody_${si + 1}" } else { sb.name.clone() }
+                            sc_push_feature(mut doc, bn, .ImportedSolid { solid: sb.solid.clone() }, bn, false)
+                        }
+                    }
+                }
+            }
+        }
+        if !doc.features.is_empty() {
+            let _ = bc_doc.rebuild(mut doc)
+        }
+    }
+
+    // Give imported SolidCraft bodies BloodCraft's clean satin anodized crimson look so they pop!
+    for bi in 0..doc.bodies.len() {
+        if doc.bodies[bi].material_id.is_empty() {
+            doc.bodies[bi].material_id = "anodized-aluminum-red"
+            if bc_color.find_appearance_preset("Aluminum - Anodized Red") is .Some(app) {
+                doc.bodies[bi].appearance = app
+            }
+        }
+    }
+
+    doc
+}
+
+/// Loads either a BloodCraft JSON design (`.bcx`/`.json`) or a SolidCraft `.sc` file
+/// (PKZIP container or plain `solidcraft/*` JSON) from raw bytes.
+pub fn load_design_bytes_auto(bytes: [u8], fallback_name: str) -> bc_doc.Document fails { EngineError } {
+    let zip_entries: Vec<bc_io_cad.ZipEntry> = []
+    let text: str = if is_zip_bytes(bytes) {
+        let entries = try {
+            bc_io_cad.read_zip_entries(bytes, "sc")?
+        } catch {
+            e => fail EngineError.new("import_error", e.message)
+        }
+        let doc_json: Option<str> = .None
+        for i in 0..entries.len() {
+            let p = std.text.ascii_lower_str(entries[i].path.clone())
+            if p == "document.json" || p.ends_with("/document.json") {
+                doc_json = .Some(bytes_to_str(entries[i].data.view_of(), "sc")?)
+                break
+            }
+        }
+        zip_entries = move entries
+        match doc_json {
+            .Some(t) => t
+            .None => fail EngineError.new("import_error", "SolidCraft .sc archive is missing document.json")
+        }
+    } else {
+        bytes_to_str(bytes, "sc")?
+    }
+
+    // Detect SolidCraft format (`"format": "solidcraft/..."` or `"solvecraft/..."`).
+    let is_sc = match try parse_params(text) {
+        .Ok(cur) => {
+            let fmt = std.text.ascii_lower_str(param_str(cur, "format", ""))
+            fmt.starts_with("solidcraft") || fmt.starts_with("solvecraft")
+        }
+        .Err(_) => false
+    }
+
+    if is_sc {
+        return parse_solidcraft_sc(text, zip_entries.view_of(), fallback_name)?
+    }
+
+    // Otherwise load native BloodCraft JSON design.
+    try {
+        bc_doc.load_design_json(text)?
+    } catch {
+        e => {
+            // Last-chance attempt as SolidCraft JSON if BloodCraft schema rejected it.
+            match try parse_solidcraft_sc(text, zip_entries.view_of(), fallback_name) {
+                .Ok(d) => d
+                .Err(_) => fail EngineError.new(e.code, e.message)
+            }
+        }
+    }
+}

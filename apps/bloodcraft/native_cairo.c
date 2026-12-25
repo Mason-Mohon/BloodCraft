@@ -987,6 +987,141 @@ void bc_gfx_icon(
             cairo_stroke(cr);
             break;
         }
+        case 45: { // New Document (page + crimson plus badge)
+            bc_set_rgba(cr, fill_soft);
+            cairo_move_to(cr, -r * 0.72, -r * 0.88);
+            cairo_line_to(cr, r * 0.28, -r * 0.88);
+            cairo_line_to(cr, r * 0.68, -r * 0.46);
+            cairo_line_to(cr, r * 0.68, r * 0.84);
+            cairo_line_to(cr, -r * 0.72, r * 0.84);
+            cairo_close_path(cr);
+            cairo_fill_preserve(cr);
+            bc_set_rgba(cr, primary_rgba);
+            cairo_stroke(cr);
+            cairo_move_to(cr, r * 0.28, -r * 0.88);
+            cairo_line_to(cr, r * 0.28, -r * 0.46);
+            cairo_line_to(cr, r * 0.68, -r * 0.46);
+            cairo_stroke(cr);
+            // Crimson circle + plus badge bottom-right
+            cairo_new_sub_path(cr);
+            cairo_arc(cr, r * 0.56, r * 0.56, r * 0.42, 0.0, 2.0 * M_PI);
+            bc_set_rgba(cr, accent_rgba);
+            cairo_fill(cr);
+            bc_set_rgba(cr, 0xFFFFFFFFu);
+            cairo_set_line_width(cr, lw * 1.05);
+            cairo_move_to(cr, r * 0.34, r * 0.56); cairo_line_to(cr, r * 0.78, r * 0.56);
+            cairo_move_to(cr, r * 0.56, r * 0.34); cairo_line_to(cr, r * 0.56, r * 0.78);
+            cairo_stroke(cr);
+            break;
+        }
+        case 46: { // Import (iso cube + downward crimson arrow)
+            bc_draw_iso_box_clean(cr, 0.0, r * 0.02, r * 0.78, r * 0.38, r * 0.68, fill_soft, fill_med, fill_soft, primary_rgba);
+            bc_set_rgba(cr, accent_rgba);
+            cairo_set_line_width(cr, lw * 1.35);
+            cairo_move_to(cr, 0.0, -r * 0.96); cairo_line_to(cr, 0.0, r * 0.02);
+            cairo_move_to(cr, -r * 0.34, -r * 0.32); cairo_line_to(cr, 0.0, r * 0.04); cairo_line_to(cr, r * 0.34, -r * 0.32);
+            cairo_stroke(cr);
+            break;
+        }
+        case 47: { // Export (iso cube + upward crimson arrow)
+            bc_draw_iso_box_clean(cr, 0.0, r * 0.02, r * 0.78, r * 0.38, r * 0.68, fill_soft, fill_med, fill_soft, primary_rgba);
+            bc_set_rgba(cr, accent_rgba);
+            cairo_set_line_width(cr, lw * 1.35);
+            cairo_move_to(cr, 0.0, r * 0.02); cairo_line_to(cr, 0.0, -r * 0.96);
+            cairo_move_to(cr, -r * 0.34, -r * 0.62); cairo_line_to(cr, 0.0, -r * 0.96); cairo_line_to(cr, r * 0.34, -r * 0.62);
+            cairo_stroke(cr);
+            break;
+        }
+        case 48: { // Back arrow (<)
+            bc_set_rgba(cr, primary_rgba);
+            cairo_move_to(cr, r * 0.32, -r * 0.58);
+            cairo_line_to(cr, -r * 0.32, 0.0);
+            cairo_line_to(cr, r * 0.32, r * 0.58);
+            cairo_stroke(cr);
+            break;
+        }
+        case 49: { // Sample Preview: Sample Plate (crimson plate + bored central boss + holes)
+            uint32_t top_c = 0xD93848FFu, left_c = 0x8F1D2AFFu, right_c = 0xB32737FFu, edge_c = 0x240C10FFu;
+            bc_draw_iso_box_clean(cr, 0.0, r * 0.14, r * 0.92, r * 0.44, r * 0.24, top_c, left_c, right_c, edge_c);
+            // Two mounting holes on plate
+            cairo_save(cr); cairo_translate(cr, -r * 0.48, r * 0.14); cairo_scale(cr, r * 0.14, r * 0.075);
+            cairo_new_sub_path(cr); cairo_arc(cr, 0, 0, 1.0, 0, 2.0 * M_PI); cairo_restore(cr);
+            bc_set_rgba(cr, 0x3D1017FFu); cairo_fill(cr);
+            cairo_save(cr); cairo_translate(cr, r * 0.48, r * 0.14); cairo_scale(cr, r * 0.14, r * 0.075);
+            cairo_new_sub_path(cr); cairo_arc(cr, 0, 0, 1.0, 0, 2.0 * M_PI); cairo_restore(cr);
+            bc_set_rgba(cr, 0x3D1017FFu); cairo_fill(cr);
+            // Central boss cylinder
+            cairo_save(cr);
+            bc_set_rgba(cr, right_c);
+            cairo_move_to(cr, -r * 0.32, -r * 0.44); cairo_line_to(cr, -r * 0.32, r * 0.08);
+            cairo_line_to(cr, r * 0.32, r * 0.08); cairo_line_to(cr, r * 0.32, -r * 0.44);
+            cairo_close_path(cr); cairo_fill(cr);
+            cairo_translate(cr, 0.0, r * 0.08); cairo_scale(cr, r * 0.32, r * 0.16);
+            cairo_new_sub_path(cr); cairo_arc(cr, 0, 0, 1.0, 0, M_PI); cairo_restore(cr);
+            bc_set_rgba(cr, right_c); cairo_fill(cr);
+            // Boss top + concentric bore
+            cairo_save(cr); cairo_translate(cr, 0.0, -r * 0.44); cairo_scale(cr, r * 0.32, r * 0.16);
+            cairo_new_sub_path(cr); cairo_arc(cr, 0, 0, 1.0, 0, 2.0 * M_PI); cairo_restore(cr);
+            bc_set_rgba(cr, 0xEC5262FFu); cairo_fill_preserve(cr); bc_set_rgba(cr, edge_c); cairo_set_line_width(cr, 1.1); cairo_stroke(cr);
+            cairo_save(cr); cairo_translate(cr, 0.0, -r * 0.44); cairo_scale(cr, r * 0.17, r * 0.085);
+            cairo_new_sub_path(cr); cairo_arc(cr, 0, 0, 1.0, 0, 2.0 * M_PI); cairo_restore(cr);
+            bc_set_rgba(cr, 0x3D1017FFu); cairo_fill_preserve(cr); bc_set_rgba(cr, edge_c); cairo_stroke(cr);
+            break;
+        }
+        case 50: { // Sample Preview: Bolted Flange (circular disc + hub + bolt ring)
+            uint32_t top_c = 0xD93848FFu, side_c = 0x991E2CFFu, edge_c = 0x240C10FFu;
+            cairo_save(cr); cairo_translate(cr, 0.0, r * 0.24); cairo_scale(cr, r * 0.88, r * 0.44);
+            cairo_new_sub_path(cr); cairo_arc(cr, 0, 0, 1.0, 0, 2.0 * M_PI); cairo_restore(cr);
+            bc_set_rgba(cr, side_c); cairo_fill_preserve(cr); bc_set_rgba(cr, edge_c); cairo_set_line_width(cr, 1.1); cairo_stroke(cr);
+            cairo_save(cr); cairo_translate(cr, 0.0, r * 0.06); cairo_scale(cr, r * 0.88, r * 0.44);
+            cairo_new_sub_path(cr); cairo_arc(cr, 0, 0, 1.0, 0, 2.0 * M_PI); cairo_restore(cr);
+            bc_set_rgba(cr, top_c); cairo_fill_preserve(cr); bc_set_rgba(cr, edge_c); cairo_stroke(cr);
+            // 6 bolt holes around ring
+            for (int k = 0; k < 6; ++k) {
+                double a = (double)k * M_PI / 3.0;
+                double hx = cos(a) * r * 0.62, hy = r * 0.06 + sin(a) * r * 0.30;
+                cairo_save(cr); cairo_translate(cr, hx, hy); cairo_scale(cr, r * 0.09, r * 0.048);
+                cairo_new_sub_path(cr); cairo_arc(cr, 0, 0, 1.0, 0, 2.0 * M_PI); cairo_restore(cr);
+                bc_set_rgba(cr, 0x3D1017FFu); cairo_fill(cr);
+            }
+            // Central hub
+            bc_set_rgba(cr, side_c);
+            cairo_rectangle(cr, -r * 0.34, -r * 0.36, r * 0.68, r * 0.42); cairo_fill(cr);
+            cairo_save(cr); cairo_translate(cr, 0.0, -r * 0.36); cairo_scale(cr, r * 0.34, r * 0.17);
+            cairo_new_sub_path(cr); cairo_arc(cr, 0, 0, 1.0, 0, 2.0 * M_PI); cairo_restore(cr);
+            bc_set_rgba(cr, 0xEC5262FFu); cairo_fill_preserve(cr); bc_set_rgba(cr, edge_c); cairo_stroke(cr);
+            cairo_save(cr); cairo_translate(cr, 0.0, -r * 0.36); cairo_scale(cr, r * 0.18, r * 0.09);
+            cairo_new_sub_path(cr); cairo_arc(cr, 0, 0, 1.0, 0, 2.0 * M_PI); cairo_restore(cr);
+            bc_set_rgba(cr, 0x3D1017FFu); cairo_fill(cr);
+            break;
+        }
+        case 51: { // Sample Preview: Plastic Enclosure (shelled crimson box with hollow interior)
+            uint32_t top_c = 0xE64B5BFFu, left_c = 0x8F1D2AFFu, right_c = 0xB82838FFu, cav_c = 0x4A121BFFu, edge_c = 0x240C10FFu;
+            bc_draw_iso_box_clean(cr, 0.0, -r * 0.24, r * 0.88, r * 0.42, r * 0.66, top_c, left_c, right_c, edge_c);
+            // Hollow inner cavity
+            cairo_move_to(cr, 0.0, -r * 0.56);
+            cairo_line_to(cr, r * 0.68, -r * 0.24);
+            cairo_line_to(cr, 0.0, r * 0.08);
+            cairo_line_to(cr, -r * 0.68, -r * 0.24);
+            cairo_close_path(cr);
+            bc_set_rgba(cr, cav_c); cairo_fill_preserve(cr);
+            bc_set_rgba(cr, edge_c); cairo_set_line_width(cr, 1.05); cairo_stroke(cr);
+            break;
+        }
+        case 52: { // Sample Preview: Stepped Shaft (horizontal turned multi-step crimson shaft)
+            uint32_t c1 = 0xD93848FFu, c2 = 0xB32737FFu, c3 = 0xEC5262FFu, edge_c = 0x240C10FFu;
+            cairo_rotate(cr, -0.35);
+            bc_set_rgba(cr, c2); cairo_rectangle(cr, -r * 0.88, -r * 0.22, r * 0.55, r * 0.44); cairo_fill_preserve(cr); bc_set_rgba(cr, edge_c); cairo_set_line_width(cr, 1.1); cairo_stroke(cr);
+            bc_set_rgba(cr, c1); cairo_rectangle(cr, -r * 0.34, -r * 0.38, r * 0.72, r * 0.76); cairo_fill_preserve(cr); bc_set_rgba(cr, edge_c); cairo_stroke(cr);
+            bc_set_rgba(cr, c3); cairo_rectangle(cr, r * 0.38, -r * 0.24, r * 0.48, r * 0.48); cairo_fill_preserve(cr); bc_set_rgba(cr, edge_c); cairo_stroke(cr);
+            break;
+        }
+        case 53: { // Sample Preview: L-Bracket (machined right-angle crimson bracket)
+            uint32_t top_c = 0xE64B5BFFu, left_c = 0x8F1D2AFFu, right_c = 0xB82838FFu, edge_c = 0x240C10FFu;
+            bc_draw_iso_box_clean(cr, r * 0.14, r * 0.20, r * 0.74, r * 0.34, r * 0.22, top_c, left_c, right_c, edge_c);
+            bc_draw_iso_box_clean(cr, -r * 0.36, -r * 0.52, r * 0.26, r * 0.34, r * 0.72, top_c, left_c, right_c, edge_c);
+            break;
+        }
         default: {
             bc_draw_iso_box_clean(cr, 0.0, -r * 0.36, r * 0.78, r * 0.38, r * 0.74, acc_soft, fill_soft, fill_med, primary_rgba);
             break;

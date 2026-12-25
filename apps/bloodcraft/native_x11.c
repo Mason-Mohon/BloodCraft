@@ -13,9 +13,11 @@
 #include <poll.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #include <wayland-client.h>
@@ -1113,4 +1115,129 @@ void bc_win_set_cursor(uint64_t handle, int32_t cursor_kind) {
         XDefineCursor(ctx->x_dpy, ctx->x_win, ctx->x_cursors[k]);
         XFlush(ctx->x_dpy);
     }
+}
+
+// ===========================================================================
+// Native OS File Picker Dialogs (`zenity` via fork/pipe/execvp, zero shell!)
+// ===========================================================================
+
+static int32_t bc_run_zenity_picker(
+    int is_save,
+    const char *title,
+    const char *default_name,
+    const char *filter_spec,
+    uint8_t *out_buf,
+    size_t out_cap
+) {
+    if (out_buf == NULL || out_cap == 0u) {
+        return 0;
+    }
+    int fds[2];
+    if (pipe(fds) != 0) {
+        return 0;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(fds[0]);
+        close(fds[1]);
+        return 0;
+    }
+    if (pid == 0) {
+        close(fds[0]);
+        dup2(fds[1], STDOUT_FILENO);
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDERR_FILENO);
+            close(devnull);
+        }
+        close(fds[1]);
+
+        char title_arg[256];
+        snprintf(title_arg, sizeof(title_arg), "--title=%s", (title != NULL && title[0] != '\0') ? title : "BloodCraft");
+        char filename_arg[512];
+        filename_arg[0] = '\0';
+        if (default_name != NULL && default_name[0] != '\0') {
+            snprintf(filename_arg, sizeof(filename_arg), "--filename=%s", default_name);
+        }
+
+        // Split semicolon-separated zenity filter specs (`Label | *.ext ...;Label2 | *.ext2`).
+        char filter_copy[1024];
+        char filter_args[8][256];
+        int n_filters = 0;
+        if (filter_spec != NULL && filter_spec[0] != '\0') {
+            strncpy(filter_copy, filter_spec, sizeof(filter_copy) - 1u);
+            filter_copy[sizeof(filter_copy) - 1u] = '\0';
+            char *p = filter_copy;
+            while (p != NULL && *p != '\0' && n_filters < 8) {
+                char *sep = strchr(p, ';');
+                if (sep != NULL) { *sep = '\0'; }
+                if (*p != '\0') {
+                    snprintf(filter_args[n_filters], sizeof(filter_args[n_filters]), "--file-filter=%s", p);
+                    n_filters++;
+                }
+                p = (sep != NULL) ? (sep + 1) : NULL;
+            }
+        }
+
+        char *argv[20];
+        int argc = 0;
+        argv[argc++] = "zenity";
+        argv[argc++] = "--file-selection";
+        argv[argc++] = title_arg;
+        if (is_save) {
+            argv[argc++] = "--save";
+            argv[argc++] = "--confirm-overwrite";
+        }
+        if (filename_arg[0] != '\0') {
+            argv[argc++] = filename_arg;
+        }
+        for (int i = 0; i < n_filters; ++i) {
+            argv[argc++] = filter_args[i];
+        }
+        argv[argc] = NULL;
+
+        execvp("zenity", argv);
+        _exit(127);
+    }
+
+    close(fds[1]);
+    size_t total = 0u;
+    while (total < out_cap) {
+        ssize_t n = read(fds[0], out_buf + total, out_cap - total);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) { continue; }
+            break;
+        }
+        total += (size_t)n;
+    }
+    close(fds[0]);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        return 0;
+    }
+    while (total > 0u && (out_buf[total - 1u] == '\n' || out_buf[total - 1u] == '\r')) {
+        total--;
+    }
+    return (int32_t)total;
+}
+
+int32_t bc_win_pick_file_open(
+    const char *title,
+    const char *filter_spec,
+    uint8_t *out_buf,
+    size_t out_len
+) {
+    return bc_run_zenity_picker(0, title, NULL, filter_spec, out_buf, out_len);
+}
+
+int32_t bc_win_pick_file_save(
+    const char *title,
+    const char *default_name,
+    const char *filter_spec,
+    uint8_t *out_buf,
+    size_t out_len
+) {
+    return bc_run_zenity_picker(1, title, default_name, filter_spec, out_buf, out_len);
 }

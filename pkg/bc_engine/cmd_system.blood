@@ -668,13 +668,8 @@ pub fn import_format_bytes(mut s: Session, format: str, bytes: [u8], name: str) 
     let fmt = std.text.ascii_lower_str(format.trim_view().to_owned())
     let base_name = if name.trim_view().is_empty() { "Imported" } else { name.clone() }
 
-    if fmt == "json" || fmt == "sc" || fmt == "bloodcraft" {
-        let text = bytes_to_str(bytes, fmt)?
-        let loaded = try {
-            bc_doc.load_design_json(text)?
-        } catch {
-            e => fail EngineError.new(e.code, e.message)
-        }
+    if fmt == "json" || fmt == "sc" || fmt == "bcx" || fmt == "bloodcraft" {
+        let loaded = load_design_bytes_auto(bytes, base_name)?
         let dname = loaded.metadata.name.clone()
         let bcnt = loaded.bodies.len()
         s.tabs[tidx].doc = move loaded
@@ -754,7 +749,7 @@ pub fn import_format_bytes(mut s: Session, format: str, bytes: [u8], name: str) 
             let solid = mesh_to_imported_solid(base_name, mesh)
             add_imported_solid_feature(mut s.tabs[tidx].doc, base_name, move solid, base_name)?
         }
-        "obj" | "glb" | "3mf" | "usda" | "usd" | "vrml" => {
+        "obj" | "glb" | "3mf" | "usda" | "usd" | "vrml" | "wrl" => {
             let meshes: Vec<bc_io_mesh.NamedMesh> = match fmt {
                 "obj" => {
                     let text = bytes_to_str(bytes, fmt)?
@@ -805,14 +800,14 @@ pub fn save_design_file(mut s: Session, path: str) -> str needs { std.sys.Fs } f
     ok_json("\"saved\":true,\"path\":\"$path\"")
 }
 
-/// Opens a native BloodCraft JSON design from `path` via `std.sys.Fs`.
+/// Opens a native BloodCraft (`.bcx`/`.json`) or SolidCraft (`.sc` ZIP/JSON) design from `path`.
 pub fn open_design_file(mut s: Session, path: str) -> str needs { std.sys.Fs } fails { EngineError } {
     let buf = std.bytes.Bytes.new()
     std.sys.Fs.read_into(path, mut buf) catch {
         std.sys.IoError { kind, path: p } => fail EngineError.new("io_error", "failed reading $p: ${kind.message()}")
     }
     let raw = buf.into_vec()
-    let reply = import_format_bytes(mut s, "json", raw.view_of(), path)?
+    let reply = import_format_bytes(mut s, "sc", raw.view_of(), path)?
     let tidx = ensure_active_tab(mut s)
     s.tabs[tidx].file_path = .Some(path.clone())
     reply
