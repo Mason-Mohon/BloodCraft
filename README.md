@@ -6,7 +6,7 @@ BloodCraft targets complete functional parity with [SolidCraft](https://github.c
 
 ![BloodCraft Desktop IDE — Dark Crimson Theme](docs/screenshots/desktop-dark.png)
 
-> **Launch Promo Film (Defense Labs, 1080p60):** [docs/bloodcraft_defense_labs_promo.mp4](docs/bloodcraft_defense_labs_promo.mp4)
+> **Launch Promo Film (UPSLN, 1080p60):** [docs/bloodcraft_upsln_promo.mp4](docs/bloodcraft_upsln_promo.mp4)
 
 <details>
 <summary>Light Theme &amp; Browser WASM Screenshots</summary>

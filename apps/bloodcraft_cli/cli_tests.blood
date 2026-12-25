@@ -13,7 +13,7 @@ test "version help aliases and MIT notice" {
             let r = run_cli_args([flag.clone()])
             assert r.code == 0 && r.stdout.contains("export-snapshot") && r.stdout.contains("bench-agent")
         }
-        assert run_cli_args(["licences"]).stdout.contains("Copyright (c) 2026 Mason Mohon")
+        assert run_cli_args(["licences"]).stdout.contains("Copyright (c) 2026 UPSLN")
         assert run_cli_args(["licenses"]).stdout.contains("MIT License")
     }
 }

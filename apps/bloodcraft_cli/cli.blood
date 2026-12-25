@@ -182,7 +182,7 @@ priv fn dispatch(o: Options) -> CliReply needs { std.sys.Fs, std.sys.Stdio } fai
 
 priv const LICENSE_TEXT: str = "MIT License
 
-Copyright (c) 2026 Mason Mohon
+Copyright (c) 2026 UPSLN
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the \"Software\"), to deal
