@@ -27,7 +27,7 @@ test "desktop app initializes defaults and builds live ui model" {
     let app = DesktopApp.new(1280u32, 720u32)
     assert app.width == 1280u32
     assert app.height == 720u32
-    assert app.show_browser && app.show_inspector && app.show_assistant && app.show_params
+    assert app.show_browser && !app.show_inspector && !app.show_assistant && !app.show_params
     assert app.dirty_viewport && app.dirty_ui
     assert !app.palette_open
 
@@ -68,7 +68,9 @@ test "headless png renders complete shaded cad ide screenshot" {
     let app = DesktopApp.new(640u32, 400u32)
     load_demo_model(mut app)
 
-    let png = render_headless_png(mut app, 640u32, 400u32)
+    let png = provide { Gfx } {
+        render_headless_png(mut app, 640u32, 400u32)
+    }
     assert_valid_png_bytes(png.view_of(), 640u32, 400u32)
     assert !app.dirty_viewport
     assert !app.dirty_ui
@@ -79,7 +81,9 @@ test "headless png renders complete shaded cad ide screenshot" {
 test "mouse orbit pan and wheel zoom update active camera" {
     let app = DesktopApp.new(800u32, 500u32)
     load_demo_model(mut app)
-    render_frame(mut app)
+    provide { Gfx } {
+        render_frame(mut app)
+    }
 
     let vp = app.last_ui_frame.viewport_rect
     let cx = vp.x + vp.w / 2
@@ -115,7 +119,9 @@ test "mouse orbit pan and wheel zoom update active camera" {
 test "viewcube click switches camera to standard orthographic orientation" {
     let app = DesktopApp.new(900u32, 560u32)
     load_demo_model(mut app)
-    render_frame(mut app)
+    provide { Gfx } {
+        render_frame(mut app)
+    }
 
     let tidx = bc_engine.active_tab_index(app.session)
     handle_action(mut app, .ClickViewCube("Top"))
@@ -125,11 +131,36 @@ test "viewcube click switches camera to standard orthographic orientation" {
     assert bc_math.approx_f64(app.session.tabs[tidx].camera.pitch, 0.0, 1.0e-6)
     assert bc_math.approx_f64(app.session.tabs[tidx].camera.yaw, -std.f64.HALF_PI, 1.0e-6)
 
-    // Clicking the actual painted ViewCube rect triggers a ViewCube action.
-    let vc = bc_ui_kit.view_cube_rect(app.last_ui_frame.viewport_rect)
-    assert !vc.is_empty()
-    handle_mouse_down(mut app, vc.x + vc.w / 2, vc.y + vc.h / 2, BTN_LEFT)
+    // Clicking the Home shoulder button beside the 3D Axis Gizmo switches view.
+    let vp = app.last_ui_frame.viewport_rect
+    let hx = vp.x + vp.w - 102
+    let hy = vp.y + 30
+    handle_mouse_down(mut app, hx, hy, BTN_LEFT)
     assert app.last_status.starts_with("View:")
+}
+
+test "smooth camera glide and inline parameter edit rebuild geometry" {
+    let app = DesktopApp.new(1280u32, 720u32)
+    load_demo_model(mut app)
+    app.enable_animations = true
+    handle_action(mut app, .ClickViewCube("Top"))
+    assert app.cam_anim_active
+    for _ in 0..80 {
+        if !step_animations(mut app, 0.016) { break }
+    }
+    assert !app.cam_anim_active
+    let tidx = bc_engine.active_tab_index(app.session)
+    assert bc_math.approx_f64(app.session.tabs[tidx].camera.pitch, std.f64.HALF_PI, 0.01)
+
+    // Open Parameters modal, edit L = 100 mm, and press Enter to rebuild!
+    handle_action(mut app, .TogglePanel("parameters"))
+    assert app.show_params
+    handle_v2_action(mut app, .EditParam("L"))
+    app.editing_param_buf = "100 mm"
+    assert !handle_key(mut app, KEY_RETURN, 0, 13)
+    assert app.editing_param is .None
+    let new_l = app.session.tabs[tidx].doc.params.get("L")
+    assert new_l is .Some(p) && bc_math.approx_f64(p.value, 100.0, 0.01)
 }
 
 test "keyboard shortcuts control views grid display mode theme undo redo and quit" {
@@ -211,13 +242,17 @@ test "dark and light themes render distinct valid frames" {
     let app = DesktopApp.new(480u32, 320u32)
     load_demo_model(mut app)
 
-    let dark_png = render_headless_png(mut app, 480u32, 320u32)
+    let dark_png = provide { Gfx } {
+        render_headless_png(mut app, 480u32, 320u32)
+    }
     let dark_fb = app.last_frame.clone()
     assert_valid_png_bytes(dark_png.view_of(), 480u32, 320u32)
 
     handle_action(mut app, .ToggleTheme)
     assert app.session.theme == .Light
-    let light_png = render_headless_png(mut app, 480u32, 320u32)
+    let light_png = provide { Gfx } {
+        render_headless_png(mut app, 480u32, 320u32)
+    }
     let light_fb = app.last_frame.clone()
     assert_valid_png_bytes(light_png.view_of(), 480u32, 320u32)
 

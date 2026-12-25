@@ -559,6 +559,7 @@ priv fn rasterize_clipped_tri(
 
     // Because screen Y increases downward, CCW world triangles have negative 2D area.
     let is_back = area2 > 0.0
+    if is_back && !has_section && mode != .XRay && opacity >= 0.995 { return }
     let inv_area = 1.0 / area2
 
     let min_xf = std.f64.floor(std.f64.min(sx0, std.f64.min(sx1, sx2)))
@@ -810,7 +811,7 @@ priv fn choose_grid_step(cam_distance: f64) -> f64 {
     else { base * 5.0 }
 }
 
-/// Renders the XY ground grid on `z = 0` and optional RGB XYZ origin axes triad.
+/// Renders an infinite radial-fading XY studio floor grid on `z = 0` and optional RGB XYZ origin triad.
 priv fn render_grid_and_axes(
     mut fb: Framebuffer,
     zbuf: [f64],
@@ -822,29 +823,57 @@ priv fn render_grid_and_axes(
 ) {
     let step = choose_grid_step(cam.distance)
     if show_grid {
-        let half_lines: i64 = 10
+        let half_lines: i64 = 16
         let extent = half_lines.to_f64() * step
         let minor_c = bc_color.to_rgba8(theme.vp_grid_minor)
         let major_c = bc_color.to_rgba8(theme.vp_grid_major)
-        let minor = bc_color.Rgba8 { r: minor_c.r, g: minor_c.g, b: minor_c.b, a: 140u8 }
-        let major = bc_color.Rgba8 { r: major_c.r, g: major_c.g, b: major_c.b, a: 200u8 }
+        let segs: i64 = 8
+        let seg_len = (extent * 2.0) / segs.to_f64()
 
         let i = -half_lines
         while i <= half_lines {
             let coord = i.to_f64() * step
-            let col = if (i % 5) == 0 { major } else { minor }
-            draw_segment_3d_aa(
-                mut fb, zbuf, vp,
-                bc_math.Vec3.new(-extent, coord, 0.0),
-                bc_math.Vec3.new(extent, coord, 0.0),
-                col, false, col, 0.0,
-            )
-            draw_segment_3d_aa(
-                mut fb, zbuf, vp,
-                bc_math.Vec3.new(coord, -extent, 0.0),
-                bc_math.Vec3.new(coord, extent, 0.0),
-                col, false, col, 0.0,
-            )
+            let is_major = (i % 5) == 0
+            let base_c = if is_major { major_c } else { minor_c }
+            let base_alpha = if is_major { 225.0 } else { 150.0 }
+
+            // Subdivide each grid line so alpha fades radially to zero toward the perimeter
+            // (SolidCraft-style calm infinite studio floor grid with zero harsh square border!).
+            let s: i64 = 0
+            while s < segs {
+                let u0 = -extent + s.to_f64() * seg_len
+                let u1 = u0 + seg_len
+                let um = 0.5 * (u0 + u1)
+
+                // Line parallel to X at y = coord
+                let r_x = std.f64.sqrt(um * um + coord * coord) / extent
+                let fade_x = std.f64.clamp(1.0 - r_x, 0.0, 1.0)
+                let a_x = std.f64.round(base_alpha * std.f64.pow(fade_x, 1.35)).to_i64()
+                if a_x >= 8 {
+                    let col_x = bc_color.Rgba8 { r: base_c.r, g: base_c.g, b: base_c.b, a: a_x.to_u8() }
+                    draw_segment_3d_aa(
+                        mut fb, zbuf, vp,
+                        bc_math.Vec3.new(u0, coord, 0.0),
+                        bc_math.Vec3.new(u1, coord, 0.0),
+                        col_x, false, col_x, 0.0,
+                    )
+                }
+
+                // Line parallel to Y at x = coord
+                let r_y = std.f64.sqrt(coord * coord + um * um) / extent
+                let fade_y = std.f64.clamp(1.0 - r_y, 0.0, 1.0)
+                let a_y = std.f64.round(base_alpha * std.f64.pow(fade_y, 1.35)).to_i64()
+                if a_y >= 8 {
+                    let col_y = bc_color.Rgba8 { r: base_c.r, g: base_c.g, b: base_c.b, a: a_y.to_u8() }
+                    draw_segment_3d_aa(
+                        mut fb, zbuf, vp,
+                        bc_math.Vec3.new(coord, u0, 0.0),
+                        bc_math.Vec3.new(coord, u1, 0.0),
+                        col_y, false, col_y, 0.0,
+                    )
+                }
+                s += 1
+            }
             i += 1
         }
     }
@@ -981,9 +1010,14 @@ priv fn render_viewport_inner(
                 let p1 = body.mesh.positions[i1]
                 let p2 = body.mesh.positions[i2]
                 let flat_n = p1.sub(p0).cross(p2.sub(p0)).try_normalize() ?? bc_math.Vec3.unit_z()
-                let n0 = if i0 < body.mesh.normals.len() { body.mesh.normals[i0] } else { flat_n }
-                let n1 = if i1 < body.mesh.normals.len() { body.mesh.normals[i1] } else { flat_n }
-                let n2 = if i2 < body.mesh.normals.len() { body.mesh.normals[i2] } else { flat_n }
+                // Auto-smooth hard-crease guard: keep smooth curved normals across fillets/cylinders,
+                // snap to razor-flat face normals across >30 deg CAD creases (zero corner smudging!).
+                let raw_n0 = if i0 < body.mesh.normals.len() { body.mesh.normals[i0] } else { flat_n }
+                let raw_n1 = if i1 < body.mesh.normals.len() { body.mesh.normals[i1] } else { flat_n }
+                let raw_n2 = if i2 < body.mesh.normals.len() { body.mesh.normals[i2] } else { flat_n }
+                let n0 = if raw_n0.dot(flat_n) >= 0.86 { raw_n0 } else { flat_n }
+                let n1 = if raw_n1.dot(flat_n) >= 0.86 { raw_n1 } else { flat_n }
+                let n2 = if raw_n2.dot(flat_n) >= 0.86 { raw_n2 } else { flat_n }
                 let cv0 = if i0 < curv_arr.len() { curv_arr[i0] } else { 0.0 }
                 let cv1 = if i1 < curv_arr.len() { curv_arr[i1] } else { 0.0 }
                 let cv2 = if i2 < curv_arr.len() { curv_arr[i2] } else { 0.0 }
@@ -1060,11 +1094,13 @@ priv fn render_viewport_inner(
             let edges = if !body.wireframe_edges.is_empty() {
                 body.wireframe_edges.clone()
             } else {
-                body.mesh.extract_crease_edges(30.0)
+                body.mesh.extract_crease_edges(28.0)
             }
-            let sil_edges = extract_silhouette_edges(body.mesh, cam_eye, cam_forward, is_ortho)
-            for si in 0..sil_edges.len() {
-                edges.push(sil_edges[si])
+            if body.mesh.tri_count() <= 16000u64 {
+                let sil_edges = extract_silhouette_edges(body.mesh, cam_eye, cam_forward, is_ortho)
+                for si in 0..sil_edges.len() {
+                    edges.push(sil_edges[si])
+                }
             }
             for ei in 0..edges.len() {
                 let (ea, eb) = edges[ei]
@@ -1082,7 +1118,7 @@ priv fn render_viewport_inner(
                         vis_col,
                         show_hidden,
                         edge_hid_default,
-                        0.0008,
+                        0.0018,
                     )
                 }
             }

@@ -270,15 +270,9 @@ pub fn scene_bodies(s: Session) -> Vec<bc_render.SceneBody> {
         } else {
             false
         }
-        let wf: Vec<(bc_math.Vec3, bc_math.Vec3)> = if !b.solid.edges.is_empty() {
-            let edges: Vec<(bc_math.Vec3, bc_math.Vec3)> = Vec.with_capacity(b.solid.edges.len())
-            for k in 0..b.solid.edges.len() {
-                edges.push((b.solid.edges[k].start, b.solid.edges[k].end))
-            }
-            edges
-        } else {
-            b.solid.mesh.extract_crease_edges(30.0)
-        }
+        // Extract true topological crease edges (28 deg threshold) so smooth cylinders & fillets
+        // render with crisp CAD feature lines rather than dense tessellation strips.
+        let wf = b.solid.mesh.extract_crease_edges(28.0)
         out.push(bc_render.SceneBody {
             name: b.name.clone()
             mesh: b.solid.mesh.clone()

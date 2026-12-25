@@ -1,0 +1,1319 @@
+/// SolidCraft-grade fluid crimson vector CAD IDE renderer powered by Cairo + FreeType
+/// (`Inter` + `JetBrainsMono Nerd Font`) over a full-bleed 3D viewport.
+namespace bloodcraft
+
+/// Packed RGBA8 color palette tokens for BloodCraft Desktop UI v2.
+@derive(Copy, Eq)
+pub struct UiPalette {
+    pub is_dark: bool
+    pub title_bg: u32
+    pub ribbon_bg: u32
+    pub ribbon_border: u32
+    pub card_bg: u32
+    pub card_header_bg: u32
+    pub card_border: u32
+    pub pill_bg: u32
+    pub pill_hover: u32
+    pub pill_active: u32
+    pub accent: u32
+    pub accent_bright: u32
+    pub text_primary: u32
+    pub text_secondary: u32
+    pub text_muted: u32
+    pub icon_primary: u32
+    pub icon_accent: u32
+    pub timeline_bg: u32
+    pub tile_bg: u32
+    pub tile_hover: u32
+    pub tile_selected: u32
+    pub input_bg: u32
+    pub modal_scrim: u32
+    pub tooltip_bg: u32
+    pub tooltip_fg: u32
+    pub shadow_alpha: f64
+}
+
+/// Returns the Dark Crimson Studio palette (calm obsidian-oxblood chrome + vivid crimson accents).
+pub fn UiPalette.dark() -> UiPalette {
+    UiPalette {
+        is_dark: true
+        title_bg: 0x160E11FFu32
+        ribbon_bg: 0x1D1418FFu32
+        ribbon_border: 0x35242AFFu32
+        card_bg: 0x1B1215E8u32
+        card_header_bg: 0x22171BEEu32
+        card_border: 0x452D35FFu32
+        pill_bg: 0x22171BE4u32
+        pill_hover: 0x38242BFFu32
+        pill_active: 0x4E1B26FFu32
+        accent: 0xE23244FFu32
+        accent_bright: 0xFF6070FFu32
+        text_primary: 0xF3ECEEFFu32
+        text_secondary: 0xBAA3AAFFu32
+        text_muted: 0x7E676EFFu32
+        icon_primary: 0xDFD0D4FFu32
+        icon_accent: 0xEC3B4EFFu32
+        timeline_bg: 0x160E11F5u32
+        tile_bg: 0x25191DFFu32
+        tile_hover: 0x3A252DFFu32
+        tile_selected: 0x521C28FFu32
+        input_bg: 0x130C0EFFu32
+        modal_scrim: 0x09040698u32
+        tooltip_bg: 0x130B0DF2u32
+        tooltip_fg: 0xF7EFF1FFu32
+        shadow_alpha: 0.42
+    }
+}
+
+/// Returns the Warm Parchment Crimson Light palette.
+pub fn UiPalette.light() -> UiPalette {
+    UiPalette {
+        is_dark: false
+        title_bg: 0xECE4E6FFu32
+        ribbon_bg: 0xF8F2F3FFu32
+        ribbon_border: 0xDCCED2FFu32
+        card_bg: 0xFFFBFCEEu32
+        card_header_bg: 0xF5ECEEF2u32
+        card_border: 0xD8C6CBFFu32
+        pill_bg: 0xFFF9FAECu32
+        pill_hover: 0xEFE1E5FFu32
+        pill_active: 0xF9DDE2FFu32
+        accent: 0xC42234FFu32
+        accent_bright: 0xA81A2AFFu32
+        text_primary: 0x221619FFu32
+        text_secondary: 0x5E494FFFu32
+        text_muted: 0x8F787FFFu32
+        icon_primary: 0x3C2A2FFFu32
+        icon_accent: 0xC82436FFu32
+        timeline_bg: 0xF2EAEBF6u32
+        tile_bg: 0xFFFFFFFFu32
+        tile_hover: 0xF5E7EAFFu32
+        tile_selected: 0xFADAE0FFu32
+        input_bg: 0xFFFFFFFFu32
+        modal_scrim: 0x1A0C1058u32
+        tooltip_bg: 0x231519F2u32
+        tooltip_fg: 0xFFF7F8FFu32
+        shadow_alpha: 0.20
+    }
+}
+
+pub fn UiPalette.for_kind(kind: bc_color.ThemeKind) -> UiPalette {
+    match kind {
+        .Dark => UiPalette.dark()
+        .Light => UiPalette.light()
+    }
+}
+
+/// Extended interactive hit action for BloodCraft Desktop UI v2.
+@derive(Eq)
+pub enum UiV2Action {
+    None
+    Legacy(bc_ui_kit.UiAction)
+    CloseTab(u64)
+    ToggleBrowserCollapse
+    EditParam(str)
+    FocusAssistantInput
+    SetNavTool(i32) // 0 = Orbit, 1 = Pan
+    TimelineJumpStart
+    TimelineStepBack
+    TimelineStepFwd
+    TimelineJumpEnd
+    CycleDisplayMode
+    ToggleGrid
+    CloseModals
+}
+
+/// Interactive hit-test zone with cursor hint and hover tooltip.
+pub struct UiV2Hit {
+    pub rect: bc_ui_kit.Rect
+    pub action: UiV2Action
+    pub cursor: i32
+    pub tooltip: str
+}
+
+/// Result of painting one UI v2 frame (viewport bounds, hit regions, active tooltip & cursor).
+pub struct UiV2Frame {
+    pub viewport_rect: bc_ui_kit.Rect
+    pub hits: Vec<UiV2Hit>
+    pub hovered_tooltip: str
+    pub hovered_rect: bc_ui_kit.Rect
+    pub hovered_cursor: i32
+}
+
+/// Immutable snapshot of all desktop UI state rendered by `paint_desktop_v2`.
+pub struct UiV2State {
+    pub base: bc_ui_kit.CadUiModel
+    pub browser_collapsed: bool
+    pub nav_tool: i32 // 0 = Orbit, 1 = Pan
+    pub show_grid: bool
+    pub show_axes: bool
+    pub palette_sel: u64
+    pub editing_param: Option<str>
+    pub editing_param_buf: str
+    pub assistant_focused: bool
+    pub assistant_input: str
+    pub selected_body_volume_mm3: f64
+    pub selected_body_area_mm2: f64
+    pub selected_body_size: bc_math.Vec3
+    pub selected_body_material: str
+    pub selected_body_tris: u64
+    pub rollback_index: Option<u64>
+}
+
+pub const TITLE_BAR_H: i32 = 38
+pub const RIBBON_TAB_H: i32 = 30
+pub const RIBBON_TOOL_H: i32 = 64
+pub const TOP_CHROME_H: i32 = 132
+pub const TIMELINE_H: i32 = 44
+
+/// Returns the full-bleed 3D viewport rectangle underneath the top bar/ribbon and above timeline.
+pub fn compute_viewport_rect(w: u32, h: u32) -> bc_ui_kit.Rect {
+    let wi = w.to_i32()
+    let hi = h.to_i32()
+    let vp_h = hi - TOP_CHROME_H - TIMELINE_H
+    if wi <= 0 || vp_h <= 0 {
+        return bc_ui_kit.Rect.empty()
+    }
+    bc_ui_kit.Rect.new(0, TOP_CHROME_H, wi, vp_h)
+}
+
+/// Hit-tests `frame` top-most first, falling back to viewport orbit drag.
+pub fn ui_v2_hit_test(frame: UiV2Frame, x: i32, y: i32) -> UiV2Action {
+    let n = frame.hits.len()
+    for ri in 0..n {
+        let idx = n - 1 - ri
+        if frame.hits[idx].rect.contains(x, y) {
+            return frame.hits[idx].action.clone()
+        }
+    }
+    if frame.viewport_rect.contains(x, y) {
+        return .Legacy(.OrbitDrag { dx: 0.0, dy: 0.0 })
+    }
+    .None
+}
+
+/// Returns the top-most hit index at `(x, y)` or `-1` when over empty viewport space.
+pub fn ui_v2_hit_index_at(frame: UiV2Frame, x: i32, y: i32) -> i32 {
+    let n = frame.hits.len()
+    for ri in 0..n {
+        let idx = n - 1 - ri
+        if frame.hits[idx].rect.contains(x, y) {
+            return idx.to_i32()
+        }
+    }
+    -1
+}
+
+/// Returns the appropriate cursor shape (`CURSOR_*`) at `(x, y)`.
+pub fn ui_v2_cursor_at(frame: UiV2Frame, x: i32, y: i32, dragging: bool) -> i32 {
+    if dragging {
+        return CURSOR_GRAB
+    }
+    let n = frame.hits.len()
+    for ri in 0..n {
+        let idx = n - 1 - ri
+        if frame.hits[idx].rect.contains(x, y) {
+            return frame.hits[idx].cursor
+        }
+    }
+    CURSOR_DEFAULT
+}
+
+priv fn draw_txt(
+    g: u64,
+    s: str,
+    x: f64,
+    y: f64,
+    size: f64,
+    bold: bool,
+    mono: bool,
+    align: i32,
+    rgba: u32,
+) needs { Gfx } {
+    if s.is_empty() { return }
+    let bytes: [u8] = s
+    Gfx.text(g, bytes, x, y, size, if bold { 1 } else { 0 }, if mono { 1 } else { 0 }, align, rgba)
+}
+
+priv fn measure_txt(g: u64, s: str, size: f64, bold: bool, mono: bool) -> f64 needs { Gfx } {
+    if s.is_empty() { return 0.0 }
+    let bytes: [u8] = s
+    Gfx.measure_text(g, bytes, size, if bold { 1 } else { 0 }, if mono { 1 } else { 0 })
+}
+
+priv fn icon_for_command(id: str) -> i32 {
+    if id.contains("sketch") { return ICON_SKETCH }
+    if id.contains("box") || id.contains("extrude") { return ICON_BOX }
+    if id.contains("cylinder") || id.contains("revolve") { return ICON_CYLINDER }
+    if id.contains("sphere") { return ICON_SPHERE }
+    if id.contains("hole") { return ICON_HOLE }
+    if id.contains("fillet") { return ICON_FILLET }
+    if id.contains("chamfer") { return ICON_CHAMFER }
+    if id.contains("shell") { return ICON_SHELL }
+    if id.contains("mirror") { return ICON_MIRROR }
+    if id.contains("pattern") { return ICON_PATTERN }
+    if id.contains("param") { return ICON_PARAMS }
+    if id.contains("measure") || id.contains("inspect") { return ICON_MEASURE }
+    if id.contains("plane") { return ICON_PLANE }
+    if id.contains("undo") { return ICON_UNDO }
+    if id.contains("redo") { return ICON_REDO }
+    ICON_BOX
+}
+
+priv fn icon_for_feature_kind(kind: str) -> i32 {
+    let low = bc_catalog.to_ascii_lower(kind)
+    if low.contains("fillet") { return ICON_FILLET }
+    if low.contains("chamfer") { return ICON_CHAMFER }
+    if low.contains("shell") { return ICON_SHELL }
+    if low.contains("hole") { return ICON_HOLE }
+    if low.contains("cyl") || low.contains("rev") { return ICON_CYLINDER }
+    if low.contains("sphere") { return ICON_SPHERE }
+    if low.contains("sketch") { return ICON_SKETCH }
+    if low.contains("mirror") { return ICON_MIRROR }
+    if low.contains("pattern") { return ICON_PATTERN }
+    if low.contains("plane") || low.contains("construct") { return ICON_PLANE }
+    ICON_BOX
+}
+
+priv fn push_hit(
+    mut hits: Vec<UiV2Hit>,
+    rect: bc_ui_kit.Rect,
+    action: UiV2Action,
+    cursor: i32,
+    tooltip: str,
+) {
+    hits.push(UiV2Hit { rect, action: action.clone(), cursor, tooltip: tooltip.clone() })
+}
+
+priv fn blit_viewport_full(
+    mut dst: bc_render.Framebuffer,
+    vp: bc_render.Framebuffer,
+    vp_rect: bc_ui_kit.Rect,
+    pal: UiPalette,
+) {
+    if vp.width == 0u32 || vp.height == 0u32 || vp_rect.w <= 0 || vp_rect.h <= 0 {
+        let bg_r: u8 = if pal.is_dark { 26u8 } else { 238u8 }
+        let bg_g: u8 = if pal.is_dark { 18u8 } else { 230u8 }
+        let bg_b: u8 = if pal.is_dark { 21u8 } else { 232u8 }
+        let total_px = dst.width.to_u64() * dst.height.to_u64()
+        for p in 0..total_px {
+            let o = p * 4
+            dst.rgba[o] = bg_r
+            dst.rgba[o + 1] = bg_g
+            dst.rgba[o + 2] = bg_b
+            dst.rgba[o + 3] = 255u8
+        }
+        return
+    }
+    let dw = dst.width.to_i32()
+    let dh = dst.height.to_i32()
+    let vw = vp.width.to_i32()
+    let vh = vp.height.to_i32()
+
+    // Exact 1:1 fast path when viewport matches vp_rect, otherwise clean nearest/box upscale for drag LOD!
+    if vw == vp_rect.w && vh == vp_rect.h {
+        let row_bytes = vw.to_u64() * 4u64
+        for y in 0..vh {
+            let dy = vp_rect.y + y
+            if dy < 0 || dy >= dh { continue }
+            let src_off = y.to_u64() * row_bytes
+            let dst_off = (dy.to_u64() * dw.to_u64() + vp_rect.x.to_u64()) * 4u64
+            let _ = std.slice.copy_bytes(
+                mut dst.rgba.slice_mut(dst_off, dst_off + row_bytes),
+                vp.rgba.view_range(src_off, src_off + row_bytes),
+            )
+        }
+    } else {
+        for y in 0..vp_rect.h {
+            let dy = vp_rect.y + y
+            if dy < 0 || dy >= dh { continue }
+            let sy = (y * vh) / vp_rect.h
+            let srow = sy.to_u64() * vw.to_u64() * 4u64
+            let drow = dy.to_u64() * dw.to_u64() * 4u64
+            for x in 0..vp_rect.w {
+                let dx = vp_rect.x + x
+                if dx < 0 || dx >= dw { continue }
+                let sx = (x * vw) / vp_rect.w
+                let so = srow + sx.to_u64() * 4u64
+                let doff = drow + dx.to_u64() * 4u64
+                dst.rgba[doff] = vp.rgba[so]
+                dst.rgba[doff + 1] = vp.rgba[so + 1]
+                dst.rgba[doff + 2] = vp.rgba[so + 2]
+                dst.rgba[doff + 3] = 255u8
+            }
+        }
+    }
+}
+
+/// Paints the sleek SolidCraft-style top title + document tab bar (`y = 0..38`).
+priv fn paint_title_bar(
+    g: u64,
+    w: i32,
+    pal: UiPalette,
+    st: UiV2State,
+    mx: i32,
+    my: i32,
+    mut hits: Vec<UiV2Hit>,
+) needs { Gfx } {
+    Gfx.fill_rrect(g, 0.0, 0.0, w.to_f64(), TITLE_BAR_H.to_f64(), 0.0, pal.title_bg)
+    Gfx.line(g, 0.0, TITLE_BAR_H.to_f64() - 0.5, w.to_f64(), TITLE_BAR_H.to_f64() - 0.5, 1.0, pal.ribbon_border)
+
+    // Crimson cube logo + BloodCraft wordmark
+    Gfx.icon(g, ICON_LOGO, 22.0, 19.0, 20.0, pal.icon_primary, pal.icon_accent)
+    draw_txt(g, "BloodCraft", 38.0, 19.0, 14.0, true, false, 0, pal.text_primary)
+
+    // Quick action icons: Home, Save, Undo, Redo
+    let q_icons: [(i32, UiV2Action, str); 4] = [
+        (ICON_HOME, .Legacy(.ClickViewCube("Iso")), "Home Isometric View (1)"),
+        (ICON_SAVE, .Legacy(.RunCommand("file.save")), "Save Design (Ctrl+S)"),
+        (ICON_UNDO, .Legacy(.RunCommand("edit.undo")), "Undo (Ctrl+Z)"),
+        (ICON_REDO, .Legacy(.RunCommand("edit.redo")), "Redo (Ctrl+Y)"),
+    ]
+    let x: i32 = 128
+    for qi in 0..q_icons.len() {
+        let (ico, act, tip) = q_icons[qi]
+        let r = bc_ui_kit.Rect.new(x, 6, 28, 26)
+        if r.contains(mx, my) {
+            Gfx.fill_rrect(g, r.x.to_f64(), r.y.to_f64(), r.w.to_f64(), r.h.to_f64(), 6.0, pal.pill_hover)
+        }
+        Gfx.icon(g, ico, (r.x + 14).to_f64(), 19.0, 15.0, pal.icon_primary, pal.icon_accent)
+        push_hit(mut hits, r, act, CURSOR_POINTER, tip)
+        x += 31
+    }
+
+    // Subtle divider before document tabs
+    x += 6
+    Gfx.line(g, x.to_f64(), 10.0, x.to_f64(), 28.0, 1.0, pal.ribbon_border)
+    x += 10
+
+    // Document Tabs (sleek SolidCraft pills!)
+    let max_tab_x = w - 260
+    for ti in 0..st.base.tabs.len() {
+        let title = st.base.tabs[ti]
+        let tw = measure_txt(g, title, 12.5, ti == st.base.active_tab, false).to_i32() + 36
+        let tab_w = if tw < 96 { 96 } else if tw > 190 { 190 } else { tw }
+        if x + tab_w > max_tab_x { break }
+        let tr = bc_ui_kit.Rect.new(x, 6, tab_w, 26)
+        let active = ti == st.base.active_tab
+        let hov = tr.contains(mx, my)
+        if active {
+            Gfx.fill_rrect(g, tr.x.to_f64(), tr.y.to_f64(), tr.w.to_f64(), tr.h.to_f64(), 6.0, pal.ribbon_bg)
+            Gfx.stroke_rrect(g, tr.x.to_f64(), tr.y.to_f64(), tr.w.to_f64(), tr.h.to_f64(), 6.0, 1.0, pal.card_border)
+        } else if hov {
+            Gfx.fill_rrect(g, tr.x.to_f64(), tr.y.to_f64(), tr.w.to_f64(), tr.h.to_f64(), 6.0, pal.pill_hover)
+        }
+        draw_txt(
+            g, title, (tr.x + 12).to_f64(), 19.0, 12.5, active, false, 0,
+            if active { pal.text_primary } else { pal.text_secondary },
+        )
+        push_hit(mut hits, tr, .Legacy(.SwitchTab(ti)), CURSOR_POINTER, "Document: $title")
+        if active || st.base.tabs.len() > 1 {
+            let cr = bc_ui_kit.Rect.new(tr.x + tr.w - 22, 11, 16, 16)
+            Gfx.icon(g, ICON_CLOSE, (cr.x + 8).to_f64(), 19.0, 9.5, pal.text_muted, pal.accent)
+            if st.base.tabs.len() > 1 {
+                push_hit(mut hits, cr, .CloseTab(ti), CURSOR_POINTER, "Close Tab")
+            }
+        }
+        x += tab_w + 6
+    }
+
+    // '+' New Tab button
+    let plus_r = bc_ui_kit.Rect.new(x, 6, 26, 26)
+    if plus_r.contains(mx, my) {
+        Gfx.fill_rrect(g, plus_r.x.to_f64(), plus_r.y.to_f64(), plus_r.w.to_f64(), plus_r.h.to_f64(), 6.0, pal.pill_hover)
+    }
+    Gfx.icon(g, ICON_PLUS, (plus_r.x + 13).to_f64(), 19.0, 13.0, pal.text_secondary, pal.accent)
+    push_hit(mut hits, plus_r, .Legacy(.NewTab), CURSOR_POINTER, "New Design Tab")
+
+    // Right side toggles: Inspector, AI, Theme, Version badge
+    let rx = w - 12
+    let ver_w = 50
+    Gfx.fill_rrect(g, (rx - ver_w).to_f64(), 9.0, ver_w.to_f64(), 20.0, 5.0, pal.tile_bg)
+    Gfx.stroke_rrect(g, (rx - ver_w).to_f64(), 9.0, ver_w.to_f64(), 20.0, 5.0, 1.0, pal.ribbon_border)
+    draw_txt(g, "v0.71", (rx - ver_w / 2).to_f64(), 19.0, 10.5, false, true, 1, pal.text_muted)
+    rx -= ver_w + 10
+
+    // Theme icon button
+    let th_r = bc_ui_kit.Rect.new(rx - 28, 6, 28, 26)
+    if th_r.contains(mx, my) {
+        Gfx.fill_rrect(g, th_r.x.to_f64(), th_r.y.to_f64(), th_r.w.to_f64(), th_r.h.to_f64(), 6.0, pal.pill_hover)
+    }
+    let th_ico = if pal.is_dark { ICON_SUN } else { ICON_MOON }
+    Gfx.icon(g, th_ico, (th_r.x + 14).to_f64(), 19.0, 15.0, pal.icon_primary, pal.icon_accent)
+    push_hit(mut hits, th_r, .Legacy(.ToggleTheme), CURSOR_POINTER, "Toggle Dark / Light Crimson Theme (T)")
+    rx -= 36
+
+    // AI Assistant pill
+    let ai_r = bc_ui_kit.Rect.new(rx - 52, 6, 52, 26)
+    let ai_on = st.base.show_assistant
+    let ai_bg = if ai_on { pal.pill_active } else if ai_r.contains(mx, my) { pal.pill_hover } else { 0u32 }
+    if (ai_bg & 0xFFu32) > 0u32 {
+        Gfx.fill_rrect(g, ai_r.x.to_f64(), ai_r.y.to_f64(), ai_r.w.to_f64(), ai_r.h.to_f64(), 6.0, ai_bg)
+    }
+    if ai_on {
+        Gfx.stroke_rrect(g, ai_r.x.to_f64(), ai_r.y.to_f64(), ai_r.w.to_f64(), ai_r.h.to_f64(), 6.0, 1.0, pal.accent)
+    }
+    Gfx.icon(g, ICON_AI, (ai_r.x + 15).to_f64(), 19.0, 13.0, pal.icon_primary, pal.icon_accent)
+    draw_txt(g, "AI", (ai_r.x + 28).to_f64(), 19.0, 12.0, ai_on, false, 0, if ai_on { pal.accent_bright } else { pal.text_secondary })
+    push_hit(mut hits, ai_r, .Legacy(.TogglePanel("assistant")), CURSOR_POINTER, "Toggle AI Assistant Panel")
+    rx -= 58
+
+    // Inspector pill
+    let in_r = bc_ui_kit.Rect.new(rx - 84, 6, 84, 26)
+    let in_on = st.base.show_inspector
+    let in_bg = if in_on { pal.pill_active } else if in_r.contains(mx, my) { pal.pill_hover } else { 0u32 }
+    if (in_bg & 0xFFu32) > 0u32 {
+        Gfx.fill_rrect(g, in_r.x.to_f64(), in_r.y.to_f64(), in_r.w.to_f64(), in_r.h.to_f64(), 6.0, in_bg)
+    }
+    if in_on {
+        Gfx.stroke_rrect(g, in_r.x.to_f64(), in_r.y.to_f64(), in_r.w.to_f64(), in_r.h.to_f64(), 6.0, 1.0, pal.accent)
+    }
+    Gfx.icon(g, ICON_INSPECTOR, (in_r.x + 15).to_f64(), 19.0, 14.0, if in_on { pal.accent_bright } else { pal.icon_primary }, pal.icon_accent)
+    draw_txt(g, "Inspect", (in_r.x + 29).to_f64(), 19.0, 12.0, in_on, false, 0, if in_on { pal.accent_bright } else { pal.text_secondary })
+    push_hit(mut hits, in_r, .Legacy(.TogglePanel("inspector")), CURSOR_POINTER, "Toggle Geometry Inspector")
+}
+
+/// Paints the SolidCraft-style grouped dual-tone vector icon ribbon (`y = 38..132`).
+priv fn paint_ribbon(
+    g: u64,
+    w: i32,
+    pal: UiPalette,
+    st: UiV2State,
+    mx: i32,
+    my: i32,
+    mut hits: Vec<UiV2Hit>,
+) needs { Gfx } {
+    Gfx.fill_rrect(g, 0.0, TITLE_BAR_H.to_f64(), w.to_f64(), (RIBBON_TAB_H + RIBBON_TOOL_H).to_f64(), 0.0, pal.ribbon_bg)
+    Gfx.line(g, 0.0, TOP_CHROME_H.to_f64() - 0.5, w.to_f64(), TOP_CHROME_H.to_f64() - 0.5, 1.0, pal.ribbon_border)
+
+    // Left Design Workspace tile (70 px wide, spanning full ribbon height, tactile gradient)
+    let ws_tile = bc_ui_kit.Rect.new(6, TITLE_BAR_H + 5, 70, RIBBON_TAB_H + RIBBON_TOOL_H - 10)
+    let tile_top = if pal.is_dark { 0x352227FFu32 } else { 0xFFFFFFFFu32 }
+    let tile_bot = if pal.is_dark { 0x26181CFFu32 } else { 0xF5EBEDFFu32 }
+    Gfx.fill_grad_v(g, ws_tile.x.to_f64(), ws_tile.y.to_f64(), ws_tile.w.to_f64(), ws_tile.h.to_f64(), 8.0, tile_top, tile_bot)
+    Gfx.stroke_rrect(g, ws_tile.x.to_f64(), ws_tile.y.to_f64(), ws_tile.w.to_f64(), ws_tile.h.to_f64(), 8.0, 1.0, pal.card_border)
+    Gfx.icon(g, ICON_SKETCH, 41.0, (TITLE_BAR_H + 33).to_f64(), 24.0, pal.icon_primary, pal.icon_accent)
+    draw_txt(g, "Design", 41.0, (TITLE_BAR_H + 58).to_f64(), 12.0, true, false, 1, pal.text_primary)
+    draw_txt(g, "Workspace", 41.0, (TITLE_BAR_H + 74).to_f64(), 9.5, false, false, 1, pal.text_muted)
+    push_hit(mut hits, ws_tile, .Legacy(.SelectWorkspace("SOLID")), CURSOR_POINTER, "Design Workspace")
+
+    // Workspace Tab Strip (y = 38..68)
+    let tab_labels: [(str, str); 9] = [
+        ("Model", "SOLID"),
+        ("Sketch", "SKETCH"),
+        ("Surface", "SURFACE"),
+        ("Assemble", "ASSEMBLY"),
+        ("Sheet Metal", "SHEET METAL"),
+        ("Plastic", "PLASTIC"),
+        ("Weldments", "WELDMENT"),
+        ("Drawing", "DRAWING"),
+        ("CAM", "CAM"),
+    ]
+    let tx: i32 = 86
+    let search_x = w - 224
+    for i in 0..tab_labels.len() {
+        let (lbl, ws_id) = tab_labels[i]
+        let active = st.base.active_workspace == ws_id
+        let tw = measure_txt(g, lbl, 12.5, active, false).to_i32() + 20
+        if tx + tw > search_x - 10 { break }
+        let tr = bc_ui_kit.Rect.new(tx, TITLE_BAR_H + 4, tw, 23)
+        let hov = tr.contains(mx, my)
+        if active {
+            Gfx.fill_rrect(g, tr.x.to_f64(), tr.y.to_f64(), tr.w.to_f64(), tr.h.to_f64(), 6.0, pal.pill_active)
+            Gfx.stroke_rrect(g, tr.x.to_f64(), tr.y.to_f64(), tr.w.to_f64(), tr.h.to_f64(), 6.0, 1.0, pal.accent)
+        } else if hov {
+            Gfx.fill_rrect(g, tr.x.to_f64(), tr.y.to_f64(), tr.w.to_f64(), tr.h.to_f64(), 6.0, pal.pill_hover)
+        }
+        draw_txt(
+            g, lbl, (tr.x + tr.w / 2).to_f64(), (TITLE_BAR_H + 15).to_f64(), 12.5, active, false, 1,
+            if active { pal.accent_bright } else { pal.text_secondary },
+        )
+        push_hit(mut hits, tr, .Legacy(.SelectWorkspace(ws_id.clone())), CURSOR_POINTER, "$lbl Workspace")
+        tx += tw + 4
+    }
+
+    // Search Commands pill (top right of ribbon, matching SolidCraft #8!)
+    let sr = bc_ui_kit.Rect.new(search_x, TITLE_BAR_H + 4, 210, 24)
+    Gfx.fill_rrect(g, sr.x.to_f64(), sr.y.to_f64(), sr.w.to_f64(), sr.h.to_f64(), 6.0, pal.input_bg)
+    Gfx.stroke_rrect(
+        g, sr.x.to_f64(), sr.y.to_f64(), sr.w.to_f64(), sr.h.to_f64(), 6.0, 1.0,
+        if sr.contains(mx, my) { pal.accent } else { pal.card_border },
+    )
+    Gfx.icon(g, ICON_SEARCH, (sr.x + 14).to_f64(), (sr.y + 12).to_f64(), 12.0, pal.text_muted, pal.accent)
+    draw_txt(g, "Search commands", (sr.x + 26).to_f64(), (sr.y + 12).to_f64(), 11.5, false, false, 0, pal.text_muted)
+    // Keycap badge 'S'
+    Gfx.fill_rrect(g, (sr.x + sr.w - 44).to_f64(), (sr.y + 4).to_f64(), 38.0, 16.0, 4.0, pal.tile_bg)
+    draw_txt(g, "Ctrl+K", (sr.x + sr.w - 25).to_f64(), (sr.y + 12).to_f64(), 9.5, false, true, 1, pal.text_muted)
+    push_hit(mut hits, sr, .Legacy(.OpenPalette), CURSOR_TEXT, "Search all 1,223 commands (Ctrl+K or S)")
+
+    // Subtle separator between ribbon tabs and tool strip
+    Gfx.line(g, 82.0, (TITLE_BAR_H + RIBBON_TAB_H).to_f64(), w.to_f64(), (TITLE_BAR_H + RIBBON_TAB_H).to_f64(), 1.0, pal.ribbon_border)
+
+    // Tool Strip (y = 68..132) — curated grouped SolidCraft layout in Model workspace
+    let tool_y = TITLE_BAR_H + RIBBON_TAB_H + 3
+    let bx: i32 = 88
+
+    if st.base.active_workspace == "SOLID" {
+        let items: [(str, i32, UiV2Action, str, str); 12] = [
+            ("Sketch", ICON_SKETCH, .Legacy(.RunCommand("sketch.new")), "Create New 2D Sketch", "Sketch"),
+            ("Box", ICON_BOX, .Legacy(.RunCommand("solid.box")), "Create Parametric Box", "Create"),
+            ("Cylinder", ICON_CYLINDER, .Legacy(.RunCommand("solid.cylinder")), "Create Cylinder", "Create"),
+            ("Sphere", ICON_SPHERE, .Legacy(.RunCommand("solid.sphere")), "Create Sphere", "Create"),
+            ("Hole", ICON_HOLE, .Legacy(.RunCommand("solid.hole")), "Drill Standard Hole (M5)", "Create"),
+            ("Fillet", ICON_FILLET, .Legacy(.RunCommand("solid.fillet")), "Rolling-Ball Edge Fillet", "Modify"),
+            ("Chamfer", ICON_CHAMFER, .Legacy(.RunCommand("solid.chamfer")), "Bevel Edge Chamfer", "Modify"),
+            ("Shell", ICON_SHELL, .Legacy(.RunCommand("solid.shell")), "Hollow Thin-Walled Shell", "Modify"),
+            ("Mirror", ICON_MIRROR, .Legacy(.RunCommand("solid.mirror")), "Mirror Body across Plane", "Arrange"),
+            ("Pattern", ICON_PATTERN, .Legacy(.RunCommand("solid.pattern.rectangular")), "Rectangular Pattern", "Arrange"),
+            ("Parameters", ICON_PARAMS, .Legacy(.TogglePanel("parameters")), "Edit Parametric Variables (P)", "Configure"),
+            ("Measure", ICON_MEASURE, .Legacy(.RunCommand("inspect.measure")), "Measure Geometry Properties", "Inspect"),
+        ]
+
+        let grp_start_x = bx
+        let cur_grp: str = items[0].4.clone()
+        for i in 0..items.len() {
+            let lbl = items[i].0
+            let ico = items[i].1
+            let act = items[i].2.clone()
+            let tip = items[i].3
+            let grp = items[i].4
+            if grp != cur_grp {
+                // Draw group footer centered under previous group + crisp vertical divider
+                let grp_cx = (grp_start_x + bx - 6).to_f64() * 0.5
+                draw_txt(g, cur_grp, grp_cx, (TOP_CHROME_H - 9).to_f64(), 10.5, false, false, 1, pal.text_muted)
+                Gfx.line(g, (bx + 2).to_f64(), (tool_y + 4).to_f64(), (bx + 2).to_f64(), (TOP_CHROME_H - 6).to_f64(), 1.0, pal.ribbon_border)
+                bx += 12
+                grp_start_x = bx
+                cur_grp = grp.clone()
+            }
+            let bw = if lbl.len() > 7 { 68 } else { 58 }
+            if bx + bw > w - 12 { break }
+            let br = bc_ui_kit.Rect.new(bx, tool_y, bw, 44)
+            let hov = br.contains(mx, my)
+            let is_active_btn = lbl == "Parameters" && st.base.show_params
+            if is_active_btn {
+                Gfx.fill_rrect(g, br.x.to_f64(), br.y.to_f64(), br.w.to_f64(), br.h.to_f64(), 7.0, pal.pill_active)
+                Gfx.stroke_rrect(g, br.x.to_f64(), br.y.to_f64(), br.w.to_f64(), br.h.to_f64(), 7.0, 1.0, pal.accent)
+            } else if hov {
+                Gfx.fill_rrect(g, br.x.to_f64(), br.y.to_f64(), br.w.to_f64(), br.h.to_f64(), 7.0, pal.pill_hover)
+            }
+            Gfx.icon(g, ico, (br.x + br.w / 2).to_f64(), (br.y + 16).to_f64(), 21.0, pal.icon_primary, pal.icon_accent)
+            draw_txt(
+                g, lbl, (br.x + br.w / 2).to_f64(), (br.y + 36).to_f64(), 11.0, is_active_btn, false, 1,
+                if is_active_btn { pal.accent_bright } else { pal.text_primary },
+            )
+            push_hit(mut hits, br, act, CURSOR_POINTER, tip)
+            bx += bw + 4
+        }
+        // Final group footer
+        let last_cx = (grp_start_x + bx - 4).to_f64() * 0.5
+        draw_txt(g, cur_grp, last_cx, (TOP_CHROME_H - 9).to_f64(), 10.5, false, false, 1, pal.text_muted)
+    } else {
+        // Dynamic workspace commands from bc_catalog
+        for i in 0..st.base.ribbon_commands.len() {
+            let cmd = st.base.ribbon_commands[i]
+            let bw = 76
+            if bx + bw > w - 12 { break }
+            let br = bc_ui_kit.Rect.new(bx, tool_y, bw, 46)
+            if br.contains(mx, my) {
+                Gfx.fill_rrect(g, br.x.to_f64(), br.y.to_f64(), br.w.to_f64(), br.h.to_f64(), 7.0, pal.pill_hover)
+            }
+            let ico = icon_for_command(cmd.id)
+            Gfx.icon(g, ico, (br.x + bw / 2).to_f64(), (br.y + 17).to_f64(), 20.0, pal.icon_primary, pal.icon_accent)
+            let short_lbl = if cmd.label.len() > 10 {
+                let sv: view str = cmd.label[0..9]
+                "${sv}…"
+            } else {
+                cmd.label.clone()
+            }
+            draw_txt(g, short_lbl, (br.x + bw / 2).to_f64(), (br.y + 37).to_f64(), 10.5, false, false, 1, pal.text_primary)
+            push_hit(mut hits, br, .Legacy(.RunCommand(cmd.id.clone())), CURSOR_POINTER, "${cmd.label} (${cmd.id})")
+            bx += bw + 6
+        }
+        draw_txt(g, st.base.active_workspace, 128.0, (TOP_CHROME_H - 9).to_f64(), 10.5, false, false, 0, pal.text_muted)
+    }
+}
+
+/// Paints the floating translucent Browser card (top-left over the 3D viewport, matching SolidCraft #3!).
+priv fn paint_browser_card(
+    g: u64,
+    vp: bc_ui_kit.Rect,
+    pal: UiPalette,
+    st: UiV2State,
+    mx: i32,
+    my: i32,
+    mut hits: Vec<UiV2Hit>,
+) needs { Gfx } {
+    if !st.base.show_browser || vp.w < 420 || vp.h < 180 { return }
+
+    let card_x = 14
+    let card_y = vp.y + 14
+    let card_w = 248
+    let row_h = 28
+    let header_h = 34
+    let max_rows = ((vp.h - 110) / row_h).to_u64()
+    let shown_rows = if st.browser_collapsed {
+        0u64
+    } else if st.base.browser_items.len() > max_rows {
+        max_rows
+    } else {
+        st.base.browser_items.len()
+    }
+    let card_h = if st.browser_collapsed { header_h } else { header_h + shown_rows.to_i32() * row_h + 10 }
+
+    Gfx.shadow_rrect(g, card_x.to_f64(), card_y.to_f64(), card_w.to_f64(), card_h.to_f64(), 10.0, 14.0, pal.shadow_alpha)
+    Gfx.fill_rrect(g, card_x.to_f64(), card_y.to_f64(), card_w.to_f64(), card_h.to_f64(), 10.0, pal.card_bg)
+    Gfx.stroke_rrect(g, card_x.to_f64(), card_y.to_f64(), card_w.to_f64(), card_h.to_f64(), 10.0, 1.0, pal.card_border)
+
+    // Header row (clean SolidCraft body count: "1 body" / "N bodies")
+    let hdr_r = bc_ui_kit.Rect.new(card_x, card_y, card_w, header_h)
+    draw_txt(g, "Browser", (card_x + 14).to_f64(), (card_y + 17).to_f64(), 13.0, true, false, 0, pal.text_primary)
+    let chev = if st.browser_collapsed { ICON_CHEVRON_RIGHT } else { ICON_CHEVRON_DOWN }
+    Gfx.icon(g, chev, (card_x + card_w - 18).to_f64(), (card_y + 17).to_f64(), 12.0, pal.text_muted, pal.accent)
+    let body_count: u64 = 0u64
+    for bi in 0..st.base.browser_items.len() {
+        if st.base.browser_items[bi].id.starts_with("body:") {
+            body_count += 1u64
+        }
+    }
+    let count_lbl = if body_count == 1u64 { "1 body" } else { "$body_count bodies" }
+    draw_txt(g, count_lbl, (card_x + card_w - 32).to_f64(), (card_y + 17).to_f64(), 11.5, false, false, 2, pal.text_muted)
+    push_hit(mut hits, hdr_r, .ToggleBrowserCollapse, CURSOR_POINTER, "Collapse / Expand Browser")
+
+    if st.browser_collapsed { return }
+    Gfx.line(g, (card_x + 10).to_f64(), (card_y + header_h).to_f64(), (card_x + card_w - 10).to_f64(), (card_y + header_h).to_f64(), 1.0, pal.ribbon_border)
+
+    let ry = card_y + header_h + 5
+    for i in 0..shown_rows {
+        let item = st.base.browser_items[i]
+        let row_r = bc_ui_kit.Rect.new(card_x + 6, ry, card_w - 12, row_h - 2)
+        let hov = row_r.contains(mx, my)
+        if item.selected {
+            Gfx.fill_rrect(g, row_r.x.to_f64(), row_r.y.to_f64(), row_r.w.to_f64(), row_r.h.to_f64(), 6.0, pal.pill_active)
+        } else if hov {
+            Gfx.fill_rrect(g, row_r.x.to_f64(), row_r.y.to_f64(), row_r.w.to_f64(), row_r.h.to_f64(), 6.0, pal.pill_hover)
+        }
+
+        let indent = item.depth.to_i32() * 18
+        let ico = match item.kind {
+            "origin" => ICON_ORIGIN
+            "param" => ICON_PARAMS
+            "sketch" => ICON_SKETCH
+            "body" => if item.depth == 0u32 { ICON_FOLDER } else { ICON_BODY }
+            "asm" => ICON_GEAR
+            _ => ICON_FOLDER
+        }
+        let cy = (ry + (row_h - 2) / 2).to_f64()
+        // Subtle disclosure chevron on top-level expandable folders (SolidCraft browser style)
+        if item.depth == 0u32 && (item.id == "bodies_group" || item.id == "sketches_group" || item.id == "origin") {
+            let expanded = item.id == "bodies_group" && body_count > 0u64
+            let c_ico = if expanded { ICON_CHEVRON_DOWN } else { ICON_CHEVRON_RIGHT }
+            Gfx.icon(g, c_ico, (card_x + 15).to_f64(), cy, 9.0, pal.text_muted, pal.accent)
+        }
+        let ico_x = card_x + 30 + indent
+        let txt_col = if item.selected {
+            pal.accent_bright
+        } else if !item.visible {
+            pal.text_muted
+        } else {
+            pal.text_primary
+        }
+        Gfx.icon(g, ico, ico_x.to_f64(), cy, 14.0, if item.selected { pal.accent_bright } else { pal.icon_primary }, pal.icon_accent)
+        draw_txt(g, item.label, (ico_x + 14).to_f64(), cy, 12.5, item.selected || item.depth == 0u32, false, 0, txt_col)
+
+        // Select row hit
+        let sel_r = bc_ui_kit.Rect.new(row_r.x, row_r.y, row_r.w - 28, row_r.h)
+        push_hit(mut hits, sel_r, .Legacy(.SelectBrowserItem(item.id.clone())), CURSOR_POINTER, "Select ${item.label}")
+
+        // Clickable visibility eye on Origin and individual Bodies
+        if item.id == "origin" || item.id.starts_with("body:") {
+            let eye_r = bc_ui_kit.Rect.new(card_x + card_w - 32, ry + 1, 24, row_h - 4)
+            let eye_ico = if item.visible { ICON_EYE_OPEN } else { ICON_EYE_CLOSED }
+            let eye_col = if eye_r.contains(mx, my) { pal.accent_bright } else if item.visible { pal.text_secondary } else { pal.text_muted }
+            Gfx.icon(g, eye_ico, (eye_r.x + 12).to_f64(), cy, 14.0, eye_col, pal.accent)
+            push_hit(mut hits, eye_r, .Legacy(.ToggleBrowserVisibility(item.id.clone())), CURSOR_POINTER, "Toggle Visibility")
+        }
+        ry += row_h
+    }
+}
+
+/// Paints the circular 3D Navigation Axis Gizmo + Home button (top-right over viewport, SolidCraft #5!).
+priv fn paint_axis_gizmo(
+    g: u64,
+    vp: bc_ui_kit.Rect,
+    cam: bc_render.Camera,
+    pal: UiPalette,
+    mx: i32,
+    my: i32,
+    mut hits: Vec<UiV2Hit>,
+) needs { Gfx } {
+    if vp.w < 300 || vp.h < 200 { return }
+
+    let cx = (vp.x + vp.w - 64).to_f64()
+    let cy = (vp.y + 66).to_f64()
+    let orb_r = 44.0
+
+    // Translucent circular gizmo backdrop
+    let orb_bg = if pal.is_dark { 0x1B1215CCu32 } else { 0xFFFBFCD8u32 }
+    Gfx.circle(g, cx, cy, orb_r, orb_bg, pal.card_border, 1.0)
+
+    // Compute camera orthonormal basis (matching bc_render.Camera!)
+    let (sy, cy_a) = std.f64.sin_cos(cam.yaw)
+    let (sp, cp) = std.f64.sin_cos(cam.pitch)
+    let fwd = bc_math.Vec3.new(-cp * cy_a, -cp * sy, -sp).normalize()
+    let world_up = if std.f64.abs(fwd.z) > 0.98 { bc_math.Vec3.unit_y() } else { bc_math.Vec3.unit_z() }
+    let right = fwd.cross(world_up).normalize()
+    let up = right.cross(fwd).normalize()
+
+    // 6 axis endpoints: (dir, label, view_name, color, is_pos)
+    let axes: [(bc_math.Vec3, str, str, u32, bool); 6] = [
+        (bc_math.Vec3.new(1.0, 0.0, 0.0), "X", "Right", 0xEB384CFFu32, true),
+        (bc_math.Vec3.new(-1.0, 0.0, 0.0), "", "Left", 0xEB384C99u32, false),
+        (bc_math.Vec3.new(0.0, 1.0, 0.0), "Y", "Back", 0x34C77BFFu32, true),
+        (bc_math.Vec3.new(0.0, -1.0, 0.0), "", "Front", 0x34C77B99u32, false),
+        (bc_math.Vec3.new(0.0, 0.0, 1.0), "Z", "Top", 0x4E9AFFFFu32, true),
+        (bc_math.Vec3.new(0.0, 0.0, -1.0), "", "Bottom", 0x4E9AFF99u32, false),
+    ]
+
+    // Project and sort back-to-front by camera-space depth (dot with -fwd: closer to camera = larger!)
+    let order: [u64; 6] = [0, 1, 2, 3, 4, 5]
+    let depths: [f64; 6] = [0.0; 6]
+    for i in 0..6u64 {
+        depths[i] = -axes[i].0.dot(fwd)
+    }
+    for i in 1..6u64 {
+        let key_idx = order[i]
+        let key_d = depths[key_idx]
+        let j = i
+        while j > 0 && depths[order[j - 1]] > key_d {
+            order[j] = order[j - 1]
+            j -= 1
+        }
+        order[j] = key_idx
+    }
+
+    let arm_len = 29.0
+    for oi in 0..6u64 {
+        let idx = order[oi]
+        let (dir, lbl, vname, col, is_pos) = axes[idx]
+        let sx = dir.dot(right)
+        let sy_p = -dir.dot(up)
+        let px = cx + sx * arm_len
+        let py = cy + sy_p * arm_len
+
+        if is_pos {
+            Gfx.line(g, cx, cy, px, py, 2.4, col)
+        } else {
+            Gfx.line(g, cx, cy, px, py, 1.2, (col & 0xFFFFFF00u32) | 0x44u32)
+        }
+
+        let cap_r = if is_pos { 10.5 } else { 6.5 }
+        let cap_rect = bc_ui_kit.Rect.new((px - cap_r - 2.0).to_i32(), (py - cap_r - 2.0).to_i32(), ((cap_r + 2.0) * 2.0).to_i32(), ((cap_r + 2.0) * 2.0).to_i32())
+        let hov = cap_rect.contains(mx, my)
+        let draw_r = if hov { cap_r + 1.5 } else { cap_r }
+
+        if is_pos {
+            let stroke = if hov { 0xFFFFFFFFu32 } else { 0u32 }
+            Gfx.circle(g, px, py, draw_r, col, stroke, if hov { 1.5 } else { 0.0 })
+            draw_txt(g, lbl, px, py, 10.5, true, false, 1, 0xFFFFFFFFu32)
+        } else {
+            let fill = if hov { (col & 0xFFFFFF00u32) | 0xCCu32 } else { orb_bg }
+            Gfx.circle(g, px, py, draw_r, fill, col, 1.5)
+        }
+        push_hit(mut hits, cap_rect, .Legacy(.ClickViewCube(vname.clone())), CURSOR_POINTER, "View: $vname")
+    }
+
+    // Center hub dot
+    Gfx.circle(g, cx, cy, 3.0, pal.text_muted, 0u32, 0.0)
+
+    // Floating Home button tucked at top-left shoulder of the gizmo
+    let hx = cx - 38.0
+    let hy = cy - 36.0
+    let hr = bc_ui_kit.Rect.new((hx - 14.0).to_i32(), (hy - 14.0).to_i32(), 28, 28)
+    let h_hov = hr.contains(mx, my)
+    Gfx.circle(g, hx, hy, 13.5, if h_hov { pal.pill_active } else { orb_bg }, if h_hov { pal.accent } else { pal.card_border }, 1.0)
+    Gfx.icon(g, ICON_HOME, hx, hy, 13.0, if h_hov { pal.accent_bright } else { pal.icon_primary }, pal.icon_accent)
+    push_hit(mut hits, hr, .Legacy(.ClickViewCube("Iso")), CURSOR_POINTER, "Home Isometric View (1)")
+}
+
+/// Paints the floating bottom-center Navigation Pill Dock (SolidCraft #6!).
+priv fn paint_nav_dock(
+    g: u64,
+    vp: bc_ui_kit.Rect,
+    pal: UiPalette,
+    st: UiV2State,
+    mx: i32,
+    my: i32,
+    mut hits: Vec<UiV2Hit>,
+) needs { Gfx } {
+    if vp.w < 380 || vp.h < 120 { return }
+
+    let dock_w = 278
+    let dock_h = 38
+    let dx = vp.x + (vp.w - dock_w) / 2
+    let dy = vp.y + vp.h - dock_h - 14
+
+    Gfx.shadow_rrect(g, dx.to_f64(), dy.to_f64(), dock_w.to_f64(), dock_h.to_f64(), 10.0, 12.0, pal.shadow_alpha)
+    Gfx.fill_rrect(g, dx.to_f64(), dy.to_f64(), dock_w.to_f64(), dock_h.to_f64(), 10.0, pal.pill_bg)
+    Gfx.stroke_rrect(g, dx.to_f64(), dy.to_f64(), dock_w.to_f64(), dock_h.to_f64(), 10.0, 1.0, pal.card_border)
+
+    let btns: [(i32, UiV2Action, bool, str); 7] = [
+        (ICON_ORBIT, .SetNavTool(0), st.nav_tool == 0, "Orbit Camera (Left Drag)"),
+        (ICON_PAN, .SetNavTool(1), st.nav_tool == 1, "Pan Camera (Shift/Middle Drag)"),
+        (ICON_FIT, .Legacy(.RunCommand("view.fit")), false, "Fit Model to View (F)"),
+        (ICON_HOME, .Legacy(.ClickViewCube("Iso")), false, "Isometric Home View (1)"),
+        (if st.base.display_mode_label == "Wireframe" { ICON_WIRE } else { ICON_SHADED }, .CycleDisplayMode, st.base.display_mode_label == "Wireframe", "Display Mode: ${st.base.display_mode_label} (W)"),
+        (ICON_GRID, .ToggleGrid, st.show_grid, "Toggle Ground Grid (G)"),
+        (if pal.is_dark { ICON_SUN } else { ICON_MOON }, .Legacy(.ToggleTheme), false, "Switch Theme (T)"),
+    ]
+
+    let bx = dx + 10
+    for i in 0..btns.len() {
+        if i == 2 || i == 4 {
+            Gfx.line(g, (bx + 2).to_f64(), (dy + 9).to_f64(), (bx + 2).to_f64(), (dy + dock_h - 9).to_f64(), 1.0, pal.ribbon_border)
+            bx += 8
+        }
+        let (ico, act, active, tip) = btns[i]
+        let br = bc_ui_kit.Rect.new(bx, dy + 4, 32, 30)
+        let hov = br.contains(mx, my)
+        if active {
+            Gfx.fill_rrect(g, br.x.to_f64(), br.y.to_f64(), br.w.to_f64(), br.h.to_f64(), 6.0, pal.pill_active)
+        } else if hov {
+            Gfx.fill_rrect(g, br.x.to_f64(), br.y.to_f64(), br.w.to_f64(), br.h.to_f64(), 6.0, pal.pill_hover)
+        }
+        Gfx.icon(g, ico, (br.x + 16).to_f64(), (dy + dock_h / 2).to_f64(), 16.0, if active { pal.accent_bright } else { pal.icon_primary }, pal.icon_accent)
+        push_hit(mut hits, br, act, CURSOR_POINTER, tip)
+        bx += 35
+    }
+}
+
+/// Paints the compact bottom History Timeline bar with dual-tone feature icon tiles (SolidCraft #7!).
+priv fn paint_timeline(
+    g: u64,
+    w: i32,
+    h: i32,
+    pal: UiPalette,
+    st: UiV2State,
+    mx: i32,
+    my: i32,
+    mut hits: Vec<UiV2Hit>,
+) needs { Gfx } {
+    let ty = h - TIMELINE_H
+    Gfx.fill_rrect(g, 0.0, ty.to_f64(), w.to_f64(), TIMELINE_H.to_f64(), 0.0, pal.timeline_bg)
+    Gfx.line(g, 0.0, ty.to_f64() + 0.5, w.to_f64(), ty.to_f64() + 0.5, 1.0, pal.ribbon_border)
+
+    let cy = (ty + TIMELINE_H / 2).to_f64()
+    draw_txt(g, "History", 18.0, cy, 12.5, true, false, 0, pal.text_primary)
+
+    // Playback / Rollback step buttons (|<, <, ▶, >, >|)
+    let pb: [(i32, UiV2Action, str); 5] = [
+        (ICON_JUMP_START, .TimelineJumpStart, "Roll Back to Start"),
+        (ICON_STEP_BACK, .TimelineStepBack, "Step Back One Feature"),
+        (ICON_PLAY, .TimelineJumpEnd, "Rebuild Full Timeline"),
+        (ICON_STEP_FWD, .TimelineStepFwd, "Step Forward One Feature"),
+        (ICON_JUMP_END, .TimelineJumpEnd, "Roll Forward to End"),
+    ]
+    let x = 76
+    for i in 0..pb.len() {
+        let (ico, act, tip) = pb[i]
+        let r = bc_ui_kit.Rect.new(x, ty + 8, 26, 28)
+        if r.contains(mx, my) {
+            Gfx.fill_rrect(g, r.x.to_f64(), r.y.to_f64(), r.w.to_f64(), r.h.to_f64(), 5.0, pal.pill_hover)
+        }
+        Gfx.icon(g, ico, (r.x + 13).to_f64(), cy, 13.5, pal.text_primary, pal.accent)
+        push_hit(mut hits, r, act, CURSOR_POINTER, tip)
+        x += 27
+    }
+
+    x += 12
+    // Feature icon tiles (30x30) + crimson vertical rollback scrubber!
+    let max_x = w - 260
+    let scrubber_x = x
+    let scrubber_drawn = false
+
+    for i in 0..st.base.timeline_items.len() {
+        if x + 34 > max_x { break }
+        let feat = st.base.timeline_items[i]
+        if feat.rolled_back && !scrubber_drawn {
+            scrubber_x = x - 2
+            scrubber_drawn = true
+            x += 8
+        }
+
+        let fr = bc_ui_kit.Rect.new(x, ty + 7, 30, 30)
+        let hov = fr.contains(mx, my)
+        let bg = if feat.failed {
+            0x6E1B24FFu32
+        } else if feat.rolled_back || feat.suppressed {
+            pal.title_bg
+        } else if hov {
+            pal.tile_selected
+        } else {
+            pal.tile_bg
+        }
+        let border = if hov { pal.accent } else if feat.rolled_back { pal.ribbon_border } else { pal.card_border }
+        Gfx.fill_rrect(g, fr.x.to_f64(), fr.y.to_f64(), fr.w.to_f64(), fr.h.to_f64(), 6.0, bg)
+        Gfx.stroke_rrect(g, fr.x.to_f64(), fr.y.to_f64(), fr.w.to_f64(), fr.h.to_f64(), 6.0, 1.0, border)
+
+        let ico = icon_for_feature_kind(feat.kind)
+        let pcol = if feat.rolled_back { pal.text_muted } else { pal.icon_primary }
+        let acol = if feat.rolled_back { pal.text_muted } else { pal.icon_accent }
+        Gfx.icon(g, ico, (fr.x + 15).to_f64(), cy, 17.0, pcol, acol)
+        push_hit(mut hits, fr, .Legacy(.SelectTimelineFeature(feat.id)), CURSOR_POINTER, "${feat.label} (${feat.kind})")
+        x += 35
+    }
+
+    if !scrubber_drawn {
+        scrubber_x = x + 3
+    }
+    // Glowing crimson vertical rollback marker with circle handle (SolidCraft signature!)
+    Gfx.line(g, scrubber_x.to_f64(), (ty + 6).to_f64(), scrubber_x.to_f64(), (ty + TIMELINE_H - 10).to_f64(), 2.2, pal.accent)
+    Gfx.circle(g, scrubber_x.to_f64(), (ty + TIMELINE_H - 9).to_f64(), 4.5, pal.timeline_bg, pal.accent, 2.0)
+
+    // Right status & compact telemetry
+    draw_txt(g, st.base.status_right, (w - 16).to_f64(), cy, 11.5, false, true, 2, pal.text_muted)
+    if w > 900 && !st.base.status_left.is_empty() {
+        let sx = if scrubber_x + 28 < w - 520 { scrubber_x + 28 } else { w - 520 }
+        if sx + 220 < w - 210 {
+            draw_txt(g, st.base.status_left, sx.to_f64(), cy, 11.5, false, false, 0, pal.text_secondary)
+        }
+    }
+}
+
+/// Paints optional floating Inspector / AI Assistant card on the right when toggled open.
+priv fn paint_floating_right_cards(
+    g: u64,
+    vp: bc_ui_kit.Rect,
+    pal: UiPalette,
+    st: UiV2State,
+    mx: i32,
+    my: i32,
+    mut hits: Vec<UiV2Hit>,
+) needs { Gfx } {
+    let card_w = 276
+    let card_x = vp.x + vp.w - card_w - 14
+    let cur_y = vp.y + 118 // sits cleanly below the circular 3D Axis Gizmo!
+
+    if st.base.show_inspector && vp.h > 260 {
+        let card_h = 196
+        Gfx.shadow_rrect(g, card_x.to_f64(), cur_y.to_f64(), card_w.to_f64(), card_h.to_f64(), 10.0, 14.0, pal.shadow_alpha)
+        Gfx.fill_rrect(g, card_x.to_f64(), cur_y.to_f64(), card_w.to_f64(), card_h.to_f64(), 10.0, pal.card_bg)
+        Gfx.stroke_rrect(g, card_x.to_f64(), cur_y.to_f64(), card_w.to_f64(), card_h.to_f64(), 10.0, 1.0, pal.card_border)
+
+        draw_txt(g, "Inspector", (card_x + 14).to_f64(), (cur_y + 17).to_f64(), 13.0, true, false, 0, pal.text_primary)
+        let cr = bc_ui_kit.Rect.new(card_x + card_w - 28, cur_y + 5, 22, 22)
+        Gfx.icon(g, ICON_CLOSE, (cr.x + 11).to_f64(), (cur_y + 17).to_f64(), 11.0, pal.text_muted, pal.accent)
+        push_hit(mut hits, cr, .Legacy(.TogglePanel("inspector")), CURSOR_POINTER, "Close Inspector")
+        Gfx.line(g, (card_x + 10).to_f64(), (cur_y + 32).to_f64(), (card_x + card_w - 10).to_f64(), (cur_y + 32).to_f64(), 1.0, pal.ribbon_border)
+
+        draw_txt(g, st.base.selected_summary, (card_x + 14).to_f64(), (cur_y + 50).to_f64(), 12.5, true, false, 0, pal.accent_bright)
+        draw_txt(g, st.selected_body_material, (card_x + 14).to_f64(), (cur_y + 66).to_f64(), 11.0, false, false, 0, pal.text_muted)
+
+        let dim_str = "${std.text.fmt_f64_fixed(st.selected_body_size.x, 1)} × ${std.text.fmt_f64_fixed(st.selected_body_size.y, 1)} × ${std.text.fmt_f64_fixed(st.selected_body_size.z, 1)} mm"
+        let vol_str = "${std.text.fmt_f64_fixed(st.selected_body_volume_mm3, 1)} mm³"
+        let area_str = "${std.text.fmt_f64_fixed(st.selected_body_area_mm2, 1)} mm²"
+        let tri_str = "${st.selected_body_tris}"
+
+        let rows: [(str, str); 4] = [
+            ("Bounds", dim_str),
+            ("Volume", vol_str),
+            ("Area", area_str),
+            ("Triangles", tri_str),
+        ]
+        let ry = cur_y + 92
+        for i in 0..rows.len() {
+            let (k, v) = rows[i]
+            draw_txt(g, k, (card_x + 14).to_f64(), ry.to_f64(), 11.5, false, false, 0, pal.text_secondary)
+            draw_txt(g, v, (card_x + card_w - 14).to_f64(), ry.to_f64(), 11.5, false, true, 2, pal.text_primary)
+            ry += 25
+        }
+        cur_y += card_h + 10
+    }
+
+    if st.base.show_assistant && cur_y + 150 <= vp.y + vp.h - 12 {
+        let avail_h = (vp.y + vp.h - 14) - cur_y
+        let card_h = if avail_h > 192 { 192 } else { avail_h }
+        Gfx.shadow_rrect(g, card_x.to_f64(), cur_y.to_f64(), card_w.to_f64(), card_h.to_f64(), 10.0, 14.0, pal.shadow_alpha)
+        Gfx.fill_rrect(g, card_x.to_f64(), cur_y.to_f64(), card_w.to_f64(), card_h.to_f64(), 10.0, pal.card_bg)
+        Gfx.stroke_rrect(g, card_x.to_f64(), cur_y.to_f64(), card_w.to_f64(), card_h.to_f64(), 10.0, 1.0, pal.card_border)
+
+        Gfx.icon(g, ICON_AI, (card_x + 20).to_f64(), (cur_y + 17).to_f64(), 13.0, pal.icon_primary, pal.icon_accent)
+        draw_txt(g, "AI Assistant", (card_x + 34).to_f64(), (cur_y + 17).to_f64(), 13.0, true, false, 0, pal.text_primary)
+        let cr = bc_ui_kit.Rect.new(card_x + card_w - 28, cur_y + 5, 22, 22)
+        Gfx.icon(g, ICON_CLOSE, (cr.x + 11).to_f64(), (cur_y + 17).to_f64(), 11.0, pal.text_muted, pal.accent)
+        push_hit(mut hits, cr, .Legacy(.TogglePanel("assistant")), CURSOR_POINTER, "Close Assistant")
+        Gfx.line(g, (card_x + 10).to_f64(), (cur_y + 32).to_f64(), (card_x + card_w - 10).to_f64(), (cur_y + 32).to_f64(), 1.0, pal.ribbon_border)
+
+        // Messages
+        let my_msg = cur_y + 49
+        let max_lines = if card_h >= 180 { 4u64 } else { 3u64 }
+        let start = if st.base.assistant_lines.len() > max_lines { st.base.assistant_lines.len() - max_lines } else { 0u64 }
+        for i in start..st.base.assistant_lines.len() {
+            let line = st.base.assistant_lines[i]
+            let clipped = if line.len() > 34 {
+                let sv: view str = line[0..33]
+                "${sv}…"
+            } else {
+                line.clone()
+            }
+            let is_ai = line.starts_with("AI:")
+            draw_txt(g, clipped, (card_x + 14).to_f64(), my_msg.to_f64(), 11.5, false, false, 0, if is_ai { pal.text_primary } else { pal.text_secondary })
+            my_msg += 22
+        }
+
+        // Live command/prompt input box
+        let ir = bc_ui_kit.Rect.new(card_x + 12, cur_y + card_h - 40, card_w - 24, 28)
+        Gfx.fill_rrect(g, ir.x.to_f64(), ir.y.to_f64(), ir.w.to_f64(), ir.h.to_f64(), 6.0, pal.input_bg)
+        Gfx.stroke_rrect(
+            g, ir.x.to_f64(), ir.y.to_f64(), ir.w.to_f64(), ir.h.to_f64(), 6.0, 1.2,
+            if st.assistant_focused { pal.accent } else { pal.card_border },
+        )
+        let prompt_txt = if st.assistant_input.is_empty() {
+            if st.assistant_focused { "|" } else { "Run command or ask AI..." }
+        } else if st.assistant_focused {
+            "${st.assistant_input}|"
+        } else {
+            st.assistant_input.clone()
+        }
+        draw_txt(
+            g, prompt_txt, (ir.x + 10).to_f64(), (ir.y + 15).to_f64(), 11.5, false, !st.assistant_input.is_empty(), 0,
+            if st.assistant_input.is_empty() && !st.assistant_focused { pal.text_muted } else { pal.text_primary },
+        )
+        push_hit(mut hits, ir, .FocusAssistantInput, CURSOR_TEXT, "Type CAD command & press Enter")
+    }
+}
+
+/// Paints the SolidCraft-style centered Parameters Modal (interactive live expression editing!).
+priv fn paint_parameters_modal(
+    g: u64,
+    w: i32,
+    h: i32,
+    pal: UiPalette,
+    st: UiV2State,
+    mx: i32,
+    my: i32,
+    mut hits: Vec<UiV2Hit>,
+) needs { Gfx } {
+    if !st.base.show_params { return }
+
+    // Scrim backdrop
+    Gfx.fill_rrect(g, 0.0, 0.0, w.to_f64(), h.to_f64(), 0.0, pal.modal_scrim)
+    push_hit(mut hits, bc_ui_kit.Rect.new(0, 0, w, h), .CloseModals, CURSOR_DEFAULT, "")
+
+    let mw = if w > 640 { 580 } else { w - 40 }
+    let mh = 136 + (if st.base.params.is_empty() { 1 } else { st.base.params.len().to_i32() }) * 42
+    let mh_clamped = if mh > h - 100 { h - 100 } else { mh }
+    let mx0 = (w - mw) / 2
+    let my0 = (h - mh_clamped) / 2
+
+    Gfx.shadow_rrect(g, mx0.to_f64(), my0.to_f64(), mw.to_f64(), mh_clamped.to_f64(), 12.0, 22.0, pal.shadow_alpha * 1.4)
+    Gfx.fill_rrect(g, mx0.to_f64(), my0.to_f64(), mw.to_f64(), mh_clamped.to_f64(), 12.0, pal.ribbon_bg)
+    Gfx.stroke_rrect(g, mx0.to_f64(), my0.to_f64(), mw.to_f64(), mh_clamped.to_f64(), 12.0, 1.0, pal.card_border)
+    // Eat clicks inside modal body
+    push_hit(mut hits, bc_ui_kit.Rect.new(mx0, my0, mw, mh_clamped), .None, CURSOR_DEFAULT, "")
+
+    // Modal header
+    Gfx.icon(g, ICON_PARAMS, (mx0 + 26).to_f64(), (my0 + 26).to_f64(), 18.0, pal.icon_primary, pal.icon_accent)
+    draw_txt(g, "Parameters", (mx0 + 44).to_f64(), (my0 + 26).to_f64(), 15.0, true, false, 0, pal.text_primary)
+    let cr = bc_ui_kit.Rect.new(mx0 + mw - 38, my0 + 12, 26, 26)
+    if cr.contains(mx, my) {
+        Gfx.fill_rrect(g, cr.x.to_f64(), cr.y.to_f64(), cr.w.to_f64(), cr.h.to_f64(), 6.0, pal.pill_hover)
+    }
+    Gfx.icon(g, ICON_CLOSE, (cr.x + 13).to_f64(), (cr.y + 13).to_f64(), 12.0, pal.text_secondary, pal.accent)
+    push_hit(mut hits, cr, .CloseModals, CURSOR_POINTER, "Close Parameters (Esc)")
+
+    Gfx.line(g, mx0.to_f64(), (my0 + 48).to_f64(), (mx0 + mw).to_f64(), (my0 + 48).to_f64(), 1.0, pal.ribbon_border)
+    draw_txt(g, "Click an expression field to edit live; press Enter to rebuild geometry.", (mx0 + 20).to_f64(), (my0 + 68).to_f64(), 11.5, false, false, 0, pal.text_secondary)
+
+    // Table headers
+    let hy = my0 + 96
+    draw_txt(g, "Name", (mx0 + 22).to_f64(), hy.to_f64(), 11.5, true, false, 0, pal.text_muted)
+    draw_txt(g, "Expression", (mx0 + 170).to_f64(), hy.to_f64(), 11.5, true, false, 0, pal.text_muted)
+    draw_txt(g, "Evaluated", (mx0 + mw - 22).to_f64(), hy.to_f64(), 11.5, true, false, 2, pal.text_muted)
+
+    let ry = my0 + 114
+    if st.base.params.is_empty() {
+        draw_txt(g, "No user parameters defined yet.", (mx0 + 22).to_f64(), (ry + 18).to_f64(), 12.5, false, false, 0, pal.text_muted)
+    } else {
+        for i in 0..st.base.params.len() {
+            let p = st.base.params[i]
+            let is_ed = match st.editing_param {
+                .Some(en) => en == p.name
+                .None => false
+            }
+            draw_txt(g, p.name, (mx0 + 22).to_f64(), (ry + 17).to_f64(), 13.0, true, true, 0, pal.text_primary)
+
+            // Interactive expression box
+            let er = bc_ui_kit.Rect.new(mx0 + 166, ry + 2, 230, 30)
+            Gfx.fill_rrect(g, er.x.to_f64(), er.y.to_f64(), er.w.to_f64(), er.h.to_f64(), 6.0, pal.input_bg)
+            Gfx.stroke_rrect(
+                g, er.x.to_f64(), er.y.to_f64(), er.w.to_f64(), er.h.to_f64(), 6.0, if is_ed { 1.6 } else { 1.0 },
+                if is_ed { pal.accent } else if er.contains(mx, my) { pal.text_muted } else { pal.card_border },
+            )
+            let show_expr = if is_ed { "${st.editing_param_buf}|" } else { p.expr.clone() }
+            draw_txt(g, show_expr, (er.x + 10).to_f64(), (ry + 17).to_f64(), 12.5, false, true, 0, pal.text_primary)
+            push_hit(mut hits, er, .EditParam(p.name.clone()), CURSOR_TEXT, "Edit ${p.name} expression")
+
+            draw_txt(g, p.value_text, (mx0 + mw - 22).to_f64(), (ry + 17).to_f64(), 12.5, true, true, 2, pal.accent_bright)
+            ry += 42
+        }
+    }
+}
+
+/// Paints the centered Spotlight Command Palette searching all 1,223 BloodCraft commands.
+priv fn paint_command_palette(
+    g: u64,
+    w: i32,
+    h: i32,
+    pal: UiPalette,
+    st: UiV2State,
+    mx: i32,
+    my: i32,
+    mut hits: Vec<UiV2Hit>,
+) needs { Gfx } {
+    if !st.base.palette_open { return }
+
+    Gfx.fill_rrect(g, 0.0, 0.0, w.to_f64(), h.to_f64(), 0.0, pal.modal_scrim)
+    push_hit(mut hits, bc_ui_kit.Rect.new(0, 0, w, h), .Legacy(.ClosePalette), CURSOR_DEFAULT, "")
+
+    let pw = if w > 620 { 560 } else { w - 32 }
+    let hits_n = if st.base.palette_hits.len() > 8u64 { 8u64 } else { st.base.palette_hits.len() }
+    let ph = 58 + (if hits_n == 0u64 { 1 } else { hits_n.to_i32() }) * 38 + 12
+    let px = (w - pw) / 2
+    let py = 86
+
+    Gfx.shadow_rrect(g, px.to_f64(), py.to_f64(), pw.to_f64(), ph.to_f64(), 12.0, 24.0, pal.shadow_alpha * 1.5)
+    Gfx.fill_rrect(g, px.to_f64(), py.to_f64(), pw.to_f64(), ph.to_f64(), 12.0, pal.ribbon_bg)
+    Gfx.stroke_rrect(g, px.to_f64(), py.to_f64(), pw.to_f64(), ph.to_f64(), 12.0, 1.2, pal.accent)
+    push_hit(mut hits, bc_ui_kit.Rect.new(px, py, pw, ph), .None, CURSOR_DEFAULT, "")
+
+    // Query input row
+    Gfx.icon(g, ICON_SEARCH, (px + 24).to_f64(), (py + 28).to_f64(), 16.0, pal.accent_bright, pal.accent)
+    let qtxt = if st.base.palette_query.is_empty() {
+        "Type a command across 1,223 CAD actions..."
+    } else {
+        "${st.base.palette_query}|"
+    }
+    draw_txt(
+        g, qtxt, (px + 44).to_f64(), (py + 28).to_f64(), 14.0, false, !st.base.palette_query.is_empty(), 0,
+        if st.base.palette_query.is_empty() { pal.text_muted } else { pal.text_primary },
+    )
+    Gfx.fill_rrect(g, (px + pw - 50).to_f64(), (py + 18).to_f64(), 36.0, 20.0, 4.0, pal.tile_bg)
+    draw_txt(g, "ESC", (px + pw - 32).to_f64(), (py + 28).to_f64(), 10.0, true, true, 1, pal.text_muted)
+
+    Gfx.line(g, px.to_f64(), (py + 54).to_f64(), (px + pw).to_f64(), (py + 54).to_f64(), 1.0, pal.ribbon_border)
+
+    let ry = py + 62
+    if hits_n == 0u64 {
+        draw_txt(g, "No matching commands.", (px + 22).to_f64(), (ry + 16).to_f64(), 12.5, false, false, 0, pal.text_muted)
+    } else {
+        for i in 0..hits_n {
+            let cmd = st.base.palette_hits[i]
+            let rr = bc_ui_kit.Rect.new(px + 8, ry, pw - 16, 34)
+            let selected = i == st.palette_sel || rr.contains(mx, my)
+            if selected {
+                Gfx.fill_rrect(g, rr.x.to_f64(), rr.y.to_f64(), rr.w.to_f64(), rr.h.to_f64(), 7.0, pal.pill_active)
+            }
+            let ico = icon_for_command(cmd.id)
+            Gfx.icon(g, ico, (rr.x + 18).to_f64(), (rr.y + 17).to_f64(), 15.0, if selected { pal.accent_bright } else { pal.icon_primary }, pal.icon_accent)
+            draw_txt(g, cmd.label, (rr.x + 36).to_f64(), (rr.y + 17).to_f64(), 13.0, selected, false, 0, pal.text_primary)
+            draw_txt(g, cmd.id, (rr.x + rr.w - 12).to_f64(), (rr.y + 17).to_f64(), 11.5, false, true, 2, if selected { pal.accent_bright } else { pal.text_muted })
+            push_hit(mut hits, rr, .Legacy(.RunCommand(cmd.id.clone())), CURSOR_POINTER, "Execute ${cmd.id}")
+            ry += 38
+        }
+    }
+}
+
+/// Paints a sleek floating hover tooltip near the hovered widget.
+priv fn paint_tooltip(
+    g: u64,
+    w: i32,
+    h: i32,
+    pal: UiPalette,
+    tip: str,
+    anchor: bc_ui_kit.Rect,
+) needs { Gfx } {
+    if tip.is_empty() || anchor.is_empty() { return }
+    let tw = measure_txt(g, tip, 11.5, false, false).to_i32() + 20
+    let th = 26
+    let tx = anchor.x + (anchor.w - tw) / 2
+    if tx < 8 { tx = 8 }
+    if tx + tw > w - 8 { tx = w - tw - 8 }
+    let ty = if anchor.y > h / 2 { anchor.y - th - 8 } else { anchor.y + anchor.h + 8 }
+    if ty < 8 { ty = 8 }
+    if ty + th > h - 8 { ty = h - th - 8 }
+
+    Gfx.shadow_rrect(g, tx.to_f64(), ty.to_f64(), tw.to_f64(), th.to_f64(), 6.0, 8.0, pal.shadow_alpha)
+    Gfx.fill_rrect(g, tx.to_f64(), ty.to_f64(), tw.to_f64(), th.to_f64(), 6.0, pal.tooltip_bg)
+    Gfx.stroke_rrect(g, tx.to_f64(), ty.to_f64(), tw.to_f64(), th.to_f64(), 6.0, 1.0, pal.card_border)
+    draw_txt(g, tip, (tx + tw / 2).to_f64(), (ty + th / 2).to_f64(), 11.5, false, false, 1, pal.tooltip_fg)
+}
+
+/// Composites the 3D viewport and paints the complete SolidCraft-grade Cairo vector IDE.
+pub fn paint_desktop_v2(
+    mut fb: bc_render.Framebuffer,
+    viewport_fb: bc_render.Framebuffer,
+    cam: bc_render.Camera,
+    st: UiV2State,
+    mouse_x: i32,
+    mouse_y: i32,
+) -> UiV2Frame needs { Gfx } {
+    let pal = UiPalette.for_kind(st.base.theme_kind)
+    let w = fb.width.to_i32()
+    let h = fb.height.to_i32()
+    let vp_rect = compute_viewport_rect(fb.width, fb.height)
+
+    // 1. Blit full-bleed 3D viewport directly into framebuffer
+    blit_viewport_full(mut fb, viewport_fb, vp_rect, pal)
+
+    let hits: Vec<UiV2Hit> = Vec.with_capacity<UiV2Hit>(64)
+
+    // 2. Open Cairo vector surface over the viewport pixels
+    let g = Gfx.begin(mut fb.rgba.slice_mut(0, fb.rgba.len()), w, h)
+    if g != 0u64 {
+        paint_title_bar(g, w, pal, st, mouse_x, mouse_y, mut hits)
+        paint_ribbon(g, w, pal, st, mouse_x, mouse_y, mut hits)
+        paint_browser_card(g, vp_rect, pal, st, mouse_x, mouse_y, mut hits)
+        paint_axis_gizmo(g, vp_rect, cam, pal, mouse_x, mouse_y, mut hits)
+        paint_nav_dock(g, vp_rect, pal, st, mouse_x, mouse_y, mut hits)
+        paint_timeline(g, w, h, pal, st, mouse_x, mouse_y, mut hits)
+        paint_floating_right_cards(g, vp_rect, pal, st, mouse_x, mouse_y, mut hits)
+        paint_parameters_modal(g, w, h, pal, st, mouse_x, mouse_y, mut hits)
+        paint_command_palette(g, w, h, pal, st, mouse_x, mouse_y, mut hits)
+
+        // Resolve top-most hovered hit for tooltip + cursor
+        let hovered_tip = ""
+        let hovered_rect = bc_ui_kit.Rect.empty()
+        let hovered_cursor = CURSOR_DEFAULT
+        let n = hits.len()
+        for ri in 0..n {
+            let idx = n - 1 - ri
+            if hits[idx].rect.contains(mouse_x, mouse_y) {
+                hovered_tip = hits[idx].tooltip.clone()
+                hovered_rect = hits[idx].rect
+                hovered_cursor = hits[idx].cursor
+                break
+            }
+        }
+        if !hovered_tip.is_empty() && !st.base.palette_open {
+            paint_tooltip(g, w, h, pal, hovered_tip, hovered_rect)
+        }
+        Gfx.end(g)
+
+        return UiV2Frame {
+            viewport_rect: vp_rect
+            hits: move hits
+            hovered_tooltip: hovered_tip
+            hovered_rect
+            hovered_cursor
+        }
+    }
+
+    UiV2Frame {
+        viewport_rect: vp_rect
+        hits: move hits
+        hovered_tooltip: ""
+        hovered_rect: bc_ui_kit.Rect.empty()
+        hovered_cursor: CURSOR_DEFAULT
+    }
+}

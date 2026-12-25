@@ -13,12 +13,12 @@ Package {
         Dep { name: "bc_engine", source: .Path { path: "../../pkg/bc_engine" }, caps: [.Fs] }
     ]
     ffi: .Some { value: Ffi {
-        symbols: ["bc_win_*"]
+        symbols: ["bc_win_*", "bc_gfx_*"]
         linux: Link {
-            c_sources: ["native_x11.c", "xdg-shell-client-protocol.c"]
+            c_sources: ["native_x11.c", "native_cairo.c", "xdg-shell-client-protocol.c"]
             include_dirs: ["."]
             c_flags: ["-std=c11", "-O2", "-Wall", "-Wextra"]
-            libs: ["wayland-client", "xkbcommon", "X11"]
+            libs: ["cairo", "wayland-cursor", "wayland-client", "xkbcommon", "X11", "m"]
         }
     } }
 }

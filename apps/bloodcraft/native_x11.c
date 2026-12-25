@@ -6,6 +6,7 @@
 
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
+#include <X11/cursorfont.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/input-event-codes.h>
@@ -18,6 +19,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <wayland-client.h>
+#include <wayland-cursor.h>
 #include <xkbcommon/xkbcommon.h>
 
 #include "xdg-shell-client-protocol.h"
@@ -101,6 +103,11 @@ typedef struct BcWindow {
     struct xkb_context *xkb_ctx;
     struct xkb_keymap *xkb_keymap;
     struct xkb_state *xkb_state;
+    struct wl_cursor_theme *wl_cur_theme;
+    struct wl_surface *wl_cur_surf;
+    uint32_t ptr_enter_serial;
+    int32_t cur_cursor_kind;
+    Cursor x_cursors[4];
     BcWlBuffer wl_bufs[2];
     int wl_configured;
     int32_t wl_pending_w;
@@ -302,6 +309,38 @@ static const struct xdg_toplevel_listener bc_xdg_top_listener = {
     .wm_capabilities = bc_xdg_top_wm_caps,
 };
 
+static void bc_wl_apply_cursor(BcWindow *ctx, int32_t kind) {
+    if (ctx->wl_ptr == NULL || ctx->wl_cur_theme == NULL || ctx->wl_cur_surf == NULL || ctx->ptr_enter_serial == 0u) {
+        return;
+    }
+    const char *names[4][3] = {
+        { "left_ptr", "default", "arrow" },
+        { "hand2", "pointer", "hand1" },
+        { "grabbing", "fleur", "closedhand" },
+        { "xterm", "text", "ibeam" },
+    };
+    int k = (kind >= 0 && kind < 4) ? kind : 0;
+    struct wl_cursor *cur = NULL;
+    for (int i = 0; i < 3 && cur == NULL; ++i) {
+        cur = wl_cursor_theme_get_cursor(ctx->wl_cur_theme, names[k][i]);
+    }
+    if (cur == NULL || cur->image_count == 0u) {
+        return;
+    }
+    struct wl_cursor_image *img = cur->images[0];
+    struct wl_buffer *buf = wl_cursor_image_get_buffer(img);
+    if (buf == NULL) {
+        return;
+    }
+    wl_pointer_set_cursor(
+        ctx->wl_ptr, ctx->ptr_enter_serial, ctx->wl_cur_surf,
+        (int32_t)img->hotspot_x, (int32_t)img->hotspot_y
+    );
+    wl_surface_attach(ctx->wl_cur_surf, buf, 0, 0);
+    wl_surface_damage_buffer(ctx->wl_cur_surf, 0, 0, (int32_t)img->width, (int32_t)img->height);
+    wl_surface_commit(ctx->wl_cur_surf);
+}
+
 // Pointer callbacks
 static void bc_ptr_enter(
     void *data,
@@ -312,11 +351,12 @@ static void bc_ptr_enter(
     wl_fixed_t sy
 ) {
     (void)ptr;
-    (void)serial;
     (void)surf;
     BcWindow *ctx = (BcWindow *)data;
+    ctx->ptr_enter_serial = serial;
     ctx->ptr_x = wl_fixed_to_int(sx);
     ctx->ptr_y = wl_fixed_to_int(sy);
+    bc_wl_apply_cursor(ctx, ctx->cur_cursor_kind);
 }
 
 static void bc_ptr_leave(void *data, struct wl_pointer *ptr, uint32_t serial, struct wl_surface *surf) {
@@ -554,6 +594,8 @@ static const struct wl_registry_listener bc_reg_listener = {
 static void bc_wl_destroy(BcWindow *ctx) {
     bc_wl_buf_destroy(&ctx->wl_bufs[0]);
     bc_wl_buf_destroy(&ctx->wl_bufs[1]);
+    if (ctx->wl_cur_surf != NULL) { wl_surface_destroy(ctx->wl_cur_surf); }
+    if (ctx->wl_cur_theme != NULL) { wl_cursor_theme_destroy(ctx->wl_cur_theme); }
     if (ctx->xkb_state != NULL) { xkb_state_unref(ctx->xkb_state); }
     if (ctx->xkb_keymap != NULL) { xkb_keymap_unref(ctx->xkb_keymap); }
     if (ctx->xkb_ctx != NULL) { xkb_context_unref(ctx->xkb_ctx); }
@@ -599,6 +641,13 @@ static BcWindow *bc_wl_open(int32_t w, int32_t h, const char *title) {
 
     // Second roundtrip completes seat capability binding
     wl_display_roundtrip(dpy);
+
+    // Load native Wayland cursor theme cleanly (default size 24)
+    ctx->wl_cur_theme = wl_cursor_theme_load(NULL, 24, ctx->wl_shm);
+    if (ctx->wl_cur_theme != NULL) {
+        ctx->wl_cur_surf = wl_compositor_create_surface(ctx->wl_comp);
+    }
+    ctx->cur_cursor_kind = 0;
 
     ctx->wl_surf = wl_compositor_create_surface(ctx->wl_comp);
     ctx->xdg_surf = xdg_wm_base_get_xdg_surface(ctx->xdg_base, ctx->wl_surf);
@@ -986,5 +1035,82 @@ void bc_win_sleep_ms(int32_t ms) {
     ts.tv_nsec = (long)(ms % 1000) * 1000000L;
     while (nanosleep(&ts, &ts) == -1 && errno == EINTR) {
         // Retry remaining sleep interval if interrupted by a signal.
+    }
+}
+
+void bc_win_wait_event(uint64_t handle, int32_t timeout_ms) {
+    if (timeout_ms <= 0) {
+        return;
+    }
+    if (handle == 0u) {
+        bc_win_sleep_ms(timeout_ms);
+        return;
+    }
+    BcWindow *ctx = (BcWindow *)(uintptr_t)handle;
+    if (ctx->backend == BC_BACKEND_WAYLAND && ctx->wl_dpy != NULL) {
+        if (ctx->ev_count > 0) {
+            return;
+        }
+        wl_display_dispatch_pending(ctx->wl_dpy);
+        if (ctx->ev_count > 0) {
+            return;
+        }
+        if (wl_display_prepare_read(ctx->wl_dpy) == 0) {
+            wl_display_flush(ctx->wl_dpy);
+            struct pollfd pfd;
+            pfd.fd = wl_display_get_fd(ctx->wl_dpy);
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            int pr = poll(&pfd, 1, timeout_ms);
+            if (pr > 0 && (pfd.revents & POLLIN) != 0) {
+                if (wl_display_read_events(ctx->wl_dpy) == 0) {
+                    wl_display_dispatch_pending(ctx->wl_dpy);
+                } else {
+                    bc_ev_push(ctx, BC_EV_CLOSE, 0, 0, 0);
+                }
+            } else {
+                wl_display_cancel_read(ctx->wl_dpy);
+            }
+        } else {
+            wl_display_dispatch_pending(ctx->wl_dpy);
+        }
+        return;
+    }
+    if (ctx->backend == BC_BACKEND_X11 && ctx->x_dpy != NULL) {
+        if (XPending(ctx->x_dpy) > 0) {
+            return;
+        }
+        struct pollfd pfd;
+        pfd.fd = ConnectionNumber(ctx->x_dpy);
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        (void)poll(&pfd, 1, timeout_ms);
+        return;
+    }
+    bc_win_sleep_ms(timeout_ms);
+}
+
+void bc_win_set_cursor(uint64_t handle, int32_t cursor_kind) {
+    if (handle == 0u) {
+        return;
+    }
+    BcWindow *ctx = (BcWindow *)(uintptr_t)handle;
+    int32_t k = (cursor_kind >= 0 && cursor_kind < 4) ? cursor_kind : 0;
+    if (k == ctx->cur_cursor_kind) {
+        return;
+    }
+    ctx->cur_cursor_kind = k;
+    if (ctx->backend == BC_BACKEND_WAYLAND) {
+        bc_wl_apply_cursor(ctx, k);
+        if (ctx->wl_dpy != NULL) {
+            wl_display_flush(ctx->wl_dpy);
+        }
+    } else if (ctx->backend == BC_BACKEND_X11 && ctx->x_dpy != NULL && ctx->x_win != 0) {
+        unsigned int shapes[4] = { XC_left_ptr, XC_hand2, XC_fleur, XC_xterm };
+        if (ctx->x_cursors[k] == 0) {
+            ctx->x_cursors[k] = XCreateFontCursor(ctx->x_dpy, shapes[k]);
+        }
+        XDefineCursor(ctx->x_dpy, ctx->x_win, ctx->x_cursors[k]);
+        XFlush(ctx->x_dpy);
     }
 }

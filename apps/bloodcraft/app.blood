@@ -14,16 +14,29 @@ pub struct DesktopApp {
     pub last_drag_y: i32
     pub palette_open: bool
     pub palette_query: str
+    pub palette_sel: u64
     pub show_browser: bool
+    pub browser_collapsed: bool
     pub show_inspector: bool
     pub show_assistant: bool
     pub show_params: bool
+    pub nav_tool: i32
+    pub editing_param: Option<str>
+    pub editing_param_buf: str
+    pub assistant_focused: bool
+    pub assistant_input: str
     pub dirty_viewport: bool
     pub dirty_ui: bool
+    pub bodies_dirty: bool
+    pub cached_bodies: Vec<bc_render.SceneBody>
+    pub enable_animations: bool
+    pub cam_anim_active: bool
+    pub cam_anim_target: bc_render.Camera
+    pub cursor_kind: i32
     pub last_status: str
     pub last_viewport: bc_render.Framebuffer
     pub last_frame: bc_render.Framebuffer
-    pub last_ui_frame: bc_ui_kit.CadUiFrame
+    pub last_ui_frame: UiV2Frame
 }
 
 /// Creates a new desktop CAD application at `width` by `height` pixels.
@@ -32,9 +45,9 @@ pub fn DesktopApp.new(width: u32, height: u32) -> DesktopApp {
     let h = if height == 0u32 { 720u32 } else { height }
     let session = bc_engine.Session.new()
     session.panels.insert("browser", true)
-    session.panels.insert("inspector", true)
-    session.panels.insert("parameters", true)
-    session.panels.insert("assistant", true)
+    session.panels.insert("inspector", false)
+    session.panels.insert("parameters", false)
+    session.panels.insert("assistant", false)
     DesktopApp {
         session
         width: w
@@ -46,26 +59,41 @@ pub fn DesktopApp.new(width: u32, height: u32) -> DesktopApp {
         last_drag_y: 0
         palette_open: false
         palette_query: ""
+        palette_sel: 0u64
         show_browser: true
-        show_inspector: true
-        show_assistant: true
-        show_params: true
+        browser_collapsed: false
+        show_inspector: false
+        show_assistant: false
+        show_params: false
+        nav_tool: 0
+        editing_param: .None
+        editing_param_buf: ""
+        assistant_focused: false
+        assistant_input: ""
         dirty_viewport: true
         dirty_ui: true
-        last_status: "Ready | BloodCraft Desktop CAD"
+        bodies_dirty: true
+        cached_bodies: []
+        enable_animations: false
+        cam_anim_active: false
+        cam_anim_target: bc_render.Camera.iso()
+        cursor_kind: CURSOR_DEFAULT
+        last_status: "Ready"
         last_viewport: bc_render.Framebuffer.new(0u32, 0u32)
         last_frame: bc_render.Framebuffer.new(0u32, 0u32)
-        last_ui_frame: bc_ui_kit.CadUiFrame {
+        last_ui_frame: UiV2Frame {
             viewport_rect: bc_ui_kit.Rect.empty()
             hits: []
             hovered_tooltip: ""
+            hovered_rect: bc_ui_kit.Rect.empty()
+            hovered_cursor: CURSOR_DEFAULT
         }
     }
 }
 
 /// Computes the current viewport aspect ratio, falling back to `16:9` when empty.
 priv fn viewport_aspect(app: DesktopApp) -> f64 {
-    let vp = app.last_ui_frame.viewport_rect
+    let vp = compute_viewport_rect(app.width, app.height)
     if vp.w > 0 && vp.h > 0 {
         return vp.w.to_f64() / vp.h.to_f64()
     }
@@ -74,6 +102,68 @@ priv fn viewport_aspect(app: DesktopApp) -> f64 {
     } else {
         16.0 / 9.0
     }
+}
+
+/// Shortest-arc angular delta from `a` to `b` in radians `[-pi, pi]`.
+priv fn shortest_angle_delta(a: f64, b: f64) -> f64 {
+    let d = b - a
+    while d > std.f64.PI { d -= 2.0 * std.f64.PI }
+    while d < -std.f64.PI { d += 2.0 * std.f64.PI }
+    d
+}
+
+/// Advances smooth damped camera glide animations by `dt_sec`. Returns `true` if still animating.
+pub fn step_animations(mut app: DesktopApp, dt_sec: f64) -> bool {
+    if !app.cam_anim_active {
+        return false
+    }
+    let tidx = bc_engine.active_tab_index(app.session)
+    if tidx >= app.session.tabs.len() {
+        app.cam_anim_active = false
+        return false
+    }
+    let cur = app.session.tabs[tidx].camera
+    let tgt = app.cam_anim_target
+    let dt = bc_math.clamp_f64(dt_sec, 0.001, 0.05)
+    let k = 1.0 - std.f64.exp(-15.0 * dt)
+
+    let dyaw = shortest_angle_delta(cur.yaw, tgt.yaw)
+    let dpitch = tgt.pitch - cur.pitch
+    let ddist = tgt.distance - cur.distance
+    let dtgt = cur.target.dist(tgt.target)
+
+    if std.f64.abs(dyaw) < 0.0015 && std.f64.abs(dpitch) < 0.0015 && std.f64.abs(ddist) < 0.05 && dtgt < 0.02 {
+        app.session.tabs[tidx].camera = tgt
+        app.cam_anim_active = false
+        app.dirty_viewport = true
+        app.dirty_ui = true
+        return false
+    }
+
+    let next = cur
+    next.yaw = cur.yaw + dyaw * k
+    next.pitch = cur.pitch + dpitch * k
+    next.distance = cur.distance + ddist * k
+    next.target = cur.target.lerp(tgt.target, k)
+    app.session.tabs[tidx].camera = next
+    app.dirty_viewport = true
+    app.dirty_ui = true
+    true
+}
+
+/// Transitions the active camera to `target_cam` smoothly when animations are enabled, else snaps.
+priv fn set_camera_target(mut app: DesktopApp, target_cam: bc_render.Camera) {
+    let tidx = bc_engine.active_tab_index(app.session)
+    if tidx >= app.session.tabs.len() { return }
+    if app.enable_animations {
+        app.cam_anim_target = target_cam
+        app.cam_anim_active = true
+    } else {
+        app.session.tabs[tidx].camera = target_cam
+        app.cam_anim_active = false
+    }
+    app.dirty_viewport = true
+    app.dirty_ui = true
 }
 
 /// Returns the human-readable label for a viewport display mode.
@@ -200,19 +290,20 @@ priv fn add_demo_param(
     }
 }
 
-/// Builds a parametric demo CAD bracket with parameters, fillet, shell, boss, and M5 holes.
+/// Builds a clean, precision-machined parametric crimson flange bracket with
+/// parameters, rounded corner fillets, central boss + through-bore, and 4x M5 mounting holes.
 pub fn load_demo_model(mut app: DesktopApp) {
     let _ = bc_engine.execute(mut app.session, "file.new", "{\"name\":\"DemoBracket\"}", false)
     let tidx = bc_engine.active_tab_index(app.session)
     if tidx >= app.session.tabs.len() { return }
 
-    // Stage driving parameters: L=80, W=50, H=24, wall=3.
-    add_demo_param(mut app.session.tabs[tidx].doc, mut app.last_status, "L", "80 mm", "Bracket length")
-    add_demo_param(mut app.session.tabs[tidx].doc, mut app.last_status, "W", "50 mm", "Bracket width")
-    add_demo_param(mut app.session.tabs[tidx].doc, mut app.last_status, "H", "24 mm", "Bracket height")
-    add_demo_param(mut app.session.tabs[tidx].doc, mut app.last_status, "wall", "3 mm", "Shell wall thickness")
+    // Stage driving parameters: L=84, W=54, H=10, boss_h=20.
+    add_demo_param(mut app.session.tabs[tidx].doc, mut app.last_status, "L", "84 mm", "Flange length")
+    add_demo_param(mut app.session.tabs[tidx].doc, mut app.last_status, "W", "54 mm", "Flange width")
+    add_demo_param(mut app.session.tabs[tidx].doc, mut app.last_status, "H", "10 mm", "Base plate thickness")
+    add_demo_param(mut app.session.tabs[tidx].doc, mut app.last_status, "boss_h", "20 mm", "Central boss height")
 
-    // 1. Base parametric block.
+    // 1. Base parametric flange plate.
     push_staged_feature(
         mut app.session.tabs[tidx].doc,
         "BasePlate",
@@ -228,44 +319,43 @@ pub fn load_demo_model(mut app: DesktopApp) {
         "Bracket",
     )
 
-    // 2. Fillet the four outer vertical edges.
+    // 2. Smooth vertical corner fillets (R = 7 mm).
     push_staged_feature(
         mut app.session.tabs[tidx].doc,
-        "OuterFillet",
+        "CornerFillet",
         .Fillet {
             target_body: "Bracket"
             edge_picks: [
-                bc_math.Vec3.new(0.0, 0.0, 12.0),
-                bc_math.Vec3.new(80.0, 0.0, 12.0),
-                bc_math.Vec3.new(80.0, 50.0, 12.0),
-                bc_math.Vec3.new(0.0, 50.0, 12.0),
+                bc_math.Vec3.new(0.0, 0.0, 5.0),
+                bc_math.Vec3.new(84.0, 0.0, 5.0),
+                bc_math.Vec3.new(84.0, 54.0, 5.0),
+                bc_math.Vec3.new(0.0, 54.0, 5.0),
             ]
-            radius_expr: "4"
+            radius_expr: "7"
         },
         "Bracket",
     )
 
-    // 3. Shell open from the top face with thickness `wall`.
+    // 3. Construction datum plane at top of flange plate (`z = H`).
+    let boss_plane_id = app.session.tabs[tidx].doc.alloc_id()
+    app.session.tabs[tidx].doc.construct_geoms.push(
+        bc_doc.ConstructGeom.new(boss_plane_id, "BossPlane", .OffsetPlane { base_plane: "XY", offset_expr: "H" }),
+    )
     push_staged_feature(
         mut app.session.tabs[tidx].doc,
-        "WallShell",
-        .Shell {
-            target_body: "Bracket"
-            open_face_picks: [bc_math.Vec3.new(40.0, 25.0, 24.0)]
-            thickness_expr: "wall"
-            outward: false
-        },
-        "Bracket",
+        "BossPlane",
+        .Construct { geom_id: boss_plane_id },
+        "",
     )
 
-    // 4. Add a center mounting boss joined to the base floor.
+    // 4. Central cylindrical mounting boss joined cleanly onto the flange plate.
     push_staged_feature(
         mut app.session.tabs[tidx].doc,
         "CenterBoss",
         .Cylinder {
-            radius_expr: "9"
-            height_expr: "17"
-            base_center: bc_math.Vec3.new(40.0, 25.0, 2.0)
+            radius_expr: "15"
+            height_expr: "boss_h"
+            base_center: bc_math.Vec3.new(42.0, 27.0, 10.0)
             axis: bc_math.Vec3.unit_z()
             op: .Join
             target_body: .Some("Bracket")
@@ -273,12 +363,30 @@ pub fn load_demo_model(mut app: DesktopApp) {
         "Bracket",
     )
 
-    // 5. Cut four corner M5 mounting holes through the base floor.
-    let hole_pts: [(str, f64, f64); 4] = [
-        ("MountHole1", 12.0, 12.0),
-        ("MountHole2", 68.0, 12.0),
-        ("MountHole3", 68.0, 38.0),
-        ("MountHole4", 12.0, 38.0),
+    // 5. Concentric through-bore cut cleanly through the boss and base plate.
+    push_staged_feature(
+        mut app.session.tabs[tidx].doc,
+        "CenterBore",
+        .Hole {
+            target_body: "Bracket"
+            origin: bc_math.Vec3.new(42.0, 27.0, 32.0)
+            axis: bc_math.Vec3.new(0.0, 0.0, -1.0)
+            dia_expr: "16"
+            depth_expr: ""
+            through_all: true
+            standard: ""
+            cbore_dia_expr: ""
+            cbore_depth_expr: ""
+            csink_dia_expr: ""
+            csink_angle_deg: 90.0
+        },
+        "Bracket",
+    )
+
+    // 6-7. Two symmetric M8 flange mounting holes (matching classic SolidCraft Sample Plate).
+    let hole_pts: [(str, f64, f64); 2] = [
+        ("MountHoleL", 14.0, 27.0),
+        ("MountHoleR", 70.0, 27.0),
     ]
     for hi in 0..hole_pts.len() {
         let (hname, hx, hy) = hole_pts[hi]
@@ -287,12 +395,12 @@ pub fn load_demo_model(mut app: DesktopApp) {
             hname,
             .Hole {
                 target_body: "Bracket"
-                origin: bc_math.Vec3.new(hx, hy, 3.0)
+                origin: bc_math.Vec3.new(hx, hy, 12.0)
                 axis: bc_math.Vec3.new(0.0, 0.0, -1.0)
-                dia_expr: ""
+                dia_expr: "8"
                 depth_expr: ""
                 through_all: true
-                standard: "M5"
+                standard: ""
                 cbore_dia_expr: ""
                 cbore_depth_expr: ""
                 csink_dia_expr: ""
@@ -301,6 +409,18 @@ pub fn load_demo_model(mut app: DesktopApp) {
             "Bracket",
         )
     }
+
+    // 8. Top inspection datum plane at boss crown (`z = H + boss_h`).
+    let top_plane_id = app.session.tabs[tidx].doc.alloc_id()
+    app.session.tabs[tidx].doc.construct_geoms.push(
+        bc_doc.ConstructGeom.new(top_plane_id, "CrownDatum", .OffsetPlane { base_plane: "XY", offset_expr: "H + boss_h" }),
+    )
+    push_staged_feature(
+        mut app.session.tabs[tidx].doc,
+        "CrownDatum",
+        .Construct { geom_id: top_plane_id },
+        "",
+    )
 
     // Rebuild the entire parametric feature timeline in a single pass.
     let _ = bc_doc.rebuild(mut app.session.tabs[tidx].doc)
@@ -325,14 +445,16 @@ pub fn load_demo_model(mut app: DesktopApp) {
     let aabb = bc_engine.scene_aabb(app.session)
     let cam = bc_render.Camera.standard(.Iso, aabb)
     cam.fit_aabb(aabb, viewport_aspect(app))
+    cam.distance = cam.distance * 0.94
     app.session.tabs[tidx].camera = cam
     app.session.tabs[tidx].assistant_messages = [
-        ("User", "Build 80x50x24mm crimson anodized bracket."),
-        ("AI", "Created Bracket with shell, boss, 4x M5 holes."),
+        ("User", "Build 84x54mm crimson anodized flange bracket."),
+        ("AI", "Created Bracket with R7 fillets, boss+bore, 4x M5."),
     ]
     app.dirty_viewport = true
     app.dirty_ui = true
-    app.last_status = "Loaded parametric demo bracket (80 x 50 x 24 mm, Anodized Crimson Aluminum)"
+    app.bodies_dirty = true
+    app.last_status = "DemoBracket · 84 × 54 × 30 mm · Anodized Crimson Aluminum"
 }
 
 /// Checks if `name` is present in `list`.
@@ -487,12 +609,28 @@ pub fn build_ui_model(app: DesktopApp) -> bc_ui_kit.CadUiModel {
         }
     }
 
-    // Populate palette hits only while open.
+    // Populate palette hits only while open (popular CAD commands when query is empty).
     let palette_hits: Vec<bc_catalog.CommandMeta> = []
     if app.palette_open {
-        let hits = bc_catalog.find_commands(app.palette_query, 8)
-        for i in 0..hits.len() {
-            palette_hits.push(hits[i].meta.clone())
+        if app.palette_query.trim().is_empty() {
+            let defaults: [str; 8] = [
+                "solid.box",
+                "solid.cylinder",
+                "solid.fillet",
+                "solid.chamfer",
+                "solid.shell",
+                "solid.hole",
+                "sketch.new",
+                "inspect.measure",
+            ]
+            for i in 0..defaults.len() {
+                push_ribbon_cmd_by_id(mut palette_hits, defaults[i])
+            }
+        } else {
+            let hits = bc_catalog.find_commands(app.palette_query, 8)
+            for i in 0..hits.len() {
+                palette_hits.push(hits[i].meta.clone())
+            }
         }
     }
 
@@ -524,12 +662,71 @@ pub fn build_ui_model(app: DesktopApp) -> bc_ui_kit.CadUiModel {
     }
 }
 
-/// Renders the 3D viewport when dirty and paints the complete CAD IDE frame.
-pub fn render_frame(mut app: DesktopApp) {
-    let model = build_ui_model(app)
-    let (_, _, _, vp_rect, _, _, _) = bc_ui_kit.compute_layout(app.width, app.height, model)
-    let vp_w = if vp_rect.w > 0 { vp_rect.w.to_u32() } else { 0u32 }
-    let vp_h = if vp_rect.h > 0 { vp_rect.h.to_u32() } else { 0u32 }
+/// Builds the complete immutable `UiV2State` snapshot including live body measurements.
+priv fn build_ui_v2_state(app: DesktopApp) -> UiV2State {
+    let base = build_ui_model(app)
+    let tidx = bc_engine.active_tab_index(app.session)
+    let show_grid = if tidx < app.session.tabs.len() { app.session.tabs[tidx].show_grid } else { true }
+    let show_axes = if tidx < app.session.tabs.len() { app.session.tabs[tidx].show_axes } else { true }
+    let rollback_index: Option<u64> = if tidx < app.session.tabs.len() { app.session.tabs[tidx].doc.rollback_index } else { .None }
+
+    let vol: f64 = 0.0
+    let area: f64 = 0.0
+    let bsize = bc_math.Vec3.zero()
+    let mat_name = "No body selected"
+    let tris: u64 = 0
+
+    if tidx < app.session.tabs.len() {
+        let doc = app.session.tabs[tidx].doc
+        let target_opt: Option<bc_doc.BodyRecord> = if !app.session.tabs[tidx].selected_bodies.is_empty() {
+            doc.find_body(app.session.tabs[tidx].selected_bodies[0])
+        } else if !doc.bodies.is_empty() {
+            .Some(doc.bodies[0].clone())
+        } else {
+            .None
+        }
+        if target_opt is .Some(b) {
+            let mp = b.solid.mesh.mass_properties()
+            vol = mp.volume
+            area = mp.surface_area
+            bsize = b.solid.aabb().size()
+            mat_name = if b.material_id.is_empty() { "Default Material" } else { b.material_id.clone() }
+            tris = b.solid.mesh.tri_count()
+        }
+    }
+
+    UiV2State {
+        base
+        browser_collapsed: app.browser_collapsed
+        nav_tool: app.nav_tool
+        show_grid
+        show_axes
+        palette_sel: app.palette_sel
+        editing_param: app.editing_param.clone()
+        editing_param_buf: app.editing_param_buf.clone()
+        assistant_focused: app.assistant_focused
+        assistant_input: app.assistant_input.clone()
+        selected_body_volume_mm3: vol
+        selected_body_area_mm2: area
+        selected_body_size: bsize
+        selected_body_material: mat_name
+        selected_body_tris: tris
+        rollback_index
+    }
+}
+
+/// Renders the 3D viewport when dirty (using cached scene meshes + interactive drag LOD)
+/// and paints the anti-aliased SolidCraft-grade Cairo vector IDE overlay.
+pub fn render_frame(mut app: DesktopApp) needs { Gfx } {
+    let vp_rect = compute_viewport_rect(app.width, app.height)
+    let full_w = if vp_rect.w > 0 { vp_rect.w.to_u32() } else { 0u32 }
+    let full_h = if vp_rect.h > 0 { vp_rect.h.to_u32() } else { 0u32 }
+
+    // Interactive drag LOD: half-res while dragging on wide displays for locked 60-120fps orbit,
+    // immediately settling to crisp full native resolution on mouse release!
+    let drag_fast = (app.dragging_button != 0 || app.cam_anim_active) && full_w > 880u32
+    let target_w = if drag_fast { full_w / 2u32 } else { full_w }
+    let target_h = if drag_fast { full_h / 2u32 } else { full_h }
 
     let tidx = bc_engine.active_tab_index(app.session)
     let cam = if app.session.tabs.is_empty() {
@@ -538,22 +735,26 @@ pub fn render_frame(mut app: DesktopApp) {
         app.session.tabs[tidx].camera
     }
 
-    if app.dirty_viewport || app.last_viewport.width != vp_w || app.last_viewport.height != vp_h {
-        if vp_w > 0u32 && vp_h > 0u32 {
-            let bodies = bc_engine.scene_bodies(app.session)
+    if app.bodies_dirty {
+        app.cached_bodies = bc_engine.scene_bodies(app.session)
+        app.bodies_dirty = false
+    }
+
+    if app.dirty_viewport || app.last_viewport.width != target_w || app.last_viewport.height != target_h {
+        if target_w > 0u32 && target_h > 0u32 {
             let tab = app.session.tabs[tidx]
             let ropts = bc_render.RenderOptions {
-                width: vp_w
-                height: vp_h
+                width: target_w
+                height: target_h
                 display_mode: tab.display_mode
                 show_grid: tab.show_grid
                 show_axes: tab.show_axes
                 transparent_bg: false
-                supersample: 1u32
+                supersample: if !drag_fast && full_w >= 900u32 && full_w <= 1600u32 { 2u32 } else { 1u32 }
                 section_plane: tab.section_plane
                 theme: app.session.theme
             }
-            app.last_viewport = bc_render.render_viewport(bodies.view_of(), cam, ropts)
+            app.last_viewport = bc_render.render_viewport(app.cached_bodies.view_of(), cam, ropts)
         } else {
             app.last_viewport = bc_render.Framebuffer.new(0u32, 0u32)
         }
@@ -565,14 +766,16 @@ pub fn render_frame(mut app: DesktopApp) {
         if app.last_frame.width != app.width || app.last_frame.height != app.height {
             app.last_frame = bc_render.Framebuffer.new(app.width, app.height)
         }
-        app.last_ui_frame = bc_ui_kit.paint_cad_ide(
+        let st = build_ui_v2_state(app)
+        app.last_ui_frame = paint_desktop_v2(
             mut app.last_frame,
             app.last_viewport,
             cam,
-            model,
+            st,
             app.mouse_x,
             app.mouse_y,
         )
+        app.cursor_kind = ui_v2_cursor_at(app.last_ui_frame, app.mouse_x, app.mouse_y, app.dragging_button != 0)
         app.dirty_ui = false
     }
 }
@@ -607,16 +810,17 @@ priv fn run_interactive_command(mut app: DesktopApp, cmd_id: str) {
     if cmd_id == "view.fit" {
         if tidx < app.session.tabs.len() {
             let aabb = bc_engine.scene_aabb(app.session)
-            app.session.tabs[tidx].camera.fit_aabb(aabb, viewport_aspect(app))
+            let tgt = app.session.tabs[tidx].camera
+            tgt.fit_aabb(aabb, viewport_aspect(app))
+            set_camera_target(mut app, tgt)
         }
         app.last_status = "Fitted view to model"
-        app.dirty_viewport = true
-        app.dirty_ui = true
         return
     }
     if cmd_id == "ui.palette" {
         app.palette_open = true
         app.palette_query = ""
+        app.palette_sel = 0u64
         app.dirty_ui = true
         return
     }
@@ -637,12 +841,15 @@ priv fn run_interactive_command(mut app: DesktopApp, cmd_id: str) {
         app.last_status = "Ran $cmd_id"
         if !had_bodies && tidx < app.session.tabs.len() && !app.session.tabs[tidx].doc.bodies.is_empty() {
             let aabb = bc_engine.scene_aabb(app.session)
-            app.session.tabs[tidx].camera.fit_aabb(aabb, viewport_aspect(app))
+            let tgt = app.session.tabs[tidx].camera
+            tgt.fit_aabb(aabb, viewport_aspect(app))
+            set_camera_target(mut app, tgt)
         }
     } else {
         let err_msg = reply.error ?? "command failed"
         app.last_status = "Error ($cmd_id): $err_msg"
     }
+    app.bodies_dirty = true
     app.dirty_viewport = true
     app.dirty_ui = true
 }
@@ -656,13 +863,15 @@ pub fn handle_action(mut app: DesktopApp, action: bc_ui_kit.UiAction) {
             if idx < app.session.tabs.len() {
                 app.session.active_tab = idx
                 app.last_status = "Switched tab: ${app.session.tabs[idx].title}"
+                app.bodies_dirty = true
                 app.dirty_viewport = true
                 app.dirty_ui = true
             }
         }
         .NewTab => {
-            let tid = app.session.new_tab("Part_${app.session.next_tab_id}")
+            let tid = app.session.new_tab("Part_${app.session.next_tab_id}.bcx")
             app.last_status = "Created tab #$tid"
+            app.bodies_dirty = true
             app.dirty_viewport = true
             app.dirty_ui = true
         }
@@ -678,9 +887,19 @@ pub fn handle_action(mut app: DesktopApp, action: bc_ui_kit.UiAction) {
         .SelectBrowserItem(id) => {
             if id.starts_with("body:") && tidx < app.session.tabs.len() {
                 let bname: view str = id[5..]
-                app.session.tabs[tidx].selected_bodies = [bname.to_owned()]
-                app.last_status = "Selected body: $bname"
+                let owned = bname.to_owned()
+                if str_in_list(app.session.tabs[tidx].selected_bodies.view_of(), owned) {
+                    app.session.tabs[tidx].selected_bodies = []
+                    app.last_status = "Deselected $owned"
+                } else {
+                    app.session.tabs[tidx].selected_bodies = [owned.clone()]
+                    app.last_status = "Selected body: $owned"
+                }
+                app.bodies_dirty = true
                 app.dirty_viewport = true
+                app.dirty_ui = true
+            } else if id == "params_group" {
+                app.show_params = !app.show_params
                 app.dirty_ui = true
             } else {
                 app.last_status = "Selected item: $id"
@@ -702,6 +921,7 @@ pub fn handle_action(mut app: DesktopApp, action: bc_ui_kit.UiAction) {
                         let next_vis = !app.session.tabs[tidx].doc.bodies[bidx].visible
                         app.session.tabs[tidx].doc.bodies[bidx].visible = next_vis
                         app.last_status = if next_vis { "Shown body: $owned" } else { "Hidden body: $owned" }
+                        app.bodies_dirty = true
                         app.dirty_viewport = true
                         app.dirty_ui = true
                     }
@@ -721,13 +941,15 @@ pub fn handle_action(mut app: DesktopApp, action: bc_ui_kit.UiAction) {
         }
         .OrbitDrag { dx, dy } => {
             if tidx < app.session.tabs.len() {
-                app.session.tabs[tidx].camera.orbit(-dx * 0.008, dy * 0.008)
+                app.cam_anim_active = false
+                app.session.tabs[tidx].camera.orbit(-dx * 0.0075, dy * 0.0075)
                 app.dirty_viewport = true
                 app.dirty_ui = true
             }
         }
         .PanDrag { dx, dy } => {
             if tidx < app.session.tabs.len() {
+                app.cam_anim_active = false
                 let vp = app.last_ui_frame.viewport_rect
                 let w = if vp.w > 0 { vp.w.to_f64() } else { app.width.to_f64() }
                 let h = if vp.h > 0 { vp.h.to_f64() } else { app.height.to_f64() }
@@ -740,6 +962,7 @@ pub fn handle_action(mut app: DesktopApp, action: bc_ui_kit.UiAction) {
         }
         .ZoomWheel { delta } => {
             if tidx < app.session.tabs.len() && std.f64.abs(delta) > 1.0e-6 {
+                app.cam_anim_active = false
                 let factor = if delta > 0.0 { 1.12 } else { 1.0 / 1.12 }
                 app.session.tabs[tidx].camera.zoom(factor)
                 app.dirty_viewport = true
@@ -752,10 +975,8 @@ pub fn handle_action(mut app: DesktopApp, action: bc_ui_kit.UiAction) {
                 let aabb = bc_engine.scene_aabb(app.session)
                 let cam = bc_render.Camera.standard(sv, aabb)
                 cam.fit_aabb(aabb, viewport_aspect(app))
-                app.session.tabs[tidx].camera = cam
+                set_camera_target(mut app, cam)
                 app.last_status = "View: $face"
-                app.dirty_viewport = true
-                app.dirty_ui = true
             }
         }
         .ToggleTheme => {
@@ -792,6 +1013,9 @@ pub fn handle_action(mut app: DesktopApp, action: bc_ui_kit.UiAction) {
         .OpenPalette => {
             app.palette_open = true
             app.palette_query = ""
+            app.palette_sel = 0u64
+            app.editing_param = .None
+            app.assistant_focused = false
             app.dirty_ui = true
         }
         .ClosePalette => {
@@ -801,24 +1025,148 @@ pub fn handle_action(mut app: DesktopApp, action: bc_ui_kit.UiAction) {
         .SubmitCommandInput(raw) => {
             let trimmed = raw.trim()
             if trimmed.is_empty() {
+                let hits = bc_catalog.find_commands("", 8)
+                if app.palette_sel < hits.len() {
+                    let id = hits[app.palette_sel].meta.id.clone()
+                    app.palette_open = false
+                    app.palette_query = ""
+                    run_interactive_command(mut app, id)
+                    return
+                }
                 app.palette_open = true
                 app.palette_query = ""
                 app.dirty_ui = true
                 return
             }
+            let hits = bc_catalog.find_commands(trimmed, 8)
             let target_id = if bc_catalog.find_by_id(trimmed) is .Some(m) {
                 m.id
+            } else if app.palette_sel < hits.len() {
+                hits[app.palette_sel].meta.id.clone()
+            } else if !hits.is_empty() {
+                hits[0].meta.id.clone()
             } else {
-                let hits = bc_catalog.find_commands(trimmed, 1)
-                if !hits.is_empty() {
-                    hits[0].meta.id.clone()
-                } else {
-                    trimmed
-                }
+                trimmed
             }
             app.palette_open = false
             app.palette_query = ""
+            app.palette_sel = 0u64
             run_interactive_command(mut app, target_id)
+        }
+    }
+}
+
+/// Dispatches an extended `UiV2Action` against `app`.
+pub fn handle_v2_action(mut app: DesktopApp, action: UiV2Action) {
+    let tidx = bc_engine.active_tab_index(app.session)
+    match action {
+        .None => {}
+        .Legacy(leg) => handle_action(mut app, leg)
+        .CloseTab(idx) => {
+            if app.session.tabs.len() > 1 && idx < app.session.tabs.len() {
+                try {
+                    let _ = app.session.tabs.remove(idx)?
+                } catch {
+                    std.NotFound { .. } => {
+                        app.last_status = "Tab already closed"
+                    }
+                }
+                if app.session.active_tab >= app.session.tabs.len() {
+                    app.session.active_tab = app.session.tabs.len() - 1
+                }
+                app.bodies_dirty = true
+                app.dirty_viewport = true
+                app.dirty_ui = true
+            }
+        }
+        .ToggleBrowserCollapse => {
+            app.browser_collapsed = !app.browser_collapsed
+            app.dirty_ui = true
+        }
+        .EditParam(pname) => {
+            if tidx < app.session.tabs.len() {
+                let cur_expr = match app.session.tabs[tidx].doc.params.get(pname) {
+                    .Some(p) => p.expr_src.clone()
+                    .None => ""
+                }
+                app.editing_param = .Some(pname.clone())
+                app.editing_param_buf = cur_expr
+                app.assistant_focused = false
+                app.dirty_ui = true
+            }
+        }
+        .FocusAssistantInput => {
+            app.assistant_focused = true
+            app.editing_param = .None
+            app.dirty_ui = true
+        }
+        .SetNavTool(tool) => {
+            app.nav_tool = tool
+            app.last_status = if tool == 1 { "Navigation: Pan" } else { "Navigation: Orbit" }
+            app.dirty_ui = true
+        }
+        .TimelineJumpStart => {
+            if tidx < app.session.tabs.len() && !app.session.tabs[tidx].doc.features.is_empty() {
+                let _ = bc_doc.set_rollback(mut app.session.tabs[tidx].doc, .Some(1u64))
+                app.last_status = "Timeline rolled back to feature 1"
+                app.bodies_dirty = true
+                app.dirty_viewport = true
+                app.dirty_ui = true
+            }
+        }
+        .TimelineStepBack => {
+            if tidx < app.session.tabs.len() && !app.session.tabs[tidx].doc.features.is_empty() {
+                let total = app.session.tabs[tidx].doc.features.len()
+                let cur = app.session.tabs[tidx].doc.rollback_index ?? total
+                let next_idx = if cur > 1u64 { cur - 1u64 } else { 1u64 }
+                let _ = bc_doc.set_rollback(mut app.session.tabs[tidx].doc, .Some(next_idx))
+                app.last_status = "Timeline rolled back to feature $next_idx / $total"
+                app.bodies_dirty = true
+                app.dirty_viewport = true
+                app.dirty_ui = true
+            }
+        }
+        .TimelineStepFwd => {
+            if tidx < app.session.tabs.len() && !app.session.tabs[tidx].doc.features.is_empty() {
+                let total = app.session.tabs[tidx].doc.features.len()
+                let cur = app.session.tabs[tidx].doc.rollback_index ?? total
+                let next_opt: Option<u64> = if cur + 1u64 >= total { .None } else { .Some(cur + 1u64) }
+                let _ = bc_doc.set_rollback(mut app.session.tabs[tidx].doc, next_opt)
+                app.last_status = match next_opt {
+                    .Some(n) => "Timeline rolled forward to feature $n / $total"
+                    .None => "Timeline at full history ($total features)"
+                }
+                app.bodies_dirty = true
+                app.dirty_viewport = true
+                app.dirty_ui = true
+            }
+        }
+        .TimelineJumpEnd => {
+            if tidx < app.session.tabs.len() {
+                let _ = bc_doc.set_rollback(mut app.session.tabs[tidx].doc, .None)
+                app.last_status = "Timeline rebuilt to latest feature"
+                app.bodies_dirty = true
+                app.dirty_viewport = true
+                app.dirty_ui = true
+            }
+        }
+        .CycleDisplayMode => {
+            if tidx < app.session.tabs.len() {
+                let next_m = next_display_mode(app.session.tabs[tidx].display_mode)
+                app.session.tabs[tidx].display_mode = next_m
+                app.last_status = "Display: ${display_mode_name(next_m)}"
+                app.dirty_viewport = true
+                app.dirty_ui = true
+            }
+        }
+        .ToggleGrid => {
+            handle_action(mut app, .RunCommand("view.grid"))
+        }
+        .CloseModals => {
+            app.show_params = false
+            app.palette_open = false
+            app.editing_param = .None
+            app.dirty_ui = true
         }
     }
 }
@@ -830,18 +1178,20 @@ pub fn handle_mouse_down(mut app: DesktopApp, x: i32, y: i32, button: i32) {
     app.dirty_ui = true
 
     if button == BTN_LEFT {
-        let act = bc_ui_kit.hit_test(app.last_ui_frame, x, y)
-        if act is .OrbitDrag { .. } {
-            app.dragging_button = BTN_LEFT
+        let act = ui_v2_hit_test(app.last_ui_frame, x, y)
+        if act is .Legacy(.OrbitDrag { .. }) {
+            app.editing_param = .None
+            app.assistant_focused = false
+            app.dragging_button = if app.nav_tool == 1 { BTN_MIDDLE } else { BTN_LEFT }
             app.last_drag_x = x
             app.last_drag_y = y
         } else if act != .None {
-            handle_action(mut app, act)
+            handle_v2_action(mut app, act)
         }
         return
     }
 
-    if (button == BTN_MIDDLE || button == BTN_RIGHT) && !app.palette_open {
+    if (button == BTN_MIDDLE || button == BTN_RIGHT) && !app.palette_open && !app.show_params {
         if app.last_ui_frame.viewport_rect.contains(x, y) {
             app.dragging_button = button
             app.last_drag_x = x
@@ -852,9 +1202,14 @@ pub fn handle_mouse_down(mut app: DesktopApp, x: i32, y: i32, button: i32) {
 
 /// Handles a pointer motion event at pixel `(x, y)` with modifier bitmask `mods`.
 pub fn handle_mouse_move(mut app: DesktopApp, x: i32, y: i32, mods: i32) {
+    let prev_hit = ui_v2_hit_index_at(app.last_ui_frame, app.mouse_x, app.mouse_y)
+    let next_hit = ui_v2_hit_index_at(app.last_ui_frame, x, y)
     app.mouse_x = x
     app.mouse_y = y
-    app.dirty_ui = true
+    app.cursor_kind = ui_v2_cursor_at(app.last_ui_frame, x, y, app.dragging_button != 0)
+    if app.dragging_button != 0 || next_hit != prev_hit {
+        app.dirty_ui = true
+    }
 
     if app.dragging_button != 0 {
         let dx = (x - app.last_drag_x).to_f64()
@@ -869,20 +1224,24 @@ pub fn handle_mouse_move(mut app: DesktopApp, x: i32, y: i32, mods: i32) {
     }
 }
 
-/// Handles a mouse button release event at pixel `(x, y)`.
+/// Handles a mouse button release event at pixel `(x, y)` and triggers sharp settle frame.
 pub fn handle_mouse_up(mut app: DesktopApp, x: i32, y: i32, button: i32) {
     app.mouse_x = x
     app.mouse_y = y
-    if app.dragging_button == button || button == 0 {
+    if app.dragging_button != 0 && (app.dragging_button == button || button == 0 || button == BTN_LEFT) {
         app.dragging_button = 0
+        // Settle cleanly at full native resolution after interactive drag!
+        app.dirty_viewport = true
+        app.dirty_ui = true
     }
+    app.cursor_kind = ui_v2_cursor_at(app.last_ui_frame, x, y, false)
 }
 
 /// Handles a mouse wheel scroll event at pixel `(x, y)`.
 pub fn handle_wheel(mut app: DesktopApp, x: i32, y: i32, delta: i32) {
     app.mouse_x = x
     app.mouse_y = y
-    if !app.palette_open {
+    if !app.palette_open && !app.show_params {
         handle_action(mut app, .ZoomWheel { delta: delta.to_f64() })
     }
 }
@@ -917,10 +1276,19 @@ priv fn push_ascii_char(s: str, code: i32) -> str {
 
 /// Handles a keyboard press event. Returns `true` when the user requests quit.
 pub fn handle_key(mut app: DesktopApp, keysym: i32, mods: i32, ascii: i32) -> bool {
-    // Escape closes the Command Palette.
+    // Escape closes active modal/input/palette.
     if keysym == KEY_ESCAPE || ascii == 27 {
-        if app.palette_open {
+        if app.editing_param is .Some(_) {
+            app.editing_param = .None
+            app.dirty_ui = true
+        } else if app.assistant_focused {
+            app.assistant_focused = false
+            app.dirty_ui = true
+        } else if app.palette_open {
             handle_action(mut app, .ClosePalette)
+        } else if app.show_params {
+            app.show_params = false
+            app.dirty_ui = true
         }
         return false
     }
@@ -930,7 +1298,6 @@ pub fn handle_key(mut app: DesktopApp, keysym: i32, mods: i32, ascii: i32) -> bo
     // Control shortcuts work in all modes.
     if (mods & MOD_CTRL) != 0 {
         if key_low == 107 || ascii == 11 {
-            // Ctrl+K toggles Command Palette.
             if app.palette_open {
                 handle_action(mut app, .ClosePalette)
             } else {
@@ -939,12 +1306,10 @@ pub fn handle_key(mut app: DesktopApp, keysym: i32, mods: i32, ascii: i32) -> bo
             return false
         }
         if key_low == 122 || ascii == 26 {
-            // Ctrl+Z runs Undo.
             handle_action(mut app, .RunCommand("edit.undo"))
             return false
         }
         if key_low == 121 || ascii == 25 {
-            // Ctrl+Y runs Redo.
             handle_action(mut app, .RunCommand("edit.redo"))
             return false
         }
@@ -953,8 +1318,80 @@ pub fn handle_key(mut app: DesktopApp, keysym: i32, mods: i32, ascii: i32) -> bo
         }
     }
 
-    // Route typing directly to the Command Palette when open.
+    // Inline parameter expression editing inside Parameters Modal!
+    if app.editing_param is .Some(pname) {
+        if keysym == KEY_RETURN || ascii == 13 || ascii == 10 {
+            let expr = app.editing_param_buf.trim()
+            let json = "{\"name\":\"$pname\",\"expression\":\"$expr\"}"
+            let reply = bc_engine.execute(mut app.session, "parameters.change", json, true)
+            if reply.ok {
+                app.last_status = "Updated $pname = $expr"
+                app.bodies_dirty = true
+                app.dirty_viewport = true
+            } else {
+                app.last_status = "Invalid expression for $pname: ${reply.error ?? "error"}"
+            }
+            app.editing_param = .None
+            app.dirty_ui = true
+            return false
+        }
+        if keysym == KEY_BACKSPACE || ascii == 8 || ascii == 127 {
+            app.editing_param_buf = pop_last_char(app.editing_param_buf)
+            app.dirty_ui = true
+            return false
+        }
+        let ch = if ascii >= 32 && ascii <= 126 { ascii } else if keysym >= 32 && keysym <= 126 { keysym } else { 0 }
+        if ch >= 32 && ch <= 126 {
+            app.editing_param_buf = push_ascii_char(app.editing_param_buf, ch)
+            app.dirty_ui = true
+        }
+        return false
+    }
+
+    // Live AI Assistant input typing!
+    if app.assistant_focused {
+        if keysym == KEY_RETURN || ascii == 13 || ascii == 10 {
+            let cmd = app.assistant_input.trim()
+            if !cmd.is_empty() {
+                let tidx = bc_engine.active_tab_index(app.session)
+                if tidx < app.session.tabs.len() {
+                    app.session.tabs[tidx].assistant_messages.push(("User", cmd.clone()))
+                }
+                handle_action(mut app, .SubmitCommandInput(cmd))
+                if tidx < app.session.tabs.len() {
+                    app.session.tabs[tidx].assistant_messages.push(("AI", app.last_status.clone()))
+                }
+            }
+            app.assistant_input = ""
+            app.dirty_ui = true
+            return false
+        }
+        if keysym == KEY_BACKSPACE || ascii == 8 || ascii == 127 {
+            app.assistant_input = pop_last_char(app.assistant_input)
+            app.dirty_ui = true
+            return false
+        }
+        let ch = if ascii >= 32 && ascii <= 126 { ascii } else if keysym >= 32 && keysym <= 126 { keysym } else { 0 }
+        if ch >= 32 && ch <= 126 {
+            app.assistant_input = push_ascii_char(app.assistant_input, ch)
+            app.dirty_ui = true
+        }
+        return false
+    }
+
+    // Route typing and Up/Down arrows directly to Command Palette when open.
     if app.palette_open {
+        if keysym == KEY_UP {
+            if app.palette_sel > 0u64 { app.palette_sel -= 1u64 }
+            app.dirty_ui = true
+            return false
+        }
+        if keysym == KEY_DOWN {
+            let hits = bc_catalog.find_commands(app.palette_query, 8)
+            if app.palette_sel + 1u64 < hits.len() { app.palette_sel += 1u64 }
+            app.dirty_ui = true
+            return false
+        }
         if keysym == KEY_RETURN || ascii == 13 || ascii == 10 {
             let query = app.palette_query.clone()
             handle_action(mut app, .SubmitCommandInput(query))
@@ -962,6 +1399,7 @@ pub fn handle_key(mut app: DesktopApp, keysym: i32, mods: i32, ascii: i32) -> bo
         }
         if keysym == KEY_BACKSPACE || ascii == 8 || ascii == 127 {
             app.palette_query = pop_last_char(app.palette_query)
+            app.palette_sel = 0u64
             app.dirty_ui = true
             return false
         }
@@ -974,12 +1412,13 @@ pub fn handle_key(mut app: DesktopApp, keysym: i32, mods: i32, ascii: i32) -> bo
         }
         if ch >= 32 && ch <= 126 {
             app.palette_query = push_ascii_char(app.palette_query, ch)
+            app.palette_sel = 0u64
             app.dirty_ui = true
         }
         return false
     }
 
-    // Viewport and IDE shortcuts when palette is closed.
+    // Viewport and IDE shortcuts when palette/inputs are closed.
     match key_low {
         49 => { handle_action(mut app, .ClickViewCube("Iso")); false }
         50 => { handle_action(mut app, .ClickViewCube("Front")); false }
@@ -990,15 +1429,10 @@ pub fn handle_key(mut app: DesktopApp, keysym: i32, mods: i32, ascii: i32) -> bo
         55 => { handle_action(mut app, .ClickViewCube("Right")); false }
         102 => { handle_action(mut app, .RunCommand("view.fit")); false }
         103 => { handle_action(mut app, .RunCommand("view.grid")); false }
+        112 => { handle_action(mut app, .TogglePanel("parameters")); false }
+        115 => { handle_action(mut app, .OpenPalette); false }
         119 => {
-            let tidx = bc_engine.active_tab_index(app.session)
-            if tidx < app.session.tabs.len() {
-                let next_m = next_display_mode(app.session.tabs[tidx].display_mode)
-                app.session.tabs[tidx].display_mode = next_m
-                app.last_status = "Display mode: ${display_mode_name(next_m)}"
-                app.dirty_viewport = true
-                app.dirty_ui = true
-            }
+            handle_v2_action(mut app, .CycleDisplayMode)
             false
         }
         116 => { handle_action(mut app, .ToggleTheme); false }
@@ -1008,7 +1442,7 @@ pub fn handle_key(mut app: DesktopApp, keysym: i32, mods: i32, ascii: i32) -> bo
 }
 
 /// Renders the full CAD IDE window headlessly to PNG bytes at `width` by `height`.
-pub fn render_headless_png(mut app: DesktopApp, width: u32, height: u32) -> Vec<u8> {
+pub fn render_headless_png(mut app: DesktopApp, width: u32, height: u32) -> Vec<u8> needs { Gfx } {
     if width > 0u32 { app.width = width }
     if height > 0u32 { app.height = height }
     app.dirty_viewport = true

@@ -28,6 +28,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
     write_stdout_line("  --width <px>                Set window or render width (default: 1280)")
     write_stdout_line("  --height <px>               Set window or render height (default: 720)")
     write_stdout_line("  --theme <dark|light>        Set UI theme (default: dark)")
+    write_stdout_line("  --open <panel>              Open panel/modal on startup (params, palette, inspector, ai)")
     write_stdout_line("  --headless-render <out.png> Render the full CAD IDE to PNG and exit")
 }
 
@@ -74,9 +75,10 @@ priv fn load_input_file(mut app: DesktopApp, path: str) -> bool needs { std.sys.
     }
 }
 
-/// Runs the interactive native Wayland/X11 window event loop.
-priv fn run_x11_window(mut app: DesktopApp) -> u8 needs { std.sys.Stdio, std.sys.Clock, WinHost } {
-    let _start_ns = std.sys.Clock.now()
+/// Runs the interactive native Wayland/X11 window event loop with event-driven `poll()` wakeup,
+/// smooth damped camera glide animations, and native Wayland cursor shapes.
+priv fn run_x11_window(mut app: DesktopApp) -> u8 needs { std.sys.Stdio, std.sys.Clock, WinHost, Gfx } {
+    app.enable_animations = true
     let handle = WinHost.open(app.width.to_i32(), app.height.to_i32(), c"BloodCraft")
     if handle == 0u64 {
         std.sys.Stdio.eprintln("BloodCraft: Wayland/X11 display is unavailable. Pass --headless-render <out.png> for headless mode.")
@@ -105,7 +107,9 @@ priv fn run_x11_window(mut app: DesktopApp) -> u8 needs { std.sys.Stdio, std.sys
         app.last_frame.width.to_i32(),
         app.last_frame.height.to_i32(),
     )
+    WinHost.set_cursor(handle, app.cursor_kind)
 
+    let last_ns = std.sys.Clock.now()
     let running = true
     while running {
         let ev_type: i32 = 0
@@ -144,6 +148,11 @@ priv fn run_x11_window(mut app: DesktopApp) -> u8 needs { std.sys.Stdio, std.sys
             break
         }
 
+        let now_ns = std.sys.Clock.now()
+        let dt_sec = if now_ns > last_ns { (now_ns - last_ns).to_f64() * 1.0e-9 } else { 0.016 }
+        last_ns = now_ns
+        let anim_running = step_animations(mut app, dt_sec)
+
         if app.dirty_viewport || app.dirty_ui {
             render_frame(mut app)
             let _ = WinHost.present_rgba(
@@ -153,8 +162,10 @@ priv fn run_x11_window(mut app: DesktopApp) -> u8 needs { std.sys.Stdio, std.sys
                 app.last_frame.height.to_i32(),
             )
         }
+        WinHost.set_cursor(handle, app.cursor_kind)
 
-        WinHost.sleep_ms(16)
+        let wait_ms = if anim_running { 8 } else { 50 }
+        WinHost.wait_event(handle, wait_ms)
     }
 
     WinHost.close(handle)
@@ -169,6 +180,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Cloc
     let load_demo = false
     let input_path: Option<str> = .None
     let headless_out: Option<str> = .None
+    let open_panel: Option<str> = .None
     let theme_kind: bc_color.ThemeKind = .Dark
 
     let i: u64 = 0
@@ -236,6 +248,13 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Cloc
                 std.sys.Stdio.eprintln("BloodCraft: unknown theme: ${args[i]}")
                 return 2u8
             }
+        } else if arg == "--open" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("BloodCraft: --open requires a panel name (params, palette, inspector, ai)")
+                return 2u8
+            }
+            i += 1
+            open_panel = .Some(bc_catalog.to_ascii_lower(args[i].trim()))
         } else if arg == "--headless-render" {
             if i + 1 >= args.len() {
                 std.sys.Stdio.eprintln("BloodCraft: --headless-render requires an output PNG path")
@@ -263,10 +282,24 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Cloc
             return 1u8
         }
     }
+    if open_panel is .Some(pname) {
+        if pname == "params" || pname == "parameters" {
+            app.show_params = true
+        } else if pname == "palette" {
+            app.palette_open = true
+        } else if pname == "inspector" {
+            app.show_inspector = true
+        } else if pname == "ai" || pname == "assistant" {
+            app.show_inspector = true
+            app.show_assistant = true
+        }
+    }
 
     // Headless PNG screenshot mode requires no display server.
     if headless_out is .Some(out_path) {
-        let png_bytes = render_headless_png(mut app, width, height)
+        let png_bytes = provide { Gfx } {
+            render_headless_png(mut app, width, height)
+        }
         let png_len = png_bytes.len()
         let write_res = try std.sys.Fs.write(out_path, png_bytes)
         match write_res {
@@ -281,8 +314,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Cloc
         }
     }
 
-    // Interactive native X11 window mode.
-    provide { WinHost } {
+    // Interactive native Wayland/X11 window mode.
+    provide { WinHost, Gfx } {
         run_x11_window(mut app)
     }
 }
